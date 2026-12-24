@@ -269,7 +269,7 @@ core.types/constants  <───────────────────
 | `tests/test_snapshots.py` / `tests/snapshots/` | 规则规划 golden 期望输出 |
 | `tests/test_robodojo_protocol.py`（20） | RoboDojo/XR Harness 42 任务协议、252/6300 排程、SR/Score 聚合、严格缺口审计 |
 | `tests/test_video_compression.py`（18） | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线、重建质量与 CLI |
-| `tests/test_real_robot_input.py`（24 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push 技能、step-level 反馈；真实 DexSuite 标定/controller 冒烟 |
+| `tests/test_real_robot_input.py`（28 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push、对齐门慢微调/夹持守卫、反思记忆；真实 DexSuite 标定/controller 冒烟 |
 
 运行：
 
@@ -278,10 +278,10 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-当前共收集 **289** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
+当前共收集 **293** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
 录制 3 + 会话/窗口单测 3 + 真实 CLI/UI/录制/worker e2e 6 + 实时 API 2 + 性能 1 + 快照 2 +
-RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 26 + 实时 API 增项 1）。
-最新带覆盖率全量 **289 passed in 373.89s**（0 失败、总行覆盖 78.26%）。
+RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 30 + 实时 API 增项 1）。
+最新带覆盖率全量 **293 passed in 303.60s**（0 失败、总行覆盖 78.29%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；

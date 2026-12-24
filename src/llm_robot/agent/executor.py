@@ -21,7 +21,11 @@ from .schemas import DemoPlan, DemoPlanStep
 MAX_COMMAND_RATE_RAD_S = 4.0
 # Grasp depth below the cube centre: the Robotiq pads sit slightly below the TCP
 # so a pure-physics grip needs the TCP at/under the block centre to get a hold.
+# Real-robot slow-alignment mode uses a slightly deeper grip (-0.012) so the
+# held cube survives hovering/micro-alignment; the legacy/oracle execution path
+# keeps the original -0.010 behaviour for backward compatibility.
 GRASP_DEPTH_OFFSET = -0.010
+REAL_GRASP_DEPTH_OFFSET = -0.012
 # Bound on the residual the demo action expert may add over the joint-space
 # interpolation baseline. The demo expert is trained on a small synthetic set, so
 # its residual is clamped tightly: this keeps contact-rich grasp/place phases
@@ -52,6 +56,10 @@ class _Phase:
     tolerance: float = 0.02
     # Cartesian waypoints (including the final target) for straight-line moves.
     waypoints: list[np.ndarray] = field(default_factory=list)
+    # Playback speed multiplier for move phases.  Values < 1 are used for the
+    # slow pre-release alignment approach/descent; the runner both rate-limits
+    # and holds each action-chunk row proportionally longer.
+    speed_scale: float = 1.0
 
 
 @dataclass
@@ -151,6 +159,9 @@ def _phase_plan(
     sim: DexSuiteSim,
     targets: dict[str, np.ndarray],
     tcp: Optional[np.ndarray] = None,
+    *,
+    slow_place: bool = False,
+    grasp_depth_offset: Optional[float] = None,
 ) -> list[_Phase]:
     """Expand one plan step into concrete motion and gripper phases."""
     if step.type == "move":
@@ -216,7 +227,9 @@ def _phase_plan(
             else:
                 # Pure-physics grip: place the TCP slightly below the block
                 # centre so the pads close on the block body.
-                grasp[2] = float(target[2]) + GRASP_DEPTH_OFFSET
+                grasp[2] = float(target[2]) + (
+                    GRASP_DEPTH_OFFSET if grasp_depth_offset is None else float(grasp_depth_offset)
+                )
             approach[2] = max(approach[2], float(grasp[2]) + 0.03)
             return [
                 _Phase("approach", "move", target_xyz=approach, gripper=0.0, tolerance=0.03),
@@ -234,20 +247,57 @@ def _phase_plan(
         place_tcp, rest_center = _release_tcp_target(
             sim, name, target, _place_offset_xy(step) if step.type == "place" else None
         )
-        approach = place_tcp.copy()
-        approach[2] = float(place_tcp[2]) + max(dz, hand_below + 0.02)
+        if not slow_place:
+            # Legacy offline/oracle place: fast carry/descend/open/retreat.
+            approach = place_tcp.copy()
+            approach[2] = float(place_tcp[2]) + max(dz, hand_below + 0.02)
+            return [
+                _Phase("carry", "move", target_xyz=approach, gripper=1.0, tolerance=0.03),
+                _Phase(
+                    "descend",
+                    "move",
+                    target_xyz=place_tcp,
+                    gripper=1.0,
+                    tolerance=0.015,
+                    waypoints=_cartesian_waypoints(approach, place_tcp, steps=4),
+                ),
+                _Phase("open", "grip", gripper=0.0, duration_s=0.3),
+                _Phase("retreat", "move", target_xyz=approach, gripper=0.0, tolerance=0.03),
+            ]
+        # Fast carry to the pre-release hover, where the visual alignment gate
+        # runs (slow micro-corrections only).  Most of the vertical travel is
+        # done quickly; only the last ~1.2 cm is a slow final descent, so the
+        # held object does not slide out during a long slow transport, while
+        # the edge alignment and final put-down remain gentle and supervised.
+        hover = place_tcp.copy()
+        hover[2] = float(place_tcp[2]) + max(0.050, hand_below + 0.030)
+        approach = hover.copy()
+        near = place_tcp.copy()
+        near[2] = float(place_tcp[2]) + max(0.012, hand_below + 0.008)
         return [
-            _Phase("carry", "move", target_xyz=approach, gripper=1.0, tolerance=0.03),
+            _Phase("carry", "move", target_xyz=hover, gripper=1.0, tolerance=0.015),
+            _Phase(
+                "pre_descend",
+                "move",
+                target_xyz=near,
+                gripper=1.0,
+                tolerance=0.008,
+                waypoints=_cartesian_waypoints(hover, near, steps=4),
+                speed_scale=0.80,
+            ),
             _Phase(
                 "descend",
                 "move",
                 target_xyz=place_tcp,
                 gripper=1.0,
-                tolerance=0.015,
-                waypoints=_cartesian_waypoints(approach, place_tcp, steps=4),
+                tolerance=0.006,
+                waypoints=_cartesian_waypoints(near, place_tcp, steps=4),
+                speed_scale=0.35,
             ),
-            _Phase("open", "grip", gripper=0.0, duration_s=0.3),
-            _Phase("retreat", "move", target_xyz=approach, gripper=0.0, tolerance=0.03),
+            _Phase("settle", "wait", duration_s=0.35),
+            _Phase("open", "grip", gripper=0.0, duration_s=0.35),
+            _Phase("release_settle", "wait", duration_s=0.45),
+            _Phase("retreat", "move", target_xyz=hover, gripper=0.0, tolerance=0.03, speed_scale=0.7),
         ]
 
     if step.type == "home":
@@ -332,9 +382,13 @@ class ActionChunkRunner:
         record_events: bool = True,
         on_event=None,
         on_step_finish=None,
+        on_align_check=None,
         on_transition=None,
         stall_seconds: float = 1.2,
         max_phase_seconds: float = 15.0,
+        max_align_corrections: int = 2,
+        max_align_raises: int = 2,
+        slow_place: bool = False,
     ) -> None:
         self.sim = sim
         self.expert = expert
@@ -348,6 +402,17 @@ class ActionChunkRunner:
         self.on_event = on_event
         # Called when a plan step ends: (step, outcome, obs) -> optional corrective steps.
         self.on_step_finish = on_step_finish
+        # Called after the slow hover approach and before the slow descent:
+        # (step, obs, attempt) -> AlignmentDecision | None.  None skips the gate
+        # (offline/legacy path); a non-aligned verdict either inserts a slow
+        # micro-correction or aborts the place without opening the gripper.
+        self.on_align_check = on_align_check
+        self.max_align_corrections = max(0, int(max_align_corrections))
+        self.max_align_raises = max(0, int(max_align_raises))
+        # Real-robot mode: slow hover alignment gate, gentle final descent,
+        # deeper grasp and grip-slip guards.  The legacy offline/oracle path
+        # keeps its original fast place phases for compatibility.
+        self.slow_place = bool(slow_place)
         # Optional data-recording seam: called before every simulated transition
         # with (pre_step_obs, transition_dict).  Kept dependency-free so the
         # executor does not need to know about datasets/LeRobot.
@@ -390,6 +455,8 @@ class ActionChunkRunner:
         self._place_target_pos: Optional[np.ndarray] = None
         self._phase_stall_time = 0.0
         self._phase_progress_tcp: Optional[np.ndarray] = None
+        self._slow_hold = 0
+        self.alignment_history: list[dict[str, Any]] = []
         self._log("init", f"DexSuite 环境 {self.sim.env_name} 已就绪")
 
     # ---- events and lifecycle -----------------------------------------
@@ -452,6 +519,8 @@ class ActionChunkRunner:
         self._waypoint_index = 0
         self._waypoint_complete = False
         self._generator = torch.Generator().manual_seed(self.seed)
+        self.alignment_history = []
+        self._slow_hold = 0
         self._q_ref = self.sim.qpos()
         self._grip_target = self.sim.gripper_value()
         self._last_command = self.sim.qpos()
@@ -469,6 +538,33 @@ class ActionChunkRunner:
     # ---- phase management ----------------------------------------------
     def _begin_step(self, step: DemoPlanStep, obs: Any) -> bool:
         self._current_step = step
+        if (
+            self.slow_place
+            and step.type == "place"
+            and float(getattr(obs, "gripper", 0.0)) >= 0.90
+        ):
+            # Real gripper state says the fingers are fully closed with no
+            # object between them.  Never carry/descend/release an empty hand;
+            # let the visual feedback loop re-pick from fresh images.
+            self._log(
+                "warn",
+                f"place 前夹爪已全闭（closedness={float(obs.gripper):.2f}）：未夹住物体，跳过释放并重规划",
+            )
+            self._current_step = None
+            self._phases = []
+            self._step_index += 1
+            self._notify_step_finish(
+                step,
+                _SkillOutcome(
+                    type=step.type,
+                    params=step.params,
+                    success=False,
+                    duration_s=0.0,
+                    reason="gripper fully closed before place: object not held",
+                ),
+                obs,
+            )
+            return False
         # A pick on a fixed marker (e.g. the `reach` target sphere) can never
         # succeed physically: reject it before moving and let the feedback loop
         # re-plan.
@@ -531,7 +627,16 @@ class ActionChunkRunner:
                     obs,
                 )
                 return False
-        self._phases = _phase_plan(step, self.sim, obs.targets, getattr(obs, "tcp", None))
+        self._phases = _phase_plan(
+            step,
+            self.sim,
+            obs.targets,
+            getattr(obs, "tcp", None),
+            slow_place=self.slow_place,
+            grasp_depth_offset=(
+                REAL_GRASP_DEPTH_OFFSET if self.slow_place else GRASP_DEPTH_OFFSET
+            ),
+        )
         self._phase_index = 0
         self._step_start_time = obs.time
         self._step_phase_chunks = 0
@@ -593,6 +698,7 @@ class ActionChunkRunner:
         self._phase_time = 0.0
         self._phase_stall_time = 0.0
         self._phase_progress_tcp = np.asarray(obs.tcp, dtype=float).reshape(3).copy()
+        self._slow_hold = 0
         self._buffer = None
         self._cursor = 0
         self._waypoint_index = 0
@@ -618,6 +724,24 @@ class ActionChunkRunner:
                     return False
         else:
             self._q_ref = obs.q.copy()
+        if (
+            self.slow_place
+            and
+            phase.name == "settle"
+            and self._current_step is not None
+            and self._current_step.type == "place"
+            and float(getattr(obs, "gripper", 0.0)) >= 0.90
+        ):
+            self._log(
+                "warn",
+                f"下降过程中物体滑脱（closedness={float(obs.gripper):.2f}），保持闭合、不释放并重规划",
+            )
+            self._abort_step(
+                self._current_step,
+                "object slipped during slow descent (gripper fully closed)",
+                obs,
+            )
+            return False
         if phase.kind == "stop":
             self._q_ref = obs.q.copy()
             self._grip_target = obs.gripper
@@ -649,11 +773,21 @@ class ActionChunkRunner:
 
     def _handle_stall(self, phase: _Phase, obs: Any) -> None:
         """React when a move phase stops making progress (blocked or unreachable)."""
+        if phase.name in ("align_correct", "align_raise"):
+            # A micro-correction is only a few millimetres; the generic 1 cm
+            # progress threshold would otherwise abort it before it settles.
+            # Hand control back to the alignment gate, which judges the new pose.
+            self._log(
+                "align",
+                f"对齐调整稳定（TCP={np.round(obs.tcp, 3).tolist()}），交由对齐门复核",
+            )
+            self._finish_phase(obs)
+            return
         self._log(
             "warn",
             f"阶段 {phase.name} 受阻（TCP={np.round(obs.tcp, 3).tolist()}），停止推进",
         )
-        if phase.name == "descend":
+        if phase.name in ("descend", "pre_descend"):
             # Blocked while descending onto the object/table: continue with the
             # next phase (close/open) from where the gripper actually is.
             self._finish_phase(obs)
@@ -699,10 +833,24 @@ class ActionChunkRunner:
                 self.plan.steps[self._step_index : self._step_index] = steps
 
     def _finish_phase(self, obs: Any) -> None:
+        finished = (
+            self._phases[self._phase_index]
+            if self._phase_index < len(self._phases)
+            else None
+        )
         self._phase_index += 1
         self._current_phase = None
         self._buffer = None
         self._cursor = 0
+        self._slow_hold = 0
+        if (
+            finished is not None
+            and finished.name in ("carry", "align_correct", "align_raise")
+            and self._phase_index < len(self._phases)
+            and self._phases[self._phase_index].name == "pre_descend"
+        ):
+            if not self._run_alignment_gate(obs):
+                return
         if self._phase_index < len(self._phases):
             self._begin_phase(obs)
             return
@@ -724,6 +872,192 @@ class ActionChunkRunner:
                 ),
                 obs,
             )
+
+    def _run_alignment_gate(self, obs: Any) -> bool:
+        """Confirm alignment at the hover pose before any slow descent/release.
+
+        Returns True when the gate passes (or no gate is configured) and the
+        descent may continue.  A non-aligned verdict applies at most
+        ``max_align_corrections`` slow micro-moves; if still not aligned, the
+        place is aborted WITHOUT opening the gripper so the outer feedback loop
+        can re-plan from the fresh image while still holding the object.
+        """
+        step = self._current_step
+        if (
+            not self.slow_place
+            or step is None
+            or step.type != "place"
+            or self.on_align_check is None
+        ):
+            return True
+        if float(getattr(obs, "gripper", 0.0)) >= 0.90:
+            self._log(
+                "warn",
+                f"对齐门检测到夹爪全闭（closedness={float(obs.gripper):.2f}）：物体已滑脱，不释放并重规划",
+            )
+            self._abort_step(
+                step,
+                "gripper fully closed at alignment gate: object not held",
+                obs,
+            )
+            return False
+        step_index = int(self._step_index)
+        previous = [
+            dict(item)
+            for item in self.alignment_history
+            if int(item.get("step_index", -1)) == step_index
+        ]
+        attempt = len(previous) + 1
+        try:
+            raw = self.on_align_check(step, obs, attempt)
+        except Exception as exc:
+            raw = {
+                "aligned": False,
+                "corrections": [0.0, 0.0, 0.0],
+                "reason": f"alignment callback error: {type(exc).__name__}: {exc}",
+                "source": "rules(fallback)",
+            }
+        if raw is None:
+            return True
+        if isinstance(raw, dict):
+            aligned = bool(raw.get("aligned", False))
+            raw_corr = raw.get("corrections", [0.0, 0.0, 0.0])
+            reason = str(raw.get("reason", ""))
+            source = str(raw.get("source", ""))
+            evidence = str(raw.get("evidence", ""))
+            model = str(raw.get("model", ""))
+            try:
+                confidence = float(raw.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+        else:
+            aligned = bool(getattr(raw, "aligned", False))
+            raw_corr = getattr(raw, "corrections", [0.0, 0.0, 0.0])
+            reason = str(getattr(raw, "reason", ""))
+            source = str(getattr(raw, "source", ""))
+            evidence = str(getattr(raw, "evidence", ""))
+            model = str(getattr(raw, "model", ""))
+            try:
+                confidence = float(getattr(raw, "confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+        try:
+            corr = np.asarray(raw_corr, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            corr = np.zeros(3, dtype=float)
+        if corr.size < 3:
+            corr = np.pad(corr, (0, 3 - corr.size))
+        corr = np.clip(corr[:3], -0.05, 0.05)
+        corr[2] = 0.0
+        if aligned:
+            corr = np.zeros(3, dtype=float)
+        record = {
+            "step_index": step_index,
+            "attempt": attempt,
+            "aligned": aligned,
+            "corrections": [float(v) for v in corr],
+            "tcp": [float(v) for v in np.asarray(obs.tcp, dtype=float).reshape(3)],
+            "reason": reason,
+            "confidence": float(np.clip(confidence, 0.0, 1.0)),
+            "evidence": evidence,
+            "source": source,
+            "model": model,
+        }
+        self.alignment_history.append(record)
+        extra = ""
+        if not aligned and float(np.linalg.norm(corr)) >= 1e-4:
+            extra = f" · 请求修正 Δ={np.round(corr, 4).tolist()} m"
+        self._log(
+            "align",
+            f"对齐确认 #{attempt}（预放置悬停）: "
+            + ("通过" if aligned else "未通过")
+            + (f" · {reason}" if reason else "")
+            + extra,
+        )
+        corrections_used = sum(
+            1 for item in previous if item.get("applied") and not item.get("raise")
+        )
+        raises_used = sum(1 for item in previous if item.get("raise"))
+        if aligned:
+            record["applied"] = False
+            self._log("align", "对齐已确认：慢速下降 → 稳定 → 松开")
+            return True
+        current_tcp = np.asarray(obs.tcp, dtype=float).reshape(3)
+        need_raise = float(np.linalg.norm(corr)) < 1e-4 or (
+            corrections_used >= self.max_align_corrections
+        )
+        if need_raise and raises_used < self.max_align_raises:
+            # Occluded/low-hover case: the held cube or fingers hide the target
+            # top face. Lift the hover by 4 cm so the target's edges become
+            # visible, then ask the alignment supervisor again.
+            raise_target = current_tcp + np.array([0.0, 0.0, 0.04], dtype=float)
+            raise_target = np.clip(
+                raise_target, self.sim.workspace_min[:3], self.sim.workspace_max[:3]
+            )
+            if float(np.linalg.norm(raise_target - current_tcp)) >= 0.005:
+                record["applied"] = True
+                record["raise"] = True
+                self._phases.insert(
+                    self._phase_index,
+                    _Phase(
+                        "align_raise",
+                        "move",
+                        target_xyz=raise_target,
+                        gripper=1.0,
+                        tolerance=0.006,
+                        waypoints=_cartesian_waypoints(current_tcp, raise_target, steps=3),
+                        speed_scale=0.60,
+                    ),
+                )
+                self._log(
+                    "align",
+                    f"对齐视野不足，抬升悬停 4cm 复看: TCP={np.round(current_tcp, 3).tolist()} → "
+                    f"{np.round(raise_target, 3).tolist()}",
+                )
+                return True
+        if need_raise:
+            self._log(
+                "warn",
+                f"对齐未确认（{reason or '无可用修正'}），保持夹爪闭合、不释放并重规划",
+            )
+            self._abort_step(
+                step,
+                f"alignment not confirmed: {reason or 'supervisor rejected without correction'}",
+                obs,
+            )
+            return False
+
+        target = current_tcp + corr
+        target = np.clip(target, self.sim.workspace_min[:3], self.sim.workspace_max[:3])
+        # Shift every remaining phase (slow descent, retreat) by the same delta so
+        # the eventually released pose is corrected, not just the hover pose.
+        for phase in self._phases[self._phase_index:]:
+            if phase.target_xyz is not None:
+                phase.target_xyz = np.asarray(phase.target_xyz, dtype=float) + corr
+            if phase.waypoints:
+                phase.waypoints = [
+                    np.asarray(w, dtype=float) + corr for w in phase.waypoints
+                ]
+        if self._place_target_pos is not None:
+            self._place_target_pos = np.asarray(self._place_target_pos, dtype=float) + corr
+        self._phases.insert(
+            self._phase_index,
+            _Phase(
+                "align_correct",
+                "move",
+                target_xyz=target,
+                gripper=1.0,
+                tolerance=0.006,
+                waypoints=_cartesian_waypoints(current_tcp, target, steps=4),
+                speed_scale=0.60,
+            ),
+        )
+        record["applied"] = True
+        self._log(
+            "align",
+            f"慢速微调: TCP={np.round(current_tcp, 3).tolist()} → {np.round(target, 3).tolist()}",
+        )
+        return True
 
     def _step_failure_reason(self, step: DemoPlanStep) -> str:
         if not self._was_reachable:
@@ -824,6 +1158,7 @@ class ActionChunkRunner:
         chunk_playback[-1] = np.asarray(self._q_ref, dtype=float)
         self._buffer = chunk_playback
         self._cursor = 0
+        self._slow_hold = 0
         self.chunk_count += 1
         self._step_phase_chunks += 1
 
@@ -854,9 +1189,12 @@ class ActionChunkRunner:
             return float(np.max(np.abs(obs.qd))) <= 0.05 or self._phase_time >= 0.5
         return True
 
-    def _blend(self, previous: np.ndarray, target: np.ndarray) -> np.ndarray:
+    def _blend(
+        self, previous: np.ndarray, target: np.ndarray, rate_scale: float = 1.0
+    ) -> np.ndarray:
         delta = np.asarray(target, dtype=float).reshape(-1) - previous
-        max_step = MAX_COMMAND_RATE_RAD_S * self.control_dt
+        scale = max(0.15, min(1.0, float(rate_scale)))
+        max_step = MAX_COMMAND_RATE_RAD_S * self.control_dt * scale
         if float(np.max(np.abs(delta))) > max_step:
             delta = np.clip(delta, -max_step, max_step)
         return np.clip(previous + delta, self.sim.joint_low, self.sim.joint_high)
@@ -911,13 +1249,32 @@ class ActionChunkRunner:
                     near_goal = float(np.max(np.abs(obs.q - phase.q_reference))) <= max(phase.tolerance * 2.0, 0.06)
             if near_goal:
                 row = np.asarray(self._q_ref, dtype=float)
+                self._slow_hold = 0
             else:
                 if self._buffer is None or self._cursor >= len(self._buffer):
                     self._acquire_chunk(obs, phase.name)
+                    self._slow_hold = 0
                 assert self._buffer is not None
-                row = self._buffer[self._cursor]
-                self._cursor += 1
-        self._last_command = self._blend(self._last_command, row)
+                scale = max(0.15, min(1.0, float(getattr(phase, "speed_scale", 1.0))))
+                if scale < 0.999:
+                    # Slow phases hold each action-chunk row proportionally
+                    # longer in addition to the lower rate limit.  This makes
+                    # the final approach/descent visibly gentle instead of
+                    # merely capping joint speed inside a fast chunk.
+                    hold = max(1, int(round(1.0 / scale)))
+                    if self._slow_hold > 0:
+                        last_index = max(0, min(self._cursor - 1, len(self._buffer) - 1))
+                        row = self._buffer[last_index]
+                        self._slow_hold -= 1
+                    else:
+                        row = self._buffer[self._cursor]
+                        self._cursor += 1
+                        self._slow_hold = hold - 1
+                else:
+                    row = self._buffer[self._cursor]
+                    self._cursor += 1
+        scale = max(0.15, min(1.0, float(getattr(phase, "speed_scale", 1.0))))
+        self._last_command = self._blend(self._last_command, row, rate_scale=scale)
         gripper_cmd = self._grip_target if phase.kind != "stop" else obs.gripper
         action = self.sim.action_for(self._last_command, gripper_cmd)
         if self.on_transition is not None:
@@ -944,8 +1301,13 @@ class ActionChunkRunner:
 
         # Track progress so a blocked/slow phase cannot hang forever.
         if phase.kind == "move":
+            # Slow alignment phases move only a few millimetres per control
+            # window; scale the progress threshold and stall timeout instead
+            # of mistaking an intentional gentle descent for a blocked arm.
+            speed = max(0.2, min(1.0, float(getattr(phase, "speed_scale", 1.0))))
+            progress_tol = min(0.01, max(0.002, 0.01 * speed))
             progress_ref = self._phase_progress_tcp
-            if progress_ref is not None and float(np.linalg.norm(obs.tcp - progress_ref)) > 0.01:
+            if progress_ref is not None and float(np.linalg.norm(obs.tcp - progress_ref)) > progress_tol:
                 self._phase_progress_tcp = np.asarray(obs.tcp, dtype=float).reshape(3).copy()
                 self._phase_stall_time = 0.0
             else:
@@ -963,7 +1325,8 @@ class ActionChunkRunner:
         if self._phase_complete(phase, obs):
             self._finish_phase(obs)
         elif phase.kind == "move" and (
-            self._phase_stall_time >= self.stall_seconds
+            self._phase_stall_time
+            >= self.stall_seconds / max(0.2, min(1.0, float(getattr(phase, "speed_scale", 1.0))))
             or self._phase_time >= self.max_phase_seconds
         ):
             self._handle_stall(phase, obs)

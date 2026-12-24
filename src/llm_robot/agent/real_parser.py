@@ -15,7 +15,9 @@ import numpy as np
 
 from ..core.real_robot import CameraCalibration, RobotGeometry
 from .parsers import _extract_json_object
-from .schemas import MAX_PLAN_STEPS, DemoPlan, DemoPlanStep, FeedbackDecision
+from .schemas import AlignmentDecision, DemoPlan, DemoPlanStep, FeedbackDecision, MAX_PLAN_STEPS
+
+MAX_ALIGN_CORRECTION_M = 0.05
 
 
 def _xyz3(value: Any, *, name: str) -> np.ndarray:
@@ -513,9 +515,102 @@ def parse_real_verify_response(
     )
 
 
+def parse_real_align_response(
+    raw: str,
+    *,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+    model: str = "",
+) -> AlignmentDecision:
+    """Parse the visual pre-release alignment-gate verdict.
+
+    A malformed or contradictory reply fails closed (aligned=False): the
+    executor must never open the gripper without a confirmed alignment.
+    """
+    payload = _extract_json_object(raw)
+    aligned = bool(payload.get("aligned", False))
+    raw_corr = payload.get("corrections", payload.get("correction", {}))
+    if raw_corr is None:
+        raw_corr = {}
+    if isinstance(raw_corr, Mapping):
+        try:
+            corr = [
+                float(raw_corr.get("dx", 0.0)),
+                float(raw_corr.get("dy", 0.0)),
+                float(raw_corr.get("dz", 0.0)),
+            ]
+        except (TypeError, ValueError) as exc:
+            raise ValueError("alignment corrections must be numeric dx/dy/dz") from exc
+    elif isinstance(raw_corr, (list, tuple)) and len(raw_corr) == 3:
+        try:
+            corr = [float(v) for v in raw_corr]
+        except (TypeError, ValueError) as exc:
+            raise ValueError("alignment corrections must be numeric") from exc
+    else:
+        raise ValueError("alignment corrections must be a {dx,dy,dz} object or a 3-vector")
+    if not all(np.isfinite(corr)):
+        raise ValueError("alignment corrections must be finite")
+    if aligned:
+        # A confirmed alignment needs no motion; ignore residual numeric noise.
+        corr = [0.0, 0.0, 0.0]
+    else:
+        corr = [float(np.clip(v, -MAX_ALIGN_CORRECTION_M, MAX_ALIGN_CORRECTION_M)) for v in corr]
+    # The gate is a horizontal x-y alignment gate; vertical placement is the
+    # controller's slow-descent job. Ignore any dz the model emits.
+    corr[2] = 0.0
+    raw_conf = payload.get("confidence", 0.0)
+    try:
+        confidence = float(np.clip(float(raw_conf), 0.0, 1.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return AlignmentDecision(
+        aligned=aligned,
+        corrections=corr,
+        reason=str(payload.get("reason", ""))[:500],
+        confidence=confidence,
+        evidence=str(payload.get("evidence", ""))[:500],
+        source=source,
+        latency_ms=latency_ms,
+        model=model,
+    )
+
+
+def parse_real_reflection_response(
+    raw: str,
+    *,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+    model: str = "",
+) -> dict[str, Any]:
+    """Parse the post-round reflection JSON into a compact lesson record."""
+    payload = _extract_json_object(raw)
+    outcome = str(payload.get("outcome", "partial")).strip().lower()
+    if outcome not in {"success", "partial", "failure"}:
+        outcome = "partial"
+    raw_tips = payload.get("skill_tips") or {}
+    tips: dict[str, str] = {}
+    if isinstance(raw_tips, Mapping):
+        for key in ("pick", "place", "push"):
+            value = raw_tips.get(key)
+            if isinstance(value, str) and value.strip():
+                tips[key] = value.strip()[:300]
+    return {
+        "outcome": outcome,
+        "lesson": str(payload.get("lesson", "")).strip()[:500],
+        "next_time": str(payload.get("next_time", "")).strip()[:500],
+        "skill_tips": tips,
+        "source": source,
+        "latency_ms": latency_ms,
+        "model": model,
+    }
+
+
 __all__ = [
     "validate_real_steps",
     "parse_real_plan_response",
     "parse_real_feedback_response",
     "parse_real_verify_response",
+    "parse_real_align_response",
+    "parse_real_reflection_response",
+    "MAX_ALIGN_CORRECTION_M",
 ]

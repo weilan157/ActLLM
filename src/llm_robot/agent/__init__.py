@@ -21,6 +21,7 @@ from .rule_planner import RuleBasedDexSuitePlanner
 from .schemas import (
     ALLOWED_STEP_TYPES,
     MAX_PLAN_STEPS,
+    AlignmentDecision,
     DemoPlan,
     DemoPlanStep,
     FeedbackDecision,
@@ -30,6 +31,7 @@ from .supervisor import DexSuiteSupervisor
 __all__ = [
     "ALLOWED_STEP_TYPES",
     "MAX_PLAN_STEPS",
+    "AlignmentDecision",
     "DemoPlan",
     "DemoPlanStep",
     "FeedbackDecision",

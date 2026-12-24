@@ -48,7 +48,7 @@ Allowed skills (absolute positions are metres in the robot frame):
 Pixel convention: origin at the image's top-left; u is the column to the right (0..width-1), v is the row downward (0..height-1). Report the CENTRE pixel of the object/target, not a corner or the gripper. Pick the camera where the target is clearest and visible. Never invent object coordinates, names or hidden state: pick/place targets must come from what you see in the attached images.
 Only a real movable object may be picked. A flat marker/pad, the table, or an object that is not visible in any camera must not be picked: use move when an explicit coordinate is requested, or stop with an explanation if the instruction cannot be performed safely.
 For large containers/targets (bowl, dish rack, kitchen mat, coffee-machine tray, frying pan, wall), prefer the overhead or front view where the whole object is visible; the close-up wrist view may crop it. For small nearby objects the wrist view is usually best.
-For "beside / next to / 旁边 / 边上" a target, use the target pixel plus a horizontal offset of about 0.06 m so the objects do not overlap. For stacking, place at the target object's pixel; the executor releases at the supported height. To place two cubes side by side, offset by about one cube width (~0.05 m).
+For "beside / next to / 旁边 / 边上" a target, use the target pixel plus a horizontal offset. For two 5 cm cubes whose edges should align/touch (对齐边缘/紧挨), offset by about one cube width (~0.05 m); use ~0.06–0.08 m only if a visible gap is requested. For stacking, place at the target object's pixel (its top centre); the executor releases at the supported height. The executor now hovers ~5 cm above the drop point and runs a SLOW visual alignment gate before releasing: a supervisor checks the held object's centre/edges against the target, asks for small corrections until confirmed, then descends slowly and settles. Choose the offset from the intended edge relationship, not to compensate for motion error.
 Only plan skills; a separate System-1 action-chunk expert generates continuous joint trajectories. Never output joint angles or trajectories.
 
 Rules:
@@ -62,7 +62,8 @@ Rules:
 8. Lifting: first pick the object, then use move with the raised target marker's two-view pixels (or a relative dz) while the gripper stays closed. Do not open/release a lifted object.
 9. Multi-object/stacking: plan only the NEXT pick + place pair in this response (e.g. first 'pick blue -> place on red', or 'pick apple -> place in bowl'). Do NOT chain a later pair whose pixel target will move when the first object is moved/staked: after this pair finishes you receive fresh images and the final verifier gives you the next pair. To stack, pick the upper cube and place it at the target cube's pixel (its top centre); the executor releases at supported height. For a bowl/rack/mat, choose the container's interior centre pixel from the view where the whole container is visible.
 10. A fully closed gripper (~1.00) whose fingers meet empty air in the wrist image is an EMPTY grasp, not success. A solid object usually stalls the gripper below ~0.9. Never claim a pick succeeded just because the arm descended and closed; inspect the wrist image and gripper value. If it looks empty, retry a different pixel/approach.
-11. For wide objects such as a frying pan, aim at a visible rim/handle where the parallel fingers can actually close, not the geometric centre if that is empty space. For a push, the gripper pushes with a closed hand and the object must remain on the tabletop."""
+11. For wide objects such as a frying pan, aim at a visible rim/handle where the parallel fingers can actually close, not the geometric centre if that is empty space. For a push, the gripper pushes with a closed hand and the object must remain on the tabletop.
+12. Session review messages from earlier rounds (logged as [learn]) are real-observation lessons about what worked and what to change. Read them and adjust pick/place order, camera choice, offset, or verification strategy in later rounds instead of repeating the same failing recipe."""
 
 REAL_FEEDBACK_SUFFIX = """
 
@@ -81,6 +82,7 @@ Reply with a single JSON object:
 - If this skill failed: {"success": false, "reason": "<what is wrong, based on the images/state>", "steps": [<at most 3 corrective skills>]}. These corrective steps run before the remaining planned steps.
 Corrective steps use the same schema as planning. Pick/place corrections must use camera+pixel from the CURRENT images. For small position corrections prefer a relative move (dx/dy/dz in metres). If the object was pushed away, dropped, or the same step already failed twice, do not repeat the identical skill; retry only if the images show a viable correction, otherwise reply success=false with steps=[] and explain.
 A place is judged from the final images: the held object should rest at the intended target (or at the requested horizontal offset beside it). A low object resting on the table is expected; a marker/pad is not a graspable object.
+If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Either send a corrective place (offset/pixel) or a small relative move while holding, so it can be aligned and released.
 Do not decide whether the whole user instruction is complete here; a separate final verification handles that after the plan ends.
 For a push, judge the OBJECT CENTRE against the goal marker centre on the front/overhead view: a cube beside or only partly overlapping the marker is NOT a completed push; propose a corrective push. For multi-object/stacking tasks, if the current pair succeeded but more objects remain, reply success=true here; the final verifier will ask for the next pair with fresh images."""
 
@@ -92,7 +94,39 @@ Reply with a single JSON object:
 - {"aligned": true, "reason": "<short reason>", "steps": []} when the goal in the instruction is visibly satisfied.
 - {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>]} when it is not; use an empty list when this robot cannot fulfil the instruction.
 Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why.
+If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Corrective steps must be a new place (with offset/pixel) or a small relative move while holding.
 For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible."""
+
+
+REAL_ALIGN_SUFFIX = """
+
+You are the ALIGNMENT GATE supervisor for a place skill, called at the pre-release hover pose (roughly 5 cm above the planned release height). The gripper is still closed and holding the object; the robot will NOT open or release until you confirm alignment. The vertical gap is INTENTIONAL: after you confirm x-y alignment, the controller descends slowly to the supported release height. This gate only aligns horizontal centre/edge alignment; do NOT ask to move down into the target.
+Use the CURRENT images and real state. The wrist close-up shows the held object relative to the target; front/overhead show the overall relation.
+
+What "aligned" means:
+- Stack / on top: the held object's centre is directly over the supporting object's centre; faces are parallel; it will land on top without overhang.
+- Beside with an offset: the held object is at the requested horizontal offset from the target object; if edges should be flush/touching, the near faces meet without a visible gap or interpenetration; if a gap was requested, leave that gap.
+- Container / mat / tray / bowl: the held object is over the intended landing area and clear of the rim so it will fall inside, not bounce off an edge.
+
+Reply with ONLY this JSON object:
+{"aligned": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>"}
+
+Rules:
+1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Clamp to ±0.05 m per axis. Use 0,0 for x/y (and dz=0) when aligned.
+2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; any vertical request is ignored because the slow descent handles height. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies it slowly and calls you again at the new hover pose). Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
+3. Do not rubber-stamp: if the target or edge is occluded/uncertain, return aligned=false with confidence below 0.6 and explain what is missing. It is better to request a correction than to release misaligned.
+4. When aligned, return aligned=true with zero corrections (or small residual values below 2 mm). The slow descent and release run only after that.
+"""
+
+
+REAL_REFLECT_SUFFIX = """
+
+You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
+
+Return ONLY this JSON object:
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}}
+
+Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state."""
 
 
 def _encode_png_data_url(frame: Any) -> str:
@@ -296,6 +330,139 @@ def build_real_verify_messages(
     return messages
 
 
+def build_real_align_messages(
+    instruction: str,
+    *,
+    observation: RobotObservation,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    step: Any,
+    trace: Optional[Sequence[str]] = None,
+    history: Optional[Sequence[dict[str, Any]]] = None,
+    attempt: int = 1,
+    max_attempts: int = 3,
+    previous_attempts: Optional[Sequence[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Build the pre-release visual alignment-gate messages (current hover views)."""
+    obs = _with_workspace(observation, workspace_min, workspace_max)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_ALIGN_SUFFIX}
+    ]
+    messages.extend(_normalize_history(history))
+    lines = ["Alignment gate before release for the currently held object."]
+    lines.append(
+        "Current place skill: "
+        + json.dumps(
+            {
+                "type": getattr(step, "type", ""),
+                "params": dict(getattr(step, "params", {}) or {}),
+            },
+            ensure_ascii=False,
+        )
+    )
+    lines.append(f"Alignment attempt: {int(attempt)} of {int(max_attempts)}.")
+    if previous_attempts:
+        lines.append("Previous alignment decisions (corrections already applied):")
+        for item in previous_attempts[-4:]:
+            lines.append(
+                "- "
+                + json.dumps(
+                    {
+                        "aligned": item.get("aligned"),
+                        "corrections_applied": item.get("corrections"),
+                        "applied": item.get("applied"),
+                        "reason": item.get("reason", ""),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    if trace:
+        lines.append("Executed skills so far (context only):")
+        lines.extend(f"- {item}" for item in trace)
+    lines.append("")
+    lines.append(
+        "Inspect the CURRENT wrist/front/overhead views at this hover pose. Decide whether the held "
+        "object is horizontally aligned (centre/edges) for the requested stacking/beside/container placement. "
+        "A visible vertical gap is expected at this hover; do not ask to lower it. Return the JSON now."
+    )
+    lines.append(f"Instruction: {instruction}")
+    messages.append(
+        {
+            "role": "user",
+            "content": _user_parts(
+                obs,
+                leading_text=(
+                    "The attached images are the CURRENT views at the pre-release hover pose. "
+                    "The gripper is still closed and holding the object."
+                ),
+                trailing_text="\n".join(lines),
+            ),
+        }
+    )
+    return messages
+
+
+def build_real_reflect_messages(
+    instruction: str,
+    *,
+    observation: RobotObservation,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    trace: Optional[Sequence[str]] = None,
+    history: Optional[Sequence[dict[str, Any]]] = None,
+    summary: str = "",
+    alignment_history: Optional[Sequence[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Build round-reflection messages (fresh images + real feedback/alignment only)."""
+    obs = _with_workspace(observation, workspace_min, workspace_max)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_REFLECT_SUFFIX}
+    ]
+    messages.extend(_normalize_history(history))
+    lines = ["ROUND REVIEW — real observations from the round that just ended:"]
+    if summary:
+        lines.append(summary)
+    if trace:
+        lines.append("Executed skill trace:")
+        lines.extend(f"- {item}" for item in trace)
+    if alignment_history:
+        lines.append("Alignment-gate records (attempt, aligned, correction applied, reason):")
+        for item in alignment_history[-8:]:
+            lines.append(
+                "- "
+                + json.dumps(
+                    {
+                        "attempt": item.get("attempt"),
+                        "aligned": item.get("aligned"),
+                        "corrections": item.get("corrections"),
+                        "applied": item.get("applied"),
+                        "tcp": item.get("tcp"),
+                        "reason": item.get("reason", ""),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    else:
+        lines.append("Alignment-gate records: (none this round)")
+    lines.append("")
+    lines.append(
+        "Inspect the CURRENT final images/state and write one concrete lesson for future rounds. "
+        "Return only the reflection JSON."
+    )
+    lines.append(f"Instruction: {instruction}")
+    messages.append(
+        {
+            "role": "user",
+            "content": _user_parts(
+                obs,
+                leading_text="The attached images are the CURRENT views after this round.",
+                trailing_text="\n".join(lines),
+            ),
+        }
+    )
+    return messages
+
+
 def _with_workspace(
     observation: RobotObservation,
     workspace_min: np.ndarray,
@@ -316,7 +483,11 @@ __all__ = [
     "REAL_ROBOT_SYSTEM_PROMPT",
     "REAL_FEEDBACK_SUFFIX",
     "REAL_VERIFY_SUFFIX",
+    "REAL_ALIGN_SUFFIX",
+    "REAL_REFLECT_SUFFIX",
     "build_real_plan_messages",
     "build_real_feedback_messages",
     "build_real_verify_messages",
+    "build_real_align_messages",
+    "build_real_reflect_messages",
 ]

@@ -20,14 +20,18 @@ import pytest
 
 from llm_robot.agent.deepseek_planner import DexSuitePlanner
 from llm_robot.agent.real_parser import (
+    parse_real_align_response,
     parse_real_feedback_response,
     parse_real_plan_response,
+    parse_real_reflection_response,
     parse_real_verify_response,
     validate_real_steps,
 )
 from llm_robot.agent.real_prompts import (
+    build_real_align_messages,
     build_real_feedback_messages,
     build_real_plan_messages,
+    build_real_reflect_messages,
     build_real_verify_messages,
 )
 from llm_robot.config import LLMSettings
@@ -102,7 +106,14 @@ def _settings(**overrides) -> LLMSettings:
 class ScriptedClient:
     """Multimodal fake used to exercise the real-robot planner/controller paths."""
 
-    def __init__(self, plan: dict | None = None, feedback: dict | None = None, verify: dict | None = None):
+    def __init__(
+        self,
+        plan: dict | None = None,
+        feedback: dict | None = None,
+        verify: dict | None = None,
+        alignment: dict | list[dict] | None = None,
+        reflection: dict | None = None,
+    ):
         self.plan = plan or {
             "text": "Pick the cube and place it at the goal.",
             "steps": [
@@ -112,8 +123,22 @@ class ScriptedClient:
         }
         self.feedback = feedback or {"success": True, "reason": "skill succeeded in images", "steps": []}
         self.verify = verify or {"aligned": True, "reason": "goal visible in images", "steps": []}
+        self.alignment = alignment or {
+            "aligned": True,
+            "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+            "reason": "held object is centred over the target",
+            "confidence": 0.95,
+            "evidence": "wrist view shows matching edges",
+        }
+        self.reflection = reflection or {
+            "outcome": "success",
+            "lesson": "front view located the cube well; keep the offset near one cube width.",
+            "next_time": "confirm edges at hover before releasing",
+            "skill_tips": {"place": "use ~0.05 m offset for touching cube edges"},
+        }
         self.calls: list[list[dict]] = []
         self.closed = 0
+        self.alignment_calls = 0
 
     @staticmethod
     def _system(messages: list[dict]) -> str:
@@ -123,6 +148,12 @@ class ScriptedClient:
     def complete(self, messages: list[dict], json_mode: bool = False, **kwargs) -> str:
         self.calls.append(messages)
         system = self._system(messages)
+        if "ALIGNMENT GATE" in system:
+            index = min(self.alignment_calls, len(self.alignment) - 1) if isinstance(self.alignment, list) else 0
+            self.alignment_calls += 1
+            return json.dumps(self.alignment[index] if isinstance(self.alignment, list) else self.alignment)
+        if "ROUND REFLECTION" in system:
+            return json.dumps(self.reflection)
         if "FINAL verification" in system:
             return json.dumps(self.verify)
         if "MOST RECENT SKILL" in system:
@@ -344,6 +375,51 @@ class TestRealPrompts:
         vtext = _joined_text(verify)
         assert "Executed skills" in vtext and "task_success" not in vtext
         assert len([p for p in _user_parts(verify) if p.get("type") == "image_url"]) == 3
+
+    def test_alignment_and_reflection_prompts_use_current_images_no_oracle(self) -> None:
+        from llm_robot.agent.schemas import DemoPlanStep
+
+        obs = _observation()
+        step = DemoPlanStep(
+            type="place",
+            params={
+                "label": "blue cube",
+                "camera": "wrist",
+                "pixel": [100, 100],
+                "target_xyz": [0.4, 0.2, 0.5],
+                "offset": [0.0, 0.05],
+            },
+        )
+        align = build_real_align_messages(
+            "place the red cube beside the green cube",
+            observation=obs,
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            step=step,
+            attempt=2,
+            max_attempts=3,
+            previous_attempts=[{"aligned": False, "corrections": [0.0, -0.01, 0.0], "reason": "gap"}],
+        )
+        align_text = _joined_text(align)
+        assert "ALIGNMENT GATE" in align_text
+        assert "attempt: 2 of 3" in align_text
+        assert "gap" in align_text
+        assert "task_success" not in align_text and "cube_pos" not in align_text
+        assert len([p for p in _user_parts(align) if p.get("type") == "image_url"]) == 3
+
+        reflect = build_real_reflect_messages(
+            "place the red cube beside the green cube",
+            observation=obs,
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            summary="Round 2: visual final verdict: not aligned.",
+            alignment_history=[{"attempt": 1, "aligned": False, "corrections": [0.0, -0.01, 0.0], "reason": "gap"}],
+        )
+        reflect_text = _joined_text(reflect)
+        assert "ROUND REFLECTION" in reflect_text
+        assert "real observations" in reflect_text.lower()
+        assert "task_success" not in reflect_text and "cube_pos" not in reflect_text
+        assert len([p for p in _user_parts(reflect) if p.get("type") == "image_url"]) == 3
 
 
 @pytest.mark.unit
@@ -575,6 +651,99 @@ class TestGroundingAndParsing:
         # The TCP stops before the goal centre because the cube sits ahead of it.
         assert phases[2].target_xyz[1] == pytest.approx(-0.072)
         assert phases[2].target_xyz[2] < phases[0].target_xyz[2]
+
+    def test_place_phase_plan_has_slow_alignment_and_settle_stages(self) -> None:
+        from llm_robot.agent.executor import _phase_plan
+        from llm_robot.agent.schemas import DemoPlanStep
+
+        class FakePlaceSim:
+            workspace_min = np.array([-0.5, -0.5, 0.0])
+            workspace_max = np.array([0.5, 0.5, 1.0])
+
+            def tcp_position(self):
+                return np.array([0.3, 0.0, 0.3])
+
+            def hand_below_tcp(self):
+                return 0.0
+
+            def held_object_offset(self):
+                return None
+
+            def held_object_height(self):
+                return 0.05
+
+            def support_surface_z(self, xy):
+                return 0.5
+
+        step = DemoPlanStep(
+            type="place",
+            params={"target_xyz": [0.4, 0.2, 0.525], "offset": [0.0, 0.05]},
+        )
+        phases = _phase_plan(
+            step,
+            FakePlaceSim(),
+            {},
+            np.array([0.3, 0.0, 0.3]),
+            slow_place=True,
+            grasp_depth_offset=-0.012,
+        )  # type: ignore[arg-type]
+        assert [p.name for p in phases] == [
+            "carry",
+            "pre_descend",
+            "descend",
+            "settle",
+            "open",
+            "release_settle",
+            "retreat",
+        ]
+        assert phases[0].speed_scale == 1.0
+        assert phases[1].speed_scale == pytest.approx(0.80)
+        assert phases[2].speed_scale == pytest.approx(0.35)
+        assert phases[1].target_xyz[2] > phases[2].target_xyz[2]
+        assert phases[2].target_xyz == pytest.approx([0.4, 0.25, 0.527], abs=1e-9)
+        assert phases[2].waypoints[-1] == pytest.approx(phases[2].target_xyz)
+        assert phases[2].gripper == 1.0 and phases[4].gripper == 0.0
+        assert phases[3].duration_s > 0 and phases[5].duration_s > 0
+
+    def test_alignment_parser_fails_closed_and_clamps_corrections(self) -> None:
+        decision = parse_real_align_response(
+            json.dumps(
+                {
+                    "aligned": False,
+                    "corrections": {"dx": 0.01, "dy": -0.02, "dz": 0.5},
+                    "reason": "cube is 1 cm short in y",
+                    "confidence": 3.0,
+                    "evidence": "visible gap on the near edge",
+                }
+            )
+        )
+        assert decision.aligned is False
+        assert decision.corrections == pytest.approx([0.01, -0.02, 0.0])
+        assert decision.confidence == 1.0
+        assert "short" in decision.reason and "gap" in decision.evidence
+        # A confirmed alignment never moves the robot, even if the model emits noise.
+        confirmed = parse_real_align_response(
+            json.dumps({"aligned": True, "corrections": {"dx": 0.02, "dy": 0.02, "dz": 0.0}})
+        )
+        assert confirmed.aligned is True and confirmed.corrections == [0.0, 0.0, 0.0]
+        with pytest.raises(ValueError, match="corrections"):
+            parse_real_align_response(json.dumps({"aligned": True, "corrections": "not-a-vector"}))
+
+    def test_reflection_parser_returns_compact_lesson(self) -> None:
+        reflection = parse_real_reflection_response(
+            json.dumps(
+                {
+                    "outcome": "weird",
+                    "lesson": "  use the front view for the red cube  ",
+                    "next_time": "  offset 0.05 for touching edges  ",
+                    "skill_tips": {"place": " align at hover first ", "pick": "", "bogus": 123},
+                }
+            )
+        )
+        assert reflection["outcome"] == "partial"
+        assert reflection["lesson"] == "use the front view for the red cube"
+        assert reflection["next_time"] == "offset 0.05 for touching edges"
+        assert reflection["skill_tips"] == {"place": "align at hover first"}
 
     def test_oracle_target_names_without_pixels_are_rejected(self) -> None:
         raw = json.dumps(
@@ -901,7 +1070,24 @@ def test_real_mode_controller_with_scripted_vision_client() -> None:
     """Full real-mode controller flow (images -> grounded plan -> final verify) without network."""
     from llm_robot.agent.orchestrator import DemoController
 
-    scripted = ScriptedClient()
+    scripted = ScriptedClient(
+        alignment=[
+            {
+                "aligned": False,
+                "corrections": {"dx": 0.003, "dy": 0.0, "dz": 0.0},
+                "reason": "held cube is slightly short of the target centre",
+                "confidence": 0.8,
+                "evidence": "near edges are not yet aligned",
+            },
+            {
+                "aligned": True,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "reason": "edges are aligned after the slow correction",
+                "confidence": 0.95,
+                "evidence": "wrist and front views show matched centres",
+            },
+        ]
+    )
     controller = DemoController(
         "pick_place",
         llm_settings=_settings(),
@@ -927,14 +1113,29 @@ def test_real_mode_controller_with_scripted_vision_client() -> None:
         assert metrics["success"] is True
         assert controller.sim.task_success is True
         assert controller.replans == 0
-        assert len(scripted.calls) >= 3
+        assert len(scripted.calls) >= 5
         # Initial plan request carries images + state, never oracle targets.
         first_text = _joined_text(scripted.calls[0])
         assert "cube_pos" not in first_text and "task_success" not in first_text
         assert len([p for p in _user_parts(scripted.calls[0]) if p.get("type") == "image_url"]) == 3
-        # Final call is a fresh-image verification, not an oracle task_success read.
-        assert "FINAL verification" in _joined_text(scripted.calls[-1])
-        assert "task_success" not in _joined_text(scripted.calls[-1])
+        # The place skill must pass a visual alignment gate before releasing;
+        # the first verdict requests a slow correction, the second confirms it.
+        assert scripted.alignment_calls == 2
+        assert len(controller.runner.alignment_history) == 2
+        assert controller.runner.alignment_history[0]["aligned"] is False
+        assert controller.runner.alignment_history[0]["corrections"] == pytest.approx([0.003, 0.0, 0.0])
+        assert controller.runner.alignment_history[1]["aligned"] is True
+        assert any(event["kind"] == "align" for event in run.events)
+        assert any("请求修正" in event["message"] for event in run.events if event["kind"] == "align")
+        # Final verification is a fresh-image call (the round reflection comes after it).
+        final_calls = [call for call in scripted.calls if "FINAL verification" in _joined_text(call)]
+        assert final_calls
+        assert "task_success" not in _joined_text(final_calls[-1])
+        # The post-round reflection is stored as real-observation lesson memory.
+        assert controller.lessons
+        assert "front view located the cube well" in controller.lessons[-1]
+        assert any(event["kind"] == "learn" for event in run.events)
+        assert any("Session review of the previous round" in item.get("content", "") for item in controller.conversation)
         final_decisions = [h["decision"] for h in controller.feedback_history if "decision" in h]
         assert final_decisions and final_decisions[-1]["success"] is True
         assert all("new target" not in event["message"] for event in run.events)

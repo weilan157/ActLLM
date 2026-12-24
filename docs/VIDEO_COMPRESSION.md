@@ -129,8 +129,8 @@ plan = encode_frames(frames, strategy="astra")     # 或 strategy="original"（�
 它不衡量下游任务语义正确性。要声称压缩后任务不受影响，需要接上真实 VLM 或任务评测，
 本轮没有做此断言。
 
-**验证**：`tests/test_video_compression.py` 18 项全通过；全量回归 **289 passed in 373.89s**
-（含覆盖率；全仓 78.26%，`llm_robot.vision.video_compression` 91%）。日志：
+**验证**：`tests/test_video_compression.py` 18 项全通过；全量回归 **293 passed in 303.60s**
+（含覆盖率；全仓 78.29%，`llm_robot.vision.video_compression` 91%）。日志：
 `artifacts/logs/pytest-real-robot-input.log`（最新）、`artifacts/logs/pytest-video-compression.log`。
 
 ## 6. 局限与后续

@@ -99,11 +99,18 @@ class DemoController:
             self.camera_size = max(self.camera_size, min_vision_px)
         self.replans = 0
         self.feedback_history: list[dict[str, Any]] = []
+        # Cross-round execution memory: real-observation lessons injected into
+        # the multi-turn conversation for later rounds (cleared on reset).
+        self.lessons: list[str] = []
+        self.round_history: list[dict[str, Any]] = []
+        self.max_lessons = 6
+        self._round_active = False
+        self._reflection_done = True
         self._instruction = ""
         # Multi-turn conversation kept across instructions (cleared on reset).
         self.conversation: list[dict[str, str]] = []
         self.turn_count = 0
-        self.max_history_messages = 12
+        self.max_history_messages = 16
         # Feedback bookkeeping: stop retrying when a failing grasp keeps pushing
         # the object away instead of burning every replan on it.
         self._consecutive_failures = 0
@@ -126,6 +133,16 @@ class DemoController:
             fallback=None,
             client_factory=llm_client_factory,
         )
+        try:
+            max_align = int(os.environ.get("LLM_ROBOT_MAX_ALIGN_CORRECTIONS", "2") or "2")
+        except ValueError:
+            max_align = 2
+        try:
+            max_raises = int(os.environ.get("LLM_ROBOT_MAX_ALIGN_RAISES", "2") or "2")
+        except ValueError:
+            max_raises = 2
+        self.max_align_corrections = max(0, max_align)
+        self.max_align_raises = max(0, max_raises)
         self.runner = ActionChunkRunner(
             self.sim,
             self.expert,
@@ -135,6 +152,10 @@ class DemoController:
             control_dt=self.sim.control_dt,
             seed=self.seed,
             on_step_finish=self._on_step_finish,
+            on_align_check=self._align_check_real,
+            max_align_corrections=self.max_align_corrections,
+            max_align_raises=self.max_align_raises,
+            slow_place=bool(self.real_mode_active),
         )
         self.run: Optional[DemoRun] = None
 
@@ -188,6 +209,8 @@ class DemoController:
         self._trim_conversation()
         self.run = DemoRun(instruction=instruction, plan=plan)
         self.run.events = list(self.runner.events)
+        self._round_active = True
+        self._reflection_done = False
         return self.run
 
     # ---- real-robot multimodal input path --------------------------------
@@ -228,6 +251,55 @@ class DemoController:
             history=history,
         )
 
+    def _align_check_real(self, step: Any, obs: Any, attempt: int = 1) -> Optional[Any]:
+        """Visual alignment gate callback used by the executor at the hover pose."""
+        if not self.real_mode_active:
+            return None
+        robot_obs = self._robot_observation(obs, capture_images=True)
+        calibrations = self.sim.camera_calibrations()
+        decision = self.planner.check_alignment_real(
+            self._instruction,
+            observation=robot_obs,
+            calibrations=calibrations,
+            geometry=self.robot_geometry,
+            workspace_min=self.sim.workspace_min,
+            workspace_max=self.sim.workspace_max,
+            step=step,
+            trace=self._real_plan_trace(),
+            history=list(self.conversation),
+            attempt=int(attempt),
+            max_attempts=self.max_align_corrections + 1,
+            previous_attempts=[dict(item) for item in self.runner.alignment_history[-4:]],
+        )
+        payload = decision.to_dict() if hasattr(decision, "to_dict") else dict(decision)
+        self.feedback_history.append(
+            {
+                "alignment_gate": {
+                    "step": {
+                        "type": getattr(step, "type", ""),
+                        "params": dict(getattr(step, "params", {}) or {}),
+                    },
+                    "attempt": int(attempt),
+                    "decision": payload,
+                }
+            }
+        )
+        return decision
+
+    def _supervisor_stats(self) -> dict[str, dict[str, int]]:
+        """Per-skill visual-confirmation counts from this and earlier rounds."""
+        stats: dict[str, dict[str, int]] = {}
+        for entry in self.feedback_history:
+            step = entry.get("step")
+            if not isinstance(step, dict) or "supervisor_decision" not in entry:
+                continue
+            kind = str(step.get("type", "unknown"))
+            bucket = stats.setdefault(kind, {"total": 0, "confirmed": 0})
+            bucket["total"] += 1
+            if bool(entry["supervisor_decision"].get("success")):
+                bucket["confirmed"] += 1
+        return stats
+
     @staticmethod
     def _real_state_summary(observation: RobotObservation) -> str:
         tcp = observation.tcp
@@ -260,7 +332,124 @@ class DemoController:
             else:
                 status = "ok" if item.success else f"failed ({item.reason or 'unknown'})"
             lines.append(f"{item.type} {dict(item.params)} -> {status}")
+        for index, record in enumerate(self.runner.alignment_history, 1):
+            attempt = record.get("attempt", "?")
+            reason = record.get("reason", "")
+            if record.get("aligned"):
+                status = f"aligned=true (attempt {attempt}); slow descent authorized"
+            elif record.get("applied"):
+                status = (
+                    f"aligned=false (attempt {attempt}); slow correction "
+                    f"{record.get('corrections')} applied; object STILL HELD, NOT released"
+                )
+            else:
+                status = (
+                    f"aligned=false (attempt {attempt}); no correction applied; place aborted; "
+                    "object STILL HELD, NOT released"
+                )
+            lines.append(f"alignment gate #{index}: {status}" + (f" ({reason})" if reason else ""))
         return lines
+
+    def _reflect_after_round(self) -> None:
+        """Post-round reflection -> compact cross-round memory in the conversation."""
+        if self._reflection_done or not self.real_mode_active:
+            self._reflection_done = True
+            return
+        self._reflection_done = True
+        try:
+            obs = self.sim.observe(capture_images=True)
+            robot_obs = self._robot_observation(obs, capture_images=False)
+            verified = self.runner.verified_success
+            stats = self._supervisor_stats()
+            alignments = [dict(item) for item in self.runner.alignment_history]
+            corrections = [
+                item
+                for item in alignments
+                if not item.get("aligned")
+                and any(abs(float(v)) > 1e-4 for v in item.get("corrections", []))
+            ]
+            confirmed_gate = any(bool(item.get("aligned")) for item in alignments)
+            stat_text = (
+                "; ".join(
+                    f"{kind}: {value['confirmed']}/{value['total']} confirmed"
+                    for kind, value in sorted(stats.items())
+                )
+                or "no visual step confirmations yet"
+            )
+            summary = (
+                f"Round {self.turn_count} instruction: {self._instruction!r}. "
+                f"Visual final verdict: "
+                f"{'aligned' if verified is True else 'not aligned' if verified is False else 'unknown (aborted before final verdict)'}. "
+                f"Completed: {bool(self.runner.completed)}; aborted: {bool(self.runner.aborted)}; "
+                f"failed_reason: {self.runner.failed_reason or 'none'}. "
+                f"Skill confirmations: {stat_text}. "
+                f"Alignment gates: {len(alignments)} checks, {len(corrections)} correction request(s), "
+                f"final confirmed={bool(confirmed_gate)}. "
+                f"Executed steps: {[outcome.type for outcome in self.runner.step_outcomes]}."
+            )
+            reflection = self.planner.reflect_real(
+                self._instruction,
+                observation=robot_obs,
+                workspace_min=self.sim.workspace_min,
+                workspace_max=self.sim.workspace_max,
+                trace=self._real_plan_trace(),
+                history=list(self.conversation),
+                summary=summary,
+                alignment_history=alignments,
+            )
+            lesson = str(reflection.get("lesson", "")).strip()
+            next_time = str(reflection.get("next_time", "")).strip()
+            self.round_history.append(
+                {
+                    "round": self.turn_count,
+                    "instruction": self._instruction,
+                    "verified_success": verified,
+                    "completed": bool(self.runner.completed),
+                    "failed_reason": self.runner.failed_reason,
+                    "skill_stats": stats,
+                    "alignment_checks": len(alignments),
+                    "alignment_corrections": len(corrections),
+                    "reflection": reflection,
+                }
+            )
+            if lesson and lesson not in self.lessons:
+                self.lessons.append(lesson)
+                self.lessons = self.lessons[-int(self.max_lessons):]
+            review = {
+                "round": self.turn_count,
+                "outcome": reflection.get("outcome", "partial"),
+                "verified_success": verified,
+                "failed_reason": self.runner.failed_reason,
+                "skill_stats": stats,
+                "alignment_checks": len(alignments),
+                "alignment_corrections": len(corrections),
+                "lesson": lesson,
+                "next_time": next_time,
+                "skill_tips": reflection.get("skill_tips", {}),
+            }
+            self.conversation.append(
+                {
+                    "role": "user",
+                    "content": "Session review of the previous round (real observations; use it to improve the next plan): "
+                    + json.dumps(review, ensure_ascii=False),
+                }
+            )
+            self.conversation.append(
+                {
+                    "role": "assistant",
+                    "content": "Lesson for future rounds: "
+                    + (lesson or "no new lesson")
+                    + (f" Next time: {next_time}" if next_time else ""),
+                }
+            )
+            self._trim_conversation()
+            if lesson or next_time:
+                parts = [f"经验沉淀: {lesson}" if lesson else ""]
+                if next_time:
+                    parts.append(f"下次改进: {next_time}")
+                self.runner.log("learn", " · ".join(part for part in parts if part))
+        except Exception as exc:
+            self.runner.log("warn", f"经验反思失败: {type(exc).__name__}: {exc}")
 
     def _final_verify_real(
         self,
@@ -333,6 +522,10 @@ class DemoController:
         if final_check:
             self.runner.verified_success = bool(decision.success)
         self.feedback_history.append({"decision": decision.to_dict()})
+        for item in reversed(self.feedback_history):
+            if "step" in item and "supervisor_decision" not in item:
+                item["supervisor_decision"] = decision.to_dict()
+                break
         self.conversation.append({"role": "user", "content": f"State feedback: {state_line}"})
         self.conversation.append(
             {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
@@ -627,11 +820,18 @@ class DemoController:
         )
 
     def tick(self, control_steps: int = 1) -> bool:
+        was_active = bool(self._round_active)
         running = self.runner.tick(control_steps=control_steps)
         if self.run is not None:
             self.run.events = list(self.runner.events)
             self.run.completed = self.runner.completed
             self.run.failed_reason = self.runner.failed_reason
+        if was_active and not running and not self._reflection_done:
+            self._reflect_after_round()
+            if self.run is not None:
+                self.run.events = list(self.runner.events)
+                self.run.completed = self.runner.completed
+                self.run.failed_reason = self.runner.failed_reason
         return running
 
     def is_running(self) -> bool:
@@ -644,6 +844,10 @@ class DemoController:
         self.runner.aborted = False
         self.replans = 0
         self.feedback_history = []
+        self.lessons = []
+        self.round_history = []
+        self._round_active = False
+        self._reflection_done = True
         self.conversation = []
         self.turn_count = 0
         self.runner.events = []

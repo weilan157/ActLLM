@@ -22,17 +22,21 @@ from .parsers import parse_plan_response
 from .policies import _apply_beside_offsets, _enforce_grasp_target
 from .prompts import build_plan_prompt
 from .real_parser import (
+    parse_real_align_response,
     parse_real_feedback_response,
     parse_real_plan_response,
+    parse_real_reflection_response,
     parse_real_verify_response,
 )
 from .real_prompts import (
+    build_real_align_messages,
     build_real_feedback_messages,
     build_real_plan_messages,
+    build_real_reflect_messages,
     build_real_verify_messages,
 )
 from .rule_planner import RuleBasedDexSuitePlanner
-from .schemas import DemoPlan, DemoPlanStep, FeedbackDecision
+from .schemas import AlignmentDecision, DemoPlan, DemoPlanStep, FeedbackDecision
 from .supervisor import DexSuiteSupervisor
 from .targets import _position_targets
 
@@ -302,6 +306,144 @@ class DexSuitePlanner:
                 source="rules(fallback)",
                 error=f"{type(exc).__name__}: {exc}",
             )
+        finally:
+            client.close()
+
+    def check_alignment_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        calibrations: dict[str, CameraCalibration],
+        geometry: RobotGeometry,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        step: DemoPlanStep,
+        trace: Optional[list[str]] = None,
+        history: Optional[list[dict[str, Any]]] = None,
+        attempt: int = 1,
+        max_attempts: int = 3,
+        previous_attempts: Optional[list[dict[str, Any]]] = None,
+    ) -> AlignmentDecision:
+        """Visual pre-release alignment gate.
+
+        On any error/ambiguity this fails closed (aligned=False) so the
+        executor will not open the gripper.  A correction is a small relative
+        TCP move (metres, robot base frame), applied slowly by the executor.
+        """
+        if not self._deepseek_ready:
+            return AlignmentDecision(
+                aligned=False,
+                reason="alignment gate unavailable: model not configured",
+                source="rules(fallback)",
+            )
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_align_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                step=step,
+                trace=trace,
+                history=history,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                previous_attempts=previous_attempts,
+            )
+            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+            decision = parse_real_align_response(
+                raw,
+                latency_ms=latency_ms,
+                source="deepseek",
+                model=str(settings.model),
+            )
+            if not decision.aligned and float(np.linalg.norm(decision.corrections)) < 1e-4:
+                # Reject a non-aligned verdict that withholds the very correction
+                # it just asked for: retry once with an explicit repair request.
+                repair = (
+                    "You returned aligned=false with zero corrections. If the held object is visible "
+                    "and a small relative TCP move (dx/dy/dz in robot-frame metres, each within ±0.05 m) "
+                    "can align it, return aligned=false with that NONZERO correction now. Keep zero "
+                    "corrections only if alignment is impossible/occluded, and state why."
+                )
+                repair_messages = messages + [
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": repair},
+                ]
+                raw, repair_latency = self._stage.complete_json(
+                    client, repair_messages, started=started
+                )
+                latency_ms = float(latency_ms) + float(repair_latency)
+                decision = parse_real_align_response(
+                    raw,
+                    latency_ms=latency_ms,
+                    source="deepseek",
+                    model=str(settings.model),
+                )
+            decision.thinking = bool(settings.thinking)
+            return decision
+        except Exception as exc:
+            return AlignmentDecision(
+                aligned=False,
+                corrections=[0.0, 0.0, 0.0],
+                reason=f"alignment gate unavailable: {type(exc).__name__}: {exc}",
+                confidence=0.0,
+                source="rules(fallback)",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            client.close()
+
+    def reflect_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        trace: Optional[list[str]] = None,
+        history: Optional[list[dict[str, Any]]] = None,
+        summary: str = "",
+        alignment_history: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Post-round reflection for cross-round lesson memory; never raises."""
+        if not self._deepseek_ready:
+            return {"outcome": "partial", "lesson": "", "next_time": "", "skill_tips": {}, "source": "rules(fallback)"}
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_reflect_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                trace=trace,
+                history=history,
+                summary=summary,
+                alignment_history=alignment_history,
+            )
+            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+            reflection = parse_real_reflection_response(
+                raw,
+                latency_ms=latency_ms,
+                source="deepseek",
+                model=str(settings.model),
+            )
+            reflection["thinking"] = bool(settings.thinking)
+            return reflection
+        except Exception as exc:
+            return {
+                "outcome": "partial",
+                "lesson": "",
+                "next_time": "",
+                "skill_tips": {},
+                "source": "rules(fallback)",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         finally:
             client.close()
 

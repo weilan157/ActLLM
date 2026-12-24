@@ -87,7 +87,7 @@
 
 `src/llm_robot/agent/executor.py` 的 `pick`/`place` 支持显式 `target_xyz`：相关路径跳过 oracle
 AABB、fixed-marker 拒绝与 already-holding 的仿真 target 解析；抓取/释放仍由实际 IK、物理接触、
-夹爪和动作专家完成。**执行器内部**的成功判定/释放支撑高度仍读取仿真物体状态（见 §7 差距）。
+夹爪和动作专家完成。**执行器内部**的成功判定/释放支撑高度仍读取仿真物体状态（见 §8 差距）。
 
 标定配置（可经环境变量覆盖，真机部署按标定结果填写）：
 
@@ -168,7 +168,7 @@ LLM_ROBOT_THINKING=0                # robot 规划/最终校验是否启用 thin
 
 ### 5.2 自动化测试
 
-- `tests/test_real_robot_input.py`：**24 unit + 2 integration = 26 项全部通过**：
+- `tests/test_real_robot_input.py`：**28 unit + 2 integration = 30 项全部通过**：
   - 相机投影/反投影、workspace 校验、table 平面几何、env 覆盖；
   - `RobotObservation` 只含真机字段 + 拒绝非法图像/gripper/qd/tcp；
   - 多模态 prompt：3 张 PNG data URL、q/qd/gripper/TCP/time/workspace、历史消息、
@@ -181,12 +181,16 @@ LLM_ROBOT_THINKING=0                # robot 规划/最终校验是否启用 thin
     `task_success=True`/`verified_success=True`/`replans=0`）。
   - 两点三角化往返/错误匹配拒绝、两视角 move 解析与单视角拒绝、`push` 地球坐标解析/阶段计划、
     非 thinking 默认预算、校验失败自动修复重试。
+  - 对齐门/反思 prompt 新图与无 oracle、慢对齐阶段顺序（carry→pre_descend→descend→settle→open→
+    release_settle→retreat）、align 解析的 fail-closed/dz 忽略/修正限幅、reflection 解析；
+  - scripted controller 实测对齐门“未通过→慢微调→复看通过”与 `[learn]` 记忆落盘。
 - `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
-- 既有 262 项回归保留 + 本轮 27 项新增 = **289 项全量通过**（下）。
-- **全量回归（有 key、覆盖率开启）**：**289 passed, 2 warnings in 373.89s**；
-  全仓行覆盖 **78.26%**（`core/real_robot.py` 89%、`agent/real_prompts.py` 95%、
-  `agent/real_parser.py` 71%、`agent/deepseek_planner.py` 94%、`agent/executor.py` 83%）。日志：
+- 既有 262 项回归保留 + 本轮 31 项新增 = **293 项全量通过**（下）。
+- **全量回归（有 key、覆盖率开启）**：**293 passed, 2 warnings in 303.60s**；
+  全仓行覆盖 **78.29%**（`core/real_robot.py` 89%、`agent/real_prompts.py` 96%、
+  `agent/real_parser.py` 72%、`agent/deepseek_planner.py` 89%、`agent/executor.py` 80%、
+  `agent/orchestrator.py` 81%）。日志：
   `artifacts/logs/pytest-real-robot-input.log`。
 
 ## 6. 全环境实测与 skills 优化（2026-12-24）
@@ -254,7 +258,60 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 缺信息，而是缺少**姿态/朝向控制、插接/挂钩、宽物体抓取、容器释放高度**等技能；另有 VLM
 像素/判断的随机波动（同一环境重复运行可能变好或变差）和长进程 Genesis GL 清理问题。
 
-## 7. 尚未对齐真机的部分（不声称已完成）
+## 7. 对齐门、逐步监督与多轮经验记忆（2026-12-25）
+
+针对多轮界面尝试中“放边上/堆叠会失准、直接下放、多轮不改进”的问题，真实模式新增：
+
+### 7.1 Place 预释放对齐门（慢对齐 → 确认 → 慢放）
+
+- **阶段**：`carry` 快速到预放置悬停（release 高度上方约 5cm）→ **对齐门**（新图：
+  wrist/front/overhead + TCP/gripper）→ 未对齐则水平慢速微调 → 复看 → 确认后
+  `pre_descend`（到 1.2cm 上方）→ `descend`（0.35× 慢速、多路点）→ `settle` 0.35s →
+  `open` 0.35s → `release_settle` 0.45s → `retreat`。
+- 对齐门输出 `{aligned, corrections:{dx,dy,dz}, reason, confidence, evidence}`。
+  **只做水平对齐**：`dz` 强制 0（悬停间隙是设计值，垂直由慢降负责），避免 VLM 把正常
+  悬停当成“要往下压”。修正限幅 ±0.05m，默认最多 2 次
+  （`LLM_ROBOT_MAX_ALIGN_CORRECTIONS=2`）；仍不确认或目标被遮挡时，自动把悬停抬高
+  4cm 复看（`LLM_ROBOT_MAX_ALIGN_RAISES=2`）。若最终仍未确认或夹爪已全闭（closedness
+  ≥0.90，物体滑脱）→ **abort 且不打开夹爪**，由反馈/最终校验用新图重规划。
+- 对齐未通过且模型给零修正时，`check_alignment_real` 自动再问一次并明确要求数字修正；
+  API/解析失败一律 fail-closed（不释放）。
+- `AlignmentDecision`/`parse_real_align_response`、`check_alignment_real`、
+  `REAL_ALIGN_SUFFIX`/`build_real_align_messages` 为新增契约。
+- 真实模式抓取深度用 `REAL_GRASP_DEPTH_OFFSET=-0.012`（比 legacy -0.010 深 2mm），
+  以降低慢速对齐时滑脱；**legacy/offline/oracle 仍用原快速 place 阶段与 -0.010**，
+  `_phase_plan(..., slow_place=True)` 才启用慢对齐与守卫，旧回归不改变行为。
+
+### 7.2 每一步确认与空抓守卫
+
+- 每个技能结束仍由 `decide_from_feedback_real` / `verify_completion_real` 用新图确认；
+  trace 现在附带每条对齐门记录（attempt、是否 aligned、修正量、tcp、是否 applied、
+  `object STILL HELD, NOT released`）。若对齐门 abort，prompt 明确禁止开爪/重抓，
+  只能给新的 place（offset/pixel）或保持夹持的相对移动。
+- 真实模式守卫：place 前夹爪 closedness≥0.90 → 跳过释放并重规划；对齐门/慢降中
+  closedness≥0.90 → 判滑脱，**保持闭合不释放**，反馈重规划。
+- 仍无成真值：`sim.task_success` 不进 LLM；最终视觉 verdict 仍是 VLM 判断，不是传感器真值。
+
+### 7.3 多轮经验记忆
+
+- 每轮结束 `DexSuitePlanner.reflect_real` 基于新图 + 执行 trace + 对齐记录 + 每技能
+  视觉确认统计，返回 `{outcome, lesson, next_time, skill_tips}`；写入
+  `controller.lessons` / `round_history`，并作为 `Session review of the previous round...`
+  + `Lesson...` 消息追加到多轮 `conversation`。下一轮 plan/feedback/verify/align 的
+  history 自动携带这些经验；界面日志显示 `[learn] 经验沉淀: ...`。
+- 统计来自 `_supervisor_stats`（按技能记录视觉确认次数），不读取仿真 `task_success`。
+
+### 7.4 真实多模态复测（2026-12-25）
+
+- `pick_place` 对齐门烟测（`artifacts/alignment_pick_place_run.json`）：
+  **`task_success=True`、`verified_success=True`、`metrics.success=True`**；
+  8 steps、3 replans、12 条 `[align]` 事件、`[learn]` 落地。对齐门发出 +x 微调，
+  滑脱守卫多次触发（不释放），重规划后最终落点成功——保守失败换来了最终正确。
+- Stack 两轮真实测试（`artifacts/logs/alignment_multiround.json`）：对齐门、微调、抬升、
+  滑脱守卫、`[learn]` 全链路可见；但堆叠最终仍未稳定完成：VLM 对遮挡/深度判断不稳，
+  反复微调会让方块从夹爪滑脱。当前结果是“**失败更保守、经验可复用**”，不是“堆叠已解决”。
+
+## 8. 尚未对齐真机的部分（不声称已完成）
 
 1. **没有真机硬件验证**：本轮实测是 DexSuite + 真实 DeepSeek 多模态 API；相机 K/E 从仿真
    相机提取，桌面高度/物体中心高度是标定常量。真机部署必须替换为实际手眼标定和实测桌面几何。
@@ -267,7 +324,9 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
     两点三角化只覆盖 `move` 点（reach/lift 已验证），高物体/堆叠/多高度场景的 xy 会偏差；
     遮挡时依赖模型选相机或 stop；模型对像素/目标类别的判断仍可能出错。全环境已测，
     pan/drill/tool-hang/coffee 仍未解决（见 §6.3），尚未上真机。
-4. **最终复核是 VLM 判断，不是传感器真值**：可能把“看起来接近”误判为成功（160px 已复现）。
+4. **最终复核与对齐门都是 VLM 判断，不是传感器真值**：可能把“看起来接近”误判为成功（160px 已复现）；
+   对齐门在遮挡/低分辨率下也会误判或反复要求同一修正（两轮 stack 实测）。真机应叠加独立视觉/夹爪/
+   力/深度检查。
    真机应叠加独立检查（力/夹爪宽度/深度/相机标定/任务专有传感器）；benchmark 里以
    `sim.task_success` 为准，不能把 `verified_success` 当 ground truth。
 5. **RoboDojo 完整对齐仍未完成**：R4 已从 missing 变为 partial（LLM 输入不再有 oracle），
@@ -277,23 +336,25 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 6. **隐私/成本**：每次规划/反馈/最终校验都会把 3 张 camera PNG 发给 DeepSeek API；真实部署
    需确认数据脱敏、带宽/延迟与 API 费用策略。当前 prompt 未发送标定矩阵、仿真对象状态或 key。
 
-## 8. 代码与运行入口
+## 9. 代码与运行入口
 
 | 文件 | 作用 |
 |---|---|
 | `core/real_robot.py` | `RobotObservation`、`CameraCalibration` 投影/反投影、`RobotGeometry` |
-| `agent/real_prompts.py` | 真机多模态 system/user prompt、PNG data URL、step-level feedback/verify |
-| `agent/real_parser.py` | 解析 `camera+pixel` / `target_xyz`，反投影、workspace 校验、反馈/最终校验解析 |
-| `agent/deepseek_planner.py` | `plan_real`、`decide_from_feedback_real`、`verify_completion_real`（无 oracle fallback） |
-| `agent/orchestrator.py` | 默认 `LLM_ROBOT_INPUT_MODE=robot`；图像捕获、标定、逐步视觉反馈、最终复核、`verified_success` |
-| `agent/executor.py` | 支持显式 `target_xyz` 的 pick/place；robot 路径不查 oracle AABB/可抓性；`verified_success` 指标；新 `push` 4 阶段技能（闭爪/standoff/stop offset）；`move` 支持两点三角化目标 |
+| `agent/real_prompts.py` | 真机多模态 system/user prompt、PNG data URL、step-level feedback/verify、**对齐门/轮次反思** prompt |
+| `agent/real_parser.py` | 解析 `camera+pixel` / `target_xyz`，反投影、workspace 校验、反馈/最终校验、**对齐/反思**解析 |
+| `agent/deepseek_planner.py` | `plan_real`、`decide_from_feedback_real`、`verify_completion_real`、**`check_alignment_real`/`reflect_real`**（无 oracle fallback） |
+| `agent/orchestrator.py` | 默认 `LLM_ROBOT_INPUT_MODE=robot`；图像捕获、标定、逐步视觉反馈、最终复核、`verified_success`、**对齐门回调/滑脱守卫/多轮经验记忆** |
+| `agent/executor.py` | 支持显式 `target_xyz` 的 pick/place；robot 路径不查 oracle AABB/可抓性；`verified_success` 指标；`push` 4 阶段技能；两点三角化 move；**slow_place 对齐门/慢降阶段与夹爪守卫**（legacy 快速路径保留） |
 | `benchmarks/real_robot_envs.py` | 11 环境真实多模态 benchmark harness（结果 JSON + 每步计划/events） |
 | `simulation/dexsuite/adapter.py` | `camera_calibrations()`（3 相机 K/E，腕部实时 pose） |
-| `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 26 + 1 项测试 |
+| `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 30 + 1 项测试 |
 | `artifacts/logs/real_robot_pick_place_smoke.{log,json}` | 真实 API + DexSuite 成功烟测 |
 | `artifacts/logs/real_robot_reach_smoke.log` | 真实 reach 坐标移动（视觉复核判定未达成） |
 | `artifacts/all_envs/{baseline,final,optimized,optimized2,repair}/results.json` | 全环境基线/最终/skill 迭代结果 |
 | `artifacts/logs/all_envs_{baseline,final}.log` | 全环境运行日志 |
+| `artifacts/alignment_pick_place_run.json`、`artifacts/logs/alignment_pick_place_run.log` | 对齐门+反思真实烟测（8 步、3 重规划、task_success=True） |
+| `artifacts/logs/alignment_multiround.json`、`alignment_multiround.log` | 两轮 stack 对齐门/经验记忆实测（仍未稳定堆叠） |
 
 运行：
 
@@ -315,6 +376,10 @@ $env:LLM_ROBOT_INPUT_MODE = 'oracle'
 
 # 全环境真实多模态 benchmark（11 个环境各 1 trial；可 --only 指定子集）
 .\.venv\Scripts\python.exe benchmarks\real_robot_envs.py --tag final --camera-size 240
+
+# 对齐门 + 经验记忆示例（同一 UI 会话可连续多轮，记忆会带入下一轮规划）
+.\.venv\Scripts\llm-robot.exe agent-run "Pick up the blue cube and place it on the red cube. Align the cube edges slowly and confirm before releasing." `
+  --env stack --mode deepseek --out artifacts\alignment_stack_run.json
 
 # 测试
 .\.venv\Scripts\python.exe -m pytest tests\test_real_robot_input.py -q -m unit

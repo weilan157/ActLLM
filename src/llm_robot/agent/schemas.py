@@ -64,5 +64,35 @@ class FeedbackDecision:
         }
 
 
+@dataclass
+class AlignmentDecision:
+    """Visual alignment gate decision at the pre-release hover pose."""
+
+    aligned: bool = False
+    corrections: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    reason: str = ""
+    confidence: float = 0.0
+    evidence: str = ""
+    source: str = "rules"
+    latency_ms: float = 0.0
+    error: str = ""
+    model: str = ""
+    thinking: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "aligned": self.aligned,
+            "corrections": [float(v) for v in self.corrections],
+            "reason": self.reason,
+            "confidence": self.confidence,
+            "evidence": self.evidence,
+            "source": self.source,
+            "latency_ms": self.latency_ms,
+            "error": self.error,
+            "model": self.model,
+            "thinking": self.thinking,
+        }
+
+
 ALLOWED_STEP_TYPES: tuple[str, ...] = ("move", "grip", "wait", "home", "pick", "place", "push", "stop")
 MAX_PLAN_STEPS = 10

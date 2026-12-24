@@ -25,8 +25,8 @@ $env:PYTHONUTF8 = '1'
 | 真实 API（带密钥，缺密钥自动 skip） | `pytest -q tests/test_live_deepseek.py` | `DeepSeekClient.connectivity_check`；真实 DeepSeek `plan → feedback → verify` 三层调用 |
 | 真实入口 e2e（无密钥） | `pytest -q tests/test_cli_e2e.py` | 已安装 `llm-robot.exe`：`--help`、`dataset export/inspect/validate`、损坏数据非零退出、离线 `run` 后独立读报告 |
 | 真实仿真/UI e2e（较慢，~70 s） | `pytest -q tests/test_session_integration.py tests/test_ui_e2e.py tests/test_record_demo_e2e.py` | 干净子进程：worker 线程真实 DexSuite、真实 Qt 窗口按钮→执行→完成、真实 `record-demo` 写出并重读 LeRobot 数据集 |
-| 全量回归 | `pytest -q` | 289 个用例；有 key 时 289 passed，无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
-| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **78.26%**（其中 CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
+| 全量回归 | `pytest -q` | 293 个用例；有 key 时 293 passed，无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
+| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **78.29%**（其中 CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
 | 全环境真机 benchmark | `python benchmarks/real_robot_envs.py --tag final --camera-size 240` | 11 个 DexSuite 单臂环境、真实多模态 DeepSeek；结果含 plan/events/最终目标位置/`sim_task_success`，写 `artifacts/all_envs/<tag>/results.json` |
 
 ## 标记
@@ -35,7 +35,7 @@ $env:PYTHONUTF8 = '1'
 `snapshot`。可单独用 `pytest -m live_api` / `pytest -m "integration and not live_api"` 选择。
 未打标的历史测试（`test_core.py`、`test_deepseek_e2e.py`）保持原样作为完整回归基线。
 
-当前收集 289 项：`unit` **190**、`integration` **6**、`e2e` **4**（`record-demo`
+当前收集 293 项：`unit` **194**、`integration` **6**、`e2e` **4**（`record-demo`
 同时属于 integration/e2e）、`live_api` **3**、`performance` **1**、`snapshot` **2**，
 另有未打标的原始 84 项。
 
@@ -59,7 +59,7 @@ $env:PYTHONUTF8 = '1'
 | `test_snapshots.py` + `snapshots/rule_plans.json` | 规则规划 golden snapshot |
 | `test_robodojo_protocol.py` | RoboDojo/XR Harness 42 任务协议、252/6300 排程、SR/Score 聚合、缺口审计（20 项，无仿真/无网络） |
 | `test_video_compression.py` | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线（18 项：文章数值复现、贪心配对、局限、重建质量、CLI） |
-| `test_real_robot_input.py` | 真机对齐多模态 LLM 输入（24 unit + 2 integration）：图像+q/qd/gripper/TCP、无 oracle、像素反投影、两点三角化 move、push 解析/阶段、非 thinking 预算、校验失败自动修复、真实 DexSuite 标定/controller 冒烟 |
+| `test_real_robot_input.py` | 真机对齐多模态 LLM 输入（28 unit + 2 integration）：图像+q/qd/gripper/TCP、无 oracle、像素反投影、两点三角化 move、push 解析/阶段、非 thinking 预算、校验失败自动修复、对齐门慢微调/消融、反思记忆、真实 DexSuite 标定/controller 冒烟 |
 
 ## 隔离说明
 
