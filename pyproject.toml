@@ -1,0 +1,32 @@
+[project]
+name = "llm-robot"
+version = "0.1.0"
+description = "DeepSeek System-2 planner + System-1 continuous action expert for robot control"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.2",
+    "httpx>=0.27",
+    "pyside6>=6.12.1",
+    "mujoco>=3.17.0",
+    "dexsuite>=0.1.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+llm-robot = "llm_robot.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_robot"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-p no:launch_ros -p no:launch_testing"

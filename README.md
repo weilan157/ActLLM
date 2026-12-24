@@ -1,0 +1,181 @@
+# DeepSeek + 动作块（Action Chunk）机械臂控制框架
+
+面向"DeepSeek 规划 + 连续高频控制"的工程化实现：**System-2（DeepSeek）只做技能级规划**，**System-1（动作专家）生成连续动作块**，**执行运行时以 100 Hz 插值执行并异步预取**。仿真环境可选 **DexSuite**。
+
+## 架构
+
+```
+用户指令
+   │
+   ▼
+┌─────────────────────────────── System-2（慢，5–20 Hz 级）───────────────────────────────┐
+│ DeepSeek Chat Completions（OpenAI 兼容）→ JSON 技能计划：reach / grip / home / wait / stop │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+   │  PlanStep（只给坐标/参数，不给轨迹）
+   ▼
+┌─────────────────────────────── System-1（快，每 chunk ~1 ms）──────────────────────────┐
+│ 技能 → IK → q_target；动作专家对 (q, qd, q_target) 输出 K=10 × 0.05 s 的连续关节位置块   │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+   │  ActionChunk（K×3，20 Hz 等效）
+   ▼
+┌─────────────────────────────── 执行运行时（100 Hz 控制循环）───────────────────────────┐
+│ 缓冲界面：块内线性插值到 100 Hz；双缓冲异步预取；命令行速率限制（≤4 rad/s）保证平滑         │
+│ 仿真机械臂：3-DOF 平面臂 + PD 关节位置控制（可选 --realtime 挂钟节拍验证实时性）           │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## 三条技术路径的取舍
+
+| 路径 | 做法 | 优点 | 代价 | 本仓库状态 |
+|---|---|---|---|---|
+| 路径 1：离散动作 Token | 每个关节维离散成 256 bin，DeepSeek 自回归吐出 | 不改模型结构 | 10×3=30 token/chunk，40 tok/s 时 0.75 s > 0.5 s 块时长（无法实时）；量化误差 ~0.01 rad | 量化与延迟基准实现 |
+| 路径 2：连续动作专家 | DeepSeek 选技能，外部专家输出连续块 | 精度高（实测重建误差 ~0.008 rad）、延迟 <2 ms、不破坏 DeepSeek 骨干 | 需独立训练专家；需保证状态条件对齐 | **主实现** |
+| 路径 3：共享骨干连续化 | 连续潜在动作放进共享 Transformer，端到端梯度 | 消除梯度冲突 | 需重设计训练范式 | 仅设计预留 |
+
+## 快速开始（uv）
+
+依赖与 Python 版本由 `pyproject.toml` + `uv.lock` 管理：
+
+```bash
+cd /home/weiqi/llm_robot
+uv sync                        # 创建 .venv 并安装全部依赖（torch / httpx / pyside6 / dexsuite）
+uv run pytest tests -q         # 单元测试（含 mock HTTP 端到端与 RDE 适配）
+
+export DEEPSEEK_API_KEY=sk-...          # 或写入 .env（参考 .env.example）
+# 可选：思考模式（同一模型，用请求参数开关；见 api-docs.deepseek.com/zh-cn/guides/thinking_mode）
+export DEEPSEEK_MODEL=deepseek-flash             # 规划 / 最终校验 / 逐步监督 用同一个模型
+export DEEPSEEK_THINKING=1                      # 规划 + 最终校验：开思考（默认开）
+export DEEPSEEK_REASONING_EFFORT=high            # low | high | max
+export DEEPSEEK_SUPERVISOR_THINKING=0           # 执行中每步监督：关思考（更快更便宜）
+# 可选：若确实想给监督环节换一个模型名，单独指定：
+# export DEEPSEEK_SUPERVISOR_MODEL=deepseek-flash
+
+# 1) 校验 API 连通性（不泄露 key，只打印脱敏信息）
+uv run llm-robot test-api
+
+# 2) 训练 System-1 动作专家
+uv run llm-robot train-expert --dataset-size 1200 --steps 3000
+
+# 3) 标准冒烟测试集：输出 JSON 指标，不生成报告页面
+uv run llm-robot run-suite --mode deepseek --out artifacts/suite_report_deepseek.json
+uv run llm-robot run-suite --mode offline --out artifacts/suite_report_offline.json
+
+# 4) 单条指令执行
+uv run llm-robot run "Move to (0.30, -0.25), close the gripper, then return home." --mode auto
+
+# 5) 在 RDE 官方数据上评测
+uv run llm-robot rde --mode deepseek --out artifacts/suite_report_rde_full.json
+
+# 6) 查看数据测试结果（终端表格，或直接读 JSON）
+uv run llm-robot report artifacts/suite_report_deepseek.json
+
+# 7) 三条路径对比基准
+uv run python benchmarks/compare_paths.py
+```
+
+> 如果 shell 里存在 ROS 的 `PYTHONPATH`（`/opt/ros/humble/...`），`pyproject.toml` 已通过
+> `addopts = "-p no:launch_ros -p no:launch_testing"` 让 `uv run pytest` 不受其插件干扰；
+> 其他命令若被污染，可用 `env -u PYTHONPATH uv run ...` 包裹。
+
+## 测试结果输出（用于优化算法）
+
+所有测试命令只输出结构化数据，不再生成 HTML 报告或 GIF 动画：
+
+- 终端逐任务表：`uv run llm-robot report <report.json>`
+- 完整 JSON 结果：`--out` 指定的文件，字段包括
+  `tasks[i].result.outcomes`（每步成功/耗时/chunk 数）、
+  `tasks[i].result.metrics`（success / ticks / underrun / max_command_step_rad /
+  mean_chunk_inference_ms / planning_wall_ms）、
+  `tasks[i].result.plan`（DeepSeek 技能计划与延迟）、
+  `tasks[i].result.trace`（100 Hz 逐步状态：t/x/y/q0/q1/q2/gripper/cmd_step/objects）
+- 聚合指标：`report.metrics` 与 `report.timing_metrics`，可直接用于 A/B 对比和调参
+
+`--mode` 三种取值：`auto`（有 key 用 DeepSeek，否则规则规划器）、`offline`（强制
+规则规划器）、`deepseek`（强制在线，缺 key 直接报错退出）。
+
+## DexSuite 可切换环境演示（PySide6 + DeepSeek + 动作块）
+
+独立演示模块位于 `src/llm_robot/demo/`：仿真环境换成 **DexSuite**（Genesis 后端），可在多个单臂任务环境之间切换；操作执行沿用本仓库的 **DeepSeek 技能规划 + System-1 动作块专家**，不包含任何 VLA 模型。
+
+- 环境可切换：`reach` / `pick_place` / `push` / `lift` / `stack` / `pick_place_mug` / `pick_place_fruit` / `pick_place_pan` / `drill_to_point` / `tool_hang` / `make_coffee`（界面下拉框可随时切换，会重建对应环境）
+- 机械臂 / 夹爪可切换：机械臂可选 `franka`（默认）/ `franka_fr3` / `gen3` / `gen3_lite` / `kuka` / `ur5` / `ur10` / `lite6` / `link6` / `sawyer` / `z1` / `so_100` / `aloha_tactile` / `trossen_vx300s` / `trossen_wx250s` / `franka_with_gripper`，夹爪可选 `robotiq`（默认）/ `allegro` / `shadow` / `leap` / `inspire` / `ability` / `schunk` / `barrett` / `dclaw` / `umi` / `sharpa` 等（界面下拉框与 `--manipulator` / `--gripper` 参数均可设置；夹爪选项按机械臂实际可挂载型号自动过滤，集成式机械臂如 `so_100` 固定 5 自由度并使用内置夹爪）
+- 动作语义：DexSuite 机器人使用 `joint_position` 控制器（默认 7 自由度 Franka + Robotiq 夹爪），动作块直接输出绝对关节目标；夹爪用归一化 `[-1, 1]` 映射到开合（对任意夹爪自由度通用，读数按该夹爪模型的开合区间归一化）；关节限位、自由度与夹爪标定均在构造时从实际机器人模型读取，切换机型无需改代码
+- 观测契约：`obs["state"]["manipulator"]`（qpos/qvel/eef_pos）+ `obs["state"]["gripper"]`（tcp_pos/tcp_quat/qpos）+ `obs["state"]["other"]`（各任务目标，如 `cube_pos`/`goal_pos`/`target_pos`）
+- 规划器：DeepSeek 接收环境名、工作空间边界、当前 TCP 与任务目标列表，输出 `move` / `pick` / `place` / `grip` / `wait` / `home` / `stop` 技能计划；无 API key 时自动回退规则规划器
+- 一个任务里 System-2 / System-1 的分工：① **System-2（LLM）只在技能层工作**——把自然语言指令变成 3–10 个技能（pick/place/move/grip/wait/home/stop），出现坐标、目标名、offset，从不输出关节轨迹；② **System-1（`FlowActionExpert` 动作块专家）** 把每个技能展开成“approach → descend → close → lift”或“carry → descend → open → retreat”等阶段，按 20 Hz 采样 10 步动作块、每控制周期（100 Hz）限速回放到关节位置控制器，同时执行器用 IK/限位/受阻/超时把每个阶段跑完；③ **状态反馈闭环**：每个技能结束时回读真实状态，判定成功与否，失败或没完成时把状态回传给 LLM 让它给出修正步骤（最多 3 次），再交给 System-1 继续执行
+- 思考开关分层（同一模型）：DeepSeek 的思考模式是**同一个模型上的请求开关** `{"thinking": {"type": "enabled" | "disabled"}}`（加 `reasoning_effort: low/high/max`），因此这里不换模型、只按阶段开关思考：**开局规划**（`plan`）与**收尾校验**（`verify_completion`）开思考；执行过程中的**逐步监督**（`decide_from_feedback`）关思考（延迟/成本低得多，且不需要长推理）。请求体由 `DeepSeekClient._body` 组装：开思考时带 `thinking.enabled` + `reasoning_effort` 且不传 `temperature`（思考模式下 API 会忽略），关思考时带 `thinking.disabled` + `temperature`。收尾校验 `verify_completion` 重新开思考，拿“已执行计划 + 最终场景状态”判断 `{"aligned": true/false, "reason", "steps"}`：一致则结束，不一致且给出修正步骤就再跑一轮（受 `max_replans` 限制），不一致但无步则记录“最终校验与任务目标不一致”；若状态已验证（物体确实停在预期放置点），模型的否定意见会被状态覆盖；模型 API 出错时按执行结果成立处理。`DemoPlan.model/thinking` 与 `FeedbackDecision.model/thinking` 记录本次请求实际用的模型与开关，日志标出 `判定[deepseek/deepseek-flash·不思考]` 与 `最终校验[deepseek/deepseek-flash·思考]`
+- 执行器：`ActionChunkRunner` 每个控制周期用 `FlowActionExpert` 生成关节动作块，按 `MAX_COMMAND_RATE_RAD_S` 限速回放；抓取/放置按 approach → descend → close/open → lift/retreat 分阶段执行
+- 状态反馈闭环（agent 式）：每个技能结束后回读真实状态（TCP、夹爪开合度、各目标位置与到 TCP 的距离、可动刚体位置、物体位移、是否真的夹到物体）作为成功判据；`pick` 不再“发过指令就算成功”，而要求目标物体确实随夹爪抬升。必要时把状态回传给 DeepSeek 判定是否完成并给出修正步骤（最多 3 次重规划，规则回退会自动重试一次或直接终止）；若连续 2 次失败且物体被推移 ≥2 cm（例如多指手反复把方块推走），直接终止而不是继续空转
+- 夹爪适配建议：DexSuite 单臂任务（`pick_place` / `lift` / `stack`）按平行夹爪设计，抓取演示用 `robotiq`；`ability` / `inspire` 等多指手能跑 `reach`（靠近、合拢、抬升），但在 5 cm 方块上用脚本化开合抓不住（会压穿/推走方块），系统会判定失败并终止
+- 相对位置规划：`move` 支持相对当前 TCP 的增量 `{"relative": true, "dx": .., "dy": .., "dz": ..}`（限幅 ±0.6 m），更适合“差几厘米”的闭环修正；绝对坐标 `x/y/z` 仍照旧支持
+- 多轮对话：控制器保留对话历史（指令 + 上一轮计划 + 状态反馈/判定），下一句指令（如“手往前一点”）会把历史带给规划器；界面日志按“第 N 轮”追加不覆盖，重置环境时清空对话
+- 跨轮连续性：上一轮已经夹住目标时，新一轮的 `pick` 不会重新张开夹爪（否则物体就被丢下），而是判定为“已在夹爪中”直接跳过并继续后续步骤；夹爪闭合类 `grip` 指令的成败改为看“是否真的合拢到物体上”（夹着方块时夹爪停在 0.5 左右也算成功，不再要求夹到 1.0），状态反馈里也会显式回传 `gripper currently holds an object`，避免模型把悬空的物体误判成桌面高度
+- “放到边上/旁边/beside”语义：指令里出现边上/旁边/一侧/隔壁/next to/beside/side of 时，`place` 会按目标位置的水平偏移（默认 6 cm，`offset` 参数限幅 ±0.2 m）执行，物体落在标记球一侧而不是与之重叠；注意 DexSuite 自带的 `task_success` 要求 3 cm 内，所以按“边上”语义摆放后环境自带的成功标记可能仍为 `False`
+- 放置高度按几何算、不“丢下去”：`place` 的释放高度 = 落点正下方的支撑面（叠在另一个物体上时取那个物体的顶面，否则取桌面）+ 手中物体半高 + 2 mm，TCP 目标再由实测“物体中心 − TCP”偏移反推，所以释放时物体就在接触面上而不是从空中掉落；`offset` 仅取水平分量（`dz` 忽略），需要叠高时直接把 `place` 目标指向那个物体的 target 即可。目标列表会带上每个可动体的真实尺寸（`size 0.050x0.050x0.050 m`，`obs.target_sizes`）并同步给规划/反馈提示词，模型算“紧贴/拼成长方形”的偏移时用得上；`place` 的成败与“已完成”短路判定都同时校验水平位置和**高度**（叠到别处/蒋到桌面上会被判失败而不是当作完成）
+- 判定不空转：最终步骤 `place` 成功且实际物体真的停在预期放置点（水平 10 cm 内）时，直接判定本轮完成，不再把状态回传给模型重新判定——避免模型盯着 `task_success=False`（偏移摆放时必然为 False）或“物体在桌面上”反复要求重抓；`stop` 步骤是规划器的“拒绝执行”结论（例如要求抓固定标记球），同样直接结束本轮，不再触发修正/重试循环；状态反馈里会额外给出 `intended place target`、最近可动体到该点的距离，并在提示里说明 `task_success` 只按环境自带 3 cm 标记容差计算
+- 防卡死 / 自适应抓取：按夹爪包围盒自动计算抓取深度，多指手（如 Ability）手指伸出 TCP 很多时不会把手指插进桌面；每个运动阶段有受阻（1.2 s 无进展）与超时（15 s）保护，受阻的 descend 直接进入 close，其它阶段受阻或 IK 无解则中止该步骤并交给反馈闭环
+- 物理稳定性补丁：`ability` / `inspire` 的 URDF 带 `<mimic>`，Genesis 用 entity 内局部关节索引解析等式约束会把幻力加到无关自由度上（方块在首个物理步就被弹飞）；导入时会自动生成去除 mimic、网格路径绝对化的 URDF 副本
+- 严格物理交互：不提供任何物体吸附/瞬移，抓取完全由夹爪与方块的接触摩擦决定（`dexsuite_env` 只读取观测记录“被夹住的物体”，用于规划放置位置，从不改变物体状态）。为保证纯物理夹持稳定，抓取阶段将 TCP 下探到方块中心附近（`GRASP_DEPTH_OFFSET`），放置高度按实测“物体中心 − TCP”偏移量计算
+- 目标可抓取性：适配器会按“目标位置是否对得上可动刚体”自动标注每个 target：`pick_place` 的 `cube_pos` 标为 `graspable object`，`reach` 的目标球与 `goal_pos` 标为 `fixed marker`（固定、无碰撞，物理上无法抓）；规划器会拒绝对固定标记执行 `pick`，规则回退改为“靠近 → 合手 → 抬升”
+- 不偷换目标：指令要求抓的是固定标记（如 `pick_place` 的红色目标小球 `goal_pos`、`reach` 的目标球）时，规划器不会“就近抓个方块代替”，而是直接输出 `stop` 并在计划面板/日志里说明“xxx 是固定标记（fixed marker），物理上无法抓取；不会用其它物体代替，本轮结束”（`_enforce_grasp_target`，DeepSeek 与规则规划都过一遍）；中文通用名词（方块/小球/杯子…）现在也能解析到对应目标，混合句“把白色方块放到红色小球左边”能同时识别两个目标
+- 中文输入法：GUI 启动时会检测 Linux 侧输入法（fcitx/fcitx5/ibus）并自动设置 `QT_IM_MODULE`/`GTK_IM_MODULE`/`XMODIFIERS`；WSLg 无法把 Windows 输入法接进 Linux 窗口，检测不到输入法时输入框下方会提示，可先在 Windows 里打字再 `Ctrl+V` 或点输入框旁的「粘贴」按钮，或按提示安装 fcitx5
+- DeepSeek 调用：界面 `auto`/`deepseek` 模式会在计划面板标注 `[deepseek]`、模型名与耗时；`offline` 模式或无 key 时回退规则规划并显示原因
+- 机型缓存：界面会把每个环境上次使用的机械臂/夹爪记录到 `~/.cache/llm_robot/demo_robot_cache.json`（可用 `LLM_ROBOT_DEMO_CACHE` 指定路径），下次启动直接恢复上次的环境与机型，切换环境时自动带回该环境记住的机械臂/夹爪；相同环境+机型重复切换不会重建场景（不重复加载）
+
+```bash
+# 启动 GUI（默认 start 环境 reach，可在界面切换）
+uv run llm-robot demo --env reach
+uv run llm-robot demo --env pick_place --mode deepseek
+uv run llm-robot demo --env reach --mode offline
+uv run llm-robot demo --env pick_place --manipulator ur5 --gripper robotiq
+uv run llm-robot demo --env reach --manipulator gen3 --gripper allegro
+
+# 无界面冒烟：规划 + 动作块执行
+uv run python -c "from llm_robot.demo.controller import DemoController; c=DemoController('pick_place', use_deepseek=False); c.start('pick the cube and place it at the goal'); [c.tick() for _ in range(500)]; print(c.runner.metrics())"
+```
+
+界面内容：
+- 左侧：DexSuite 三路相机实时画面（前视 front / 俯视 overhead / 腕部 wrist）与 TCP/夹爪读数
+- 右侧：环境切换下拉框、机械臂与夹爪下拉框（应用机型会重建环境）、指令输入、执行/重置/暂停按钮、规划结果与执行日志
+
+模块结构：
+- `demo/dexsuite_env.py`：DexSuite 环境适配（`DexSuiteSim`、`import_dexsuite`、IK 求解、观测转换、相机抓取）
+- `demo/planner.py`：DeepSeek/规则的技能级规划（3D 坐标/相对增量 + pick/place 目标名）、可抓取性校验、状态反馈判定与修正步骤
+- `demo/runner.py`：`ActionChunkRunner`，动作块生成与关节级回放执行
+- `demo/controller.py`：环境创建、动作专家构建、运行编排
+- `demo/app.py`：PySide6 窗口（环境切换 + 相机 + 日志）
+
+## 关键设计决策
+
+1. **DeepSeek 只输出技能计划，不输出轨迹**。坐标由 IK 变成关节目标，轨迹由动作专家生成，这是避免"自回归 token 生成高频连续动作"硬伤的核心分工。
+2. **动作专家 = 确定性残差头 + 可选流匹配采样**。对手臂控制这类精确任务，确定性前向（零方差、单次）是正确选择；流匹配分支保留用于多解采样。训练时联合优化，残差基于"当前姿态 → q_target"的线性插值基线。
+3. **异步 + 双缓冲**。System-2 规划在独立线程，System-1 chunk 推理在工作线程，控制循环从缓冲取最近的块并按 100 Hz 线性插值；块将耗尽时提前预取下一块。
+4. **速率限制**。100 Hz 控制周期内单步指令变化 ≤ 4 rad/s × dt，避免执行器抖动，也对模型输出噪声形成物理层保护。
+5. **规划安全校验**。技能白名单、工作空间半径 0.70 m、步数上限 8、grip/wait 值钳位、`stop` 立即冻结指令。
+
+## 目录
+
+```
+src/llm_robot/
+  config.py                 环境变量 / .env 读取（key、base_url、模型、节拍参数）
+  cli.py                    命令行入口（test-api / train-expert / run-suite / run）
+  planning/deepseek_client.py  httpx 实现，重试、错误分类、连通性检查
+  planning/planner.py       System-2 提示词、JSON 解析、安全校验、规则规划器
+  actions/flow_expert.py    System-1 动作专家（残差头 + 流匹配）与数据生成/训练
+  actions/tokenizer.py      路径 1：离散动作 token 与自回归延迟估算
+  execution/runtime.py      慢快解耦运行时（异步规划、异步 chunk、100 Hz 控制）
+  execution/skills.py       技能状态机（reach/grip/home/wait/stop）
+  robot/sim_arm.py          3-DOF 平面臂与解析 IK
+  benchmarks/suite.py       测试集执行与报告
+  benchmarks/rde.py         Robot Daily Exam (RDE) 官方数据集适配
+  reporting.py              终端结果表格
+  demo/dexsuite_env.py      DexSuite 环境适配（切换、IK、观测/动作转换、相机）
+  demo/runner.py            ActionChunkRunner 动作块回放执行
+  demo/planner.py           DexSuite 3D 技能规划（DeepSeek / 规则）
+  demo/controller.py        环境创建、动作专家构建与运行编排
+  demo/app.py               PySide6 桌面界面（环境切换 + 相机 + 日志）
+tests/                      单元测试（核心、mock HTTP、RDE、物体交互）
+benchmarks/                 冒烟测试集 JSON 与路径对比脚本
+data/rde/                   官方 RDE subtasks.jsonl / exams.jsonl（下载所得）
+artifacts/                  训练好的模型与运行报告（gitignored）
+```

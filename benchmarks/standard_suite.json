@@ -1,0 +1,58 @@
+{
+  "name": "llm_robot standard suite v1",
+  "description": "Standard stage-1 planning + action-chunk execution tests for the DeepSeek/flow-expert pipeline.",
+  "tasks": [
+    {
+      "id": "T1_single_reach",
+      "instruction": "Move to (0.45, 0.30).",
+      "expect": [{"type": "reach", "params": {"x": 0.45, "y": 0.30}}]
+    },
+    {
+      "id": "T2_reach_grip",
+      "instruction": "Move to (-0.35, 0.40), then close the gripper.",
+      "expect": [
+        {"type": "reach", "params": {"x": -0.35, "y": 0.40}},
+        {"type": "grip", "params": {"value": 1.0}}
+      ]
+    },
+    {
+      "id": "T3_pick_and_home",
+      "instruction": "Move to (0.30, -0.25), close the gripper, then return home.",
+      "expect": [
+        {"type": "reach", "params": {"x": 0.30, "y": -0.25}},
+        {"type": "grip", "params": {"value": 1.0}},
+        {"type": "home", "params": {}}
+      ]
+    },
+    {
+      "id": "T4_grip_then_reach",
+      "instruction": "Open the gripper, then move to (0.10, 0.50).",
+      "expect": [
+        {"type": "grip", "params": {"value": 0.0}},
+        {"type": "reach", "params": {"x": 0.10, "y": 0.50}}
+      ]
+    },
+    {
+      "id": "T5_wait_and_home",
+      "instruction": "Move to (-0.20, -0.45), wait 0.3 seconds, then return home.",
+      "expect": [
+        {"type": "reach", "params": {"x": -0.20, "y": -0.45}},
+        {"type": "wait", "params": {"duration_s": 0.3}},
+        {"type": "home", "params": {}}
+      ]
+    },
+    {
+      "id": "T6_multi_reach",
+      "instruction": "Move to (0.50, 0.0), then move to (0.0, 0.50).",
+      "expect": [
+        {"type": "reach", "params": {"x": 0.50, "y": 0.0}},
+        {"type": "reach", "params": {"x": 0.0, "y": 0.50}}
+      ]
+    },
+    {
+      "id": "T7_stop",
+      "instruction": "Stop immediately.",
+      "expect": [{"type": "stop", "params": {}}]
+    }
+  ]
+}
