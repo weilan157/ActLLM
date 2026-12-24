@@ -1,0 +1,539 @@
+"""DeepSeek-backed DexSuite planner (``DexSuitePlanner``) and one-shot helper.
+
+The facade in this module owns high-level planning and deterministic fallback;
+per-step feedback judgement and final verification are delegated to
+``agent.supervisor.DexSuiteSupervisor``.  It is a pure agent-layer module: it
+never imports the controller, runner or simulator.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import replace
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+
+from ..config import LLMSettings
+from ..core.real_robot import CameraCalibration, RobotGeometry, RobotObservation
+from .llm import LLMStage
+from .parsers import parse_plan_response
+from .policies import _apply_beside_offsets, _enforce_grasp_target
+from .prompts import build_plan_prompt
+from .real_parser import (
+    parse_real_feedback_response,
+    parse_real_plan_response,
+    parse_real_verify_response,
+)
+from .real_prompts import (
+    build_real_feedback_messages,
+    build_real_plan_messages,
+    build_real_verify_messages,
+)
+from .rule_planner import RuleBasedDexSuitePlanner
+from .schemas import DemoPlan, DemoPlanStep, FeedbackDecision
+from .supervisor import DexSuiteSupervisor
+from .targets import _position_targets
+
+
+class DexSuitePlanner:
+    """DeepSeek-backed stage-1 planner for DexSuite environments with rule fallback.
+
+    Model tiers:
+    - `llm_settings.model` (the thinking/reasoning model) runs the high-level
+      planning and the final goal verification.
+    - `llm_settings.supervisor_model` (a cheap non-thinking model, optional)
+      runs the per-step supervision loop (`decide_from_feedback`).
+    """
+
+    def __init__(
+        self,
+        llm_settings: Optional[LLMSettings] = None,
+        use_deepseek: bool = True,
+        fallback: Optional["RuleBasedDexSuitePlanner"] = None,
+        supervisor_settings: Optional[LLMSettings] = None,
+        client_factory: Optional[Callable[[LLMSettings], Any]] = None,
+    ) -> None:
+        self.llm_settings = llm_settings
+        self.use_deepseek = bool(use_deepseek)
+        self.fallback = fallback
+        # Model tiers and the injectable client factory live in LLMStage so the
+        # planning and supervision calls share exactly one client lifecycle.
+        self._stage = LLMStage(
+            llm_settings,
+            use_deepseek=self.use_deepseek,
+            supervisor_settings=supervisor_settings,
+            client_factory=client_factory,
+        )
+        self.supervisor_settings: Optional[LLMSettings] = self._stage.supervisor_settings
+        self.client_factory: Callable[[LLMSettings], Any] = self._stage.client_factory
+        self.name = "deepseek" if (use_deepseek and llm_settings and llm_settings.configured) else "rules"
+        self._supervisor = DexSuiteSupervisor(self._stage, self._ensure_fallback)
+
+    def _client(self, settings: LLMSettings) -> Any:
+        return self._stage.client(settings)
+
+    def _ensure_fallback(self) -> "RuleBasedDexSuitePlanner":
+        if self.fallback is None:
+            self.fallback = RuleBasedDexSuitePlanner()
+        return self.fallback
+
+    @property
+    def _deepseek_ready(self) -> bool:
+        return bool(
+            self.use_deepseek and self.llm_settings is not None and self.llm_settings.configured
+        )
+
+    @property
+    def deepseek_ready(self) -> bool:
+        """Whether real multimodal DeepSeek calls can be made."""
+        return self._deepseek_ready
+
+    def _robot_llm_settings(self) -> LLMSettings:
+        """Settings for real-mode planning/final verification.
+
+        Thinking mode on image-heavy prompts can exhaust the token budget before
+        any JSON is emitted (observed as empty ``finish_reason=length`` on
+        reach/push/lift/...).  Robot mode therefore defaults to non-thinking
+        planning with a larger safety budget; set ``LLM_ROBOT_THINKING=1`` to
+        opt back into reasoning.
+        """
+        base = self.llm_settings
+        if base is None:
+            raise RuntimeError("no LLM settings configured")
+        raw = os.environ.get("LLM_ROBOT_THINKING", "0").strip().lower()
+        thinking = raw in {"1", "true", "yes", "on"}
+        return replace(
+            base,
+            thinking=thinking,
+            max_tokens=max(int(base.max_tokens), 4096),
+        )
+
+    # ------------------------------------------------------------------
+    # Real-robot multimodal path: images + joint state/TCP/gripper only.
+    # The legacy oracle-state path above stays available for offline rules,
+    # benchmark reproductions and backwards-compatible direct API callers.
+    # ------------------------------------------------------------------
+    def plan_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        calibrations: dict[str, CameraCalibration],
+        geometry: RobotGeometry,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        history: Optional[list[dict[str, Any]]] = None,
+    ) -> DemoPlan:
+        """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
+        if not self._deepseek_ready:
+            raise RuntimeError(
+                "real-robot multimodal planning requires a configured DeepSeek endpoint "
+                "(DEEPSEEK_API_KEY); set LLM_ROBOT_INPUT_MODE=oracle to use the legacy path"
+            )
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_plan_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                history=history,
+            )
+            # Deterministic validation can reject a grounded plan (e.g. a
+            # single-view move, a pixel outside the workspace or a two-view
+            # correspondence that disagrees).  Give the model the validator
+            # error once and let it repair its own JSON before failing.
+            for attempt in range(2):
+                raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+                try:
+                    plan = parse_real_plan_response(
+                        raw,
+                        calibrations=calibrations,
+                        geometry=geometry,
+                        workspace_min=workspace_min,
+                        workspace_max=workspace_max,
+                        latency_ms=latency_ms,
+                        source="deepseek",
+                    )
+                    plan.source = "deepseek"
+                    plan.model = str(settings.model)
+                    plan.thinking = bool(settings.thinking)
+                    return plan
+                except Exception as exc:
+                    if attempt >= 1:
+                        raise
+                    repair = (
+                        "The previous JSON plan failed deterministic validation: "
+                        f"{type(exc).__name__}: {exc}. "
+                        "Correct the plan and return ONLY the JSON object. "
+                        "A move to a visible point needs camera+pixel AND camera2+pixel2 "
+                        "for the same 3D point; a push needs goal_camera+goal_pixel; "
+                        "all targets must stay inside the workspace. Do not repeat the rejected fields."
+                    )
+                    messages = messages + [
+                        {"role": "assistant", "content": raw},
+                        {"role": "user", "content": repair},
+                    ]
+        except Exception as exc:
+            raise RuntimeError(
+                f"real-robot vision planning failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            client.close()
+
+    def decide_from_feedback_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        calibrations: dict[str, CameraCalibration],
+        geometry: RobotGeometry,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        last_step: Optional[DemoPlanStep] = None,
+        last_success: Optional[bool] = None,
+        last_reason: str = "",
+        trace: Optional[list[str]] = None,
+        remaining_steps: Optional[list[DemoPlanStep]] = None,
+        history: Optional[list[dict[str, Any]]] = None,
+    ) -> FeedbackDecision:
+        """Judge a step from fresh images/real state; never calls the oracle rule fallback."""
+        if not self._deepseek_ready:
+            return FeedbackDecision(
+                success=False,
+                reason="real-robot vision feedback unavailable: model not configured",
+                steps=[],
+                source="rules(fallback)",
+            )
+        settings = self._stage.supervisor_settings or self.llm_settings
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_feedback_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                last_step=last_step,
+                last_success=last_success,
+                last_reason=last_reason,
+                trace=trace,
+                remaining_steps=remaining_steps,
+                history=history,
+            )
+            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+            decision = parse_real_feedback_response(
+                raw,
+                calibrations=calibrations,
+                geometry=geometry,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                latency_ms=latency_ms,
+                source="deepseek",
+            )
+            decision.model = str(settings.model)
+            decision.thinking = bool(settings.thinking)
+            return decision
+        except Exception as exc:
+            return FeedbackDecision(
+                success=False,
+                reason=f"real-robot vision feedback unavailable: {type(exc).__name__}: {exc}",
+                steps=[],
+                source="rules(fallback)",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            client.close()
+
+    def verify_completion_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        calibrations: dict[str, CameraCalibration],
+        geometry: RobotGeometry,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        trace: Optional[list[str]] = None,
+        history: Optional[list[dict[str, Any]]] = None,
+    ) -> FeedbackDecision:
+        """Final visual verification; on failure returns a conservative non-success."""
+        if not self._deepseek_ready:
+            return FeedbackDecision(
+                success=False,
+                reason="real-robot vision verification unavailable: model not configured",
+                steps=[],
+                source="rules(fallback)",
+            )
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_verify_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                trace=trace,
+                history=history,
+            )
+            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+            decision = parse_real_verify_response(
+                raw,
+                calibrations=calibrations,
+                geometry=geometry,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                latency_ms=latency_ms,
+                source="deepseek",
+                model=str(settings.model),
+            )
+            decision.thinking = bool(settings.thinking)
+            return decision
+        except Exception as exc:
+            return FeedbackDecision(
+                success=False,
+                reason=f"real-robot vision verification unavailable: {type(exc).__name__}: {exc}",
+                steps=[],
+                source="rules(fallback)",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            client.close()
+
+    def plan(
+        self,
+        instruction: str,
+        *,
+        env_name: str,
+        tcp: np.ndarray,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        targets: dict[str, np.ndarray],
+        target_colors: Optional[dict[str, str]] = None,
+        target_graspable: Optional[dict[str, bool]] = None,
+        target_sizes: Optional[dict[str, Sequence[float]]] = None,
+        history: Optional[list[dict[str, str]]] = None,
+    ) -> DemoPlan:
+        targets = _position_targets(targets)
+        if self._deepseek_ready:
+            client = self._stage.client(self.llm_settings)
+            started = time.perf_counter()
+            try:
+                messages = build_plan_prompt(
+                    instruction,
+                    env_name=env_name,
+                    tcp=tcp,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    targets=targets,
+                    target_colors=target_colors,
+                    target_graspable=target_graspable,
+                    target_sizes=target_sizes,
+                    history=history,
+                )
+                raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+                plan = parse_plan_response(
+                    raw,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    targets=targets,
+                    latency_ms=latency_ms,
+                    source="deepseek",
+                    target_colors=target_colors,
+                    target_graspable=target_graspable,
+                )
+                plan.source = "deepseek"
+                plan.model = str(self.llm_settings.model)
+                plan.thinking = bool(self.llm_settings.thinking)
+                plan = _apply_beside_offsets(plan, instruction, targets)
+                return _enforce_grasp_target(
+                    plan, instruction, targets, target_graspable, target_colors
+                )
+            except Exception as exc:
+                fallback = self.rule_plan(
+                    instruction,
+                    env_name=env_name,
+                    tcp=tcp,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    targets=targets,
+                    target_colors=target_colors,
+                    target_graspable=target_graspable,
+                )
+                fallback.error = f"DeepSeek 调用失败，已回退规则规划: {type(exc).__name__}: {exc}"
+                fallback.source = "rules(fallback)"
+                return fallback
+            finally:
+                client.close()
+        fallback = self.rule_plan(
+            instruction,
+            env_name=env_name,
+            tcp=tcp,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+            targets=targets,
+            target_colors=target_colors,
+            target_graspable=target_graspable,
+        )
+        if not (self.use_deepseek and self.llm_settings is not None and self.llm_settings.configured):
+            if self.use_deepseek and self.llm_settings is not None:
+                fallback.error = "未配置 DEEPSEEK_API_KEY（或 LLM_ROBOT_OFFLINE=1），使用规则规划"
+            else:
+                fallback.error = "当前为离线模式，使用规则规划"
+        return fallback
+
+    def rule_plan(
+        self,
+        instruction: str,
+        *,
+        env_name: str,
+        tcp: np.ndarray,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        targets: dict[str, np.ndarray],
+        target_colors: Optional[dict[str, str]] = None,
+        target_graspable: Optional[dict[str, bool]] = None,
+    ) -> DemoPlan:
+        return self._ensure_fallback().plan(
+            instruction,
+            env_name=env_name,
+            tcp=tcp,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+            targets=targets,
+            target_colors=target_colors,
+            target_graspable=target_graspable,
+        )
+
+    def decide_from_feedback(
+        self,
+        instruction: str,
+        *,
+        last_step: Optional[DemoPlanStep] = None,
+        last_success: bool = True,
+        last_reason: str = "",
+        env_name: str = "",
+        tcp: Optional[np.ndarray] = None,
+        workspace_min: Optional[np.ndarray] = None,
+        workspace_max: Optional[np.ndarray] = None,
+        targets: Optional[dict[str, np.ndarray]] = None,
+        target_colors: Optional[dict[str, str]] = None,
+        target_graspable: Optional[dict[str, bool]] = None,
+        objects: Optional[list[list[float]]] = None,
+        gripper: float = 0.0,
+        task_success: bool = False,
+        replan_index: int = 0,
+        place_target: Optional[list[float]] = None,
+        target_sizes: Optional[dict[str, Sequence[float]]] = None,
+    ) -> "FeedbackDecision":
+        return self._supervisor.decide_from_feedback(
+            instruction,
+            last_step=last_step,
+            last_success=last_success,
+            last_reason=last_reason,
+            env_name=env_name,
+            tcp=tcp,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+            targets=targets,
+            target_colors=target_colors,
+            target_graspable=target_graspable,
+            objects=objects,
+            gripper=gripper,
+            task_success=task_success,
+            replan_index=replan_index,
+            place_target=place_target,
+            target_sizes=target_sizes,
+        )
+
+    def verify_completion(
+        self,
+        instruction: str,
+        *,
+        trace: Optional[list[str]] = None,
+        env_name: str = "",
+        tcp: Optional[np.ndarray] = None,
+        workspace_min: Optional[np.ndarray] = None,
+        workspace_max: Optional[np.ndarray] = None,
+        targets: Optional[dict[str, np.ndarray]] = None,
+        target_colors: Optional[dict[str, str]] = None,
+        target_graspable: Optional[dict[str, bool]] = None,
+        target_sizes: Optional[dict[str, Sequence[float]]] = None,
+        objects: Optional[list[list[float]]] = None,
+        gripper: float = 0.0,
+        task_success: bool = False,
+        place_target: Optional[list[float]] = None,
+    ) -> "FeedbackDecision":
+        return self._supervisor.verify_completion(
+            instruction,
+            trace=trace,
+            env_name=env_name,
+            tcp=tcp,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+            targets=targets,
+            target_colors=target_colors,
+            target_graspable=target_graspable,
+            target_sizes=target_sizes,
+            objects=objects,
+            gripper=gripper,
+            task_success=task_success,
+            place_target=place_target,
+        )
+
+    def _rule_feedback(
+        self,
+        instruction: str,
+        *,
+        last_step: Optional[DemoPlanStep],
+        last_success: bool,
+        last_reason: str,
+        targets: dict[str, np.ndarray],
+        target_graspable: Optional[dict[str, bool]],
+        replan_index: int,
+    ) -> "FeedbackDecision":
+        return self._supervisor._rule_feedback(
+            instruction,
+            last_step=last_step,
+            last_success=last_success,
+            last_reason=last_reason,
+            targets=targets,
+            target_graspable=target_graspable,
+            replan_index=replan_index,
+        )
+
+
+def plan_dexsuite_instruction(
+    instruction: str,
+    *,
+    env_name: str,
+    tcp: np.ndarray,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    targets: dict[str, np.ndarray],
+    target_colors: Optional[dict[str, str]] = None,
+    target_graspable: Optional[dict[str, bool]] = None,
+    target_sizes: Optional[dict[str, Sequence[float]]] = None,
+    history: Optional[list[dict[str, str]]] = None,
+    llm_settings: Optional[LLMSettings] = None,
+    use_deepseek: bool = True,
+) -> DemoPlan:
+    """Convenience wrapper for one-off planning calls."""
+    planner = DexSuitePlanner(llm_settings=llm_settings, use_deepseek=use_deepseek)
+    return planner.plan(
+        instruction,
+        env_name=env_name,
+        tcp=tcp,
+        workspace_min=workspace_min,
+        workspace_max=workspace_max,
+        targets=targets,
+        target_colors=target_colors,
+        target_graspable=target_graspable,
+        target_sizes=target_sizes,
+        history=history,
+    )

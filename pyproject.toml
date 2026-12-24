@@ -11,10 +11,16 @@ dependencies = [
     "pyside6>=6.12.1",
     "mujoco>=3.17.0",
     "dexsuite>=0.1.0",
+    "pandas>=2.3.3",
+    "pyarrow>=25.0.1",
+    "pillow>=11.3.0",
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=7.1.0",
+]
 
 [project.scripts]
 llm-robot = "llm_robot.cli:main"
@@ -30,3 +36,19 @@ packages = ["src/llm_robot"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-p no:launch_ros -p no:launch_testing"
+markers = [
+    "unit: fast deterministic tests with no simulator/network",
+    "integration: tests using real DexSuite or a clean-process UI runtime",
+    "e2e: real console-entrypoint and generated-artifact checks",
+    "live_api: self-skipping with-key DeepSeek API tests",
+    "performance: latency/throughput budget gates",
+    "snapshot: golden/expected deterministic plan or CLI output checks",
+]
+
+[tool.coverage.run]
+source = ["llm_robot"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 70

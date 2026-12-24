@@ -1,0 +1,289 @@
+# ActLLM 架构说明（模块化重构版）
+
+本文说明 2026-12 重构后的代码分层、线程模型、缓存策略、标准数据格式与兼容边界。
+旧导入路径全部保留为薄门面，现有脚本与 84 个原始测试不需要改动。
+
+## 1. 分层与目录
+
+```
+src/llm_robot/
+├── core/                    # 无重依赖的基础层（常量、共享契约）
+│   ├── constants.py         # POSITION_SCALE / VELOCITY_SCALE（模型与仿真共用）
+│   ├── protocols.py         # RobotEnv / Policy / Planner / FrameSink 等结构化 Protocol
+│   └── real_robot.py        # RobotObservation（图像+q/qd/gripper/TCP）+ 相机标定/反投影 + RobotGeometry
+├── models/                  # 模型层：只处理数组/张量，不依赖 UI、Agent、仿真运行时
+│   ├── action_expert.py     # FlowActionExpert + FlowActionExpert 训练/评估
+│   ├── action_types.py      # ActionChunk
+│   ├── tokenizer.py         # 离散动作 token（路径 1 基准）
+│   ├── deepseek_client.py   # httpx DeepSeek Chat Completions 客户端
+│   └── __init__.py          # 懒导出
+├── agent/                   # Agent 层：规划、监督、执行、编排、后台会话
+│   ├── schemas.py           # DemoPlanStep / DemoPlan / FeedbackDecision
+│   ├── targets.py           # 目标名/颜色/中文名称解析
+│   ├── policies.py          # beside offset、fixed-marker 防替换策略
+│   ├── prompts.py           # System-2 规划 / 反馈 / 最终校验提示词
+│   ├── real_prompts.py      # 真机多模态 prompt（图像 + q/qd/gripper/TCP；无 targets/task_success）
+│   ├── real_parser.py       # camera+pixel → target_xyz（标定反投影 / workspace 校验）
+│   ├── validation.py        # JSON 计划的技能白名单/限幅/工作空间校验
+│   ├── parsers.py           # 三类 JSON 响应解析
+│   ├── llm.py               # LLMStage：模型分层、client_factory、计时
+│   ├── rule_planner.py      # 规则规划器（无网络 fallback）
+│   ├── supervisor.py        # 逐步监督 + 最终校验（thinking 开关分层）
+│   ├── deepseek_planner.py  # DexSuitePlanner 门面（plan/rule_plan/feedback/verify）
+│   ├── executor.py          # ActionChunkRunner：技能 phase、动作块、限速、计时
+│   ├── orchestrator.py      # DemoController：装配、多轮会话、状态反馈闭环
+│   ├── expert_cache.py      # 按机器人几何/训练配方缓存 demo 动作专家（组合层）
+│   └── session.py           # AgentSession：后台线程命令/快照/控制器 LRU/IK 预热
+├── simulation/              # 仿真层：只依赖 NumPy/各自后端
+│   ├── planar_arm.py        # 3-DOF 平面 PD 臂 + 解析 IK（原 robot/sim_arm.py）
+│   ├── synthesis.py         # PD rollout 合成训练数据（原在 flow_expert.py 中）
+│   └── dexsuite/
+│       ├── catalog.py       # 轻量静态机器人目录（不导入 torch）
+│       ├── bootstrap.py     # torch.jit/dynamo 兼容、mimic URDF 补丁、目录缓存、Windows 控制台兼容
+│       └── adapter.py       # DexSuiteSim / DexSuiteObservation / IK / 抓取状态 / camera_calibrations()
+├── ui/                      # Qt 层：只消费快照、只发命令
+│   ├── app.py               # run_demo / QApplication 入口
+│   ├── window.py            # DemoWindow（布局、按钮、定时轮询、QPixmap 渲染）
+│   ├── robot_cache.py       # 每个环境上次使用的机械臂/夹爪
+│   ├── ime.py               # WSLg/Linux 输入法桥接检测
+│   └── qt_utils.py          # 字体、相机帧 -> QPixmap
+├── vision/                  # 纯 NumPy 视觉工具（不依赖 torch/Qt/仿真）
+│   └── video_compression.py # original 全帧基线 vs Astra 成对块 SSIM 视觉 token 压缩
+├── datasets/
+│   └── lerobot/             # LeRobot v3.0 对齐的数据层（Parquet）
+│       ├── schema.py        # info.json/features/DatasetSchema
+│       ├── stats.py         # 统计量（min/max/mean/std/count）
+│       ├── writer.py        # LeRobotDatasetWriter（真实 pandas+pyarrow Parquet）
+│       ├── reader.py        # LeRobotDataset / Episode / 动作窗口 / delta_timestamps
+│       ├── adapter.py       # canonical 观测-动作映射、gripper 编码、condition 还原
+│       ├── export.py        # 合成 pairs -> v3 数据集
+│       ├── recording.py     # Demo 轨迹（on_transition）-> v3 数据集
+│       └── validate.py      # 元数据/索引/帧/统计量一致性校验
+├── execution/               # 平面 100 Hz runtime + 技能（仍由 benchmarks/CLI 使用）
+├── planning/                # 平面 stage-1 planner；deepseek_client 已迁到 models（旧路径为 shim）
+├── benchmarks/              # 标准集、RDE 评测（测试/评测环境）
+├── cli.py                   # 唯一 CLI composition root（重依赖全部按命令懒加载）
+└── demo/                    # 旧 demo 路径，逐一 re-export 新实现（不承载业务逻辑）
+```
+
+> `core/protocols.py` 只描述接口（`typing.Protocol`），用于说明可替换边界；当前
+> `DexSuiteSim`、`ActionChunkRunner` 仍保留其专用方法以兼容测试，不强迫其继承 Protocol。
+
+## 2. 依赖方向（禁止反向）
+
+```
+core.types/constants  <──────────────────────────────┐
+      ▲                                               │
+ models  ──> core                               datasets (numpy/pandas/pyarrow)
+      ▲                                          ▲
+ simulation ──> core                             │
+      ▲                                          │
+ agent (planner / executor / orchestrator / session) ──> models, simulation
+      ▲                                          │
+      └──────────── datasets.recording ──────────┘  (record-demo 组合层)
+      ▲
+ ui ──> agent.session + simulation.dexsuite.catalog + config（不导入 torch/Genesis/DexSuite）
+      ▲
+ cli / benchmarks（composition root，按命令懒加载）
+```
+
+- `ui/window.py` 不导入 PyTorch、DexSuite、Genesis、httpx，也不执行 `sim.step`/`capture_images`/`DemoController`。
+- `models/action_expert.py` 不再导入 `SimArm`；训练数据生成已移到 `simulation/synthesis.py`。
+- `simulation/**` 不导入 `agent`/`models`/`ui`/`demo`；只依赖 NumPy（DexSuite adapter 额外依赖 torch 做 IK）。
+- 旧路径（`actions/*`、`planning/*`、`robot/*`、`demo/*`）只是 re-export 门面；新代码不依赖门面。
+- `llm_robot.cli` 只在子命令函数内部懒加载重依赖，`llm-robot --help` 约 0.1 s。
+
+架构守卫测试见 `tests/test_architecture.py`：子进程 import 断言、AST 依赖边界、旧/新对象同一性。
+规划层另有 61 项测试（`tests/test_agent_modules.py`）锁定原符号、签名、prompt 逐字节一致性与依赖图。
+
+## 3. UI 不再卡顿：后台 AgentSession
+
+旧实现（基线）所有工作都在 Qt 主线程：
+
+| 阻塞源 | 基线耗时 | 影响 |
+|---|---:|---|
+| 窗口构造（import dexsuite + 建场 + 专家 + 首渲染） | 21.76 s（启动到首帧 23.6 s） | 窗口几乎假死 |
+| 环境切换重建场景 | 6.2–8.0 s / 次（切回已用过的也一样） | 下拉/切换冻结 |
+| DeepSeek `plan` | 0.50–1.73 s（timeout 30 s×重试 → 最坏 90 s+） | 点击执行即冻结 |
+| DeepSeek feedback / verify | 同客户端同步调用 | 每个技能/结束校验冻结 |
+| 每个新场景首次 IK | 2.3–7.0 s | 第一次执行卡死 |
+| 三路相机暖渲染 | 3.4–4.5 ms；首渲染 0.3 s | 叠加在 tick 中 |
+
+新实现由 `agent/session.py::AgentSession` 独占一个后台线程，依次负责：
+
+1. 懒导入 torch / dexsuite / 构建 DexSuite 场景（`DemoController` 只在此线程 import）。
+2. 加载/训练动作专家（优先磁盘缓存）、预热 IK。
+3. 执行 `controller.start()`（含同步 DeepSeek HTTP）与每一步 `controller.tick(1)`。
+4. 在 worker 内完成 `capture_images()`（Genesis 的 GL 上下文自始至终属于同一线程）。
+5. 以不可变 `SessionSnapshot` 发布状态；含 `state / status / plan_text / log_text /
+   tcp / metrics / images / image_revision / busy / paused / available_* / gripper_map`。
+6. `AgentSession` 不使用 Qt；也可用于无界面脚本/测试。
+
+`ui/window.py` 仅：
+- 构造静态控件（不查询 DexSuite；目录常量来自 `simulation/dexsuite/catalog.py`）。
+- 用 33 ms `QTimer` 轮询 `snapshot().revision`；只有 revision 变化才刷新控件。
+- 把 NumPy RGB 帧在 GUI 线程转 `QPixmap`（`ui/qt_utils.py`）。
+- 通过 `session.run / load / reset / set_paused / close` 投递命令；按钮状态由快照驱动，避免重入。
+
+### 验证数字（本机 Windows，RTX 3080 未用，RTX 3080 机器；torch 2.16 CPU，DexSuite 0.1.0）
+
+- **窗口构造 + `show()`：0.031 s**（基线 21.76 s / 到首帧 23.6 s）。
+- **加载期间事件循环最大间隔：约 0.60 s**（含首次导入时的 GIL 竞争；此前为 10 秒级无响应）。
+- **点击执行到完成期间事件循环最大间隔：0.018 s**（`ui-session-smoke.log`）。
+- **最终版在线冒烟**（`ui-session-smoke-online.log`，`--mode auto`）：构造 + `show()` 0.032 s；
+  环境就绪 22.62 s；`deepseek-flash` 思考规划 3358 ms；点击到完成 5.58 s（含最终校验），
+  期间事件循环最大间隔 **0.015 s**。
+- 环境**首次**就绪约 20–25 s（上游 Genesis 建场/import 约 20 s + IK 预热约 2.4 s；没有虚报为更快）；
+  期间窗口立即显示“后台加载…”并可移动、重绘、点关闭。
+- **切回已加载过的环境：0.02 s**（缓存复用；基线 6.2–8.0 s）。复用后执行正常。
+- IK 预热后首个执行 1 步 move：约 0.4 s wall（基线首个 tick 最大 2.43 s）。
+- 专家缓存：命中 load 约 9 ms（基线每次 7↔6 DoF 切换重训 200 ms+；新进程首次训练约 1.6 s）。
+- 动作专家推理约 0.08 ms/次，不是瓶颈；相机分辨率 64–224 像素暖渲染相近，因此不靠降分辨率。
+
+### 控制器 LRU 缓存与内存
+
+- `AgentSession` 以 `(env, manipulator, gripper, mode, model_path, camera_size, seed)` 为 key
+  缓存已构建的 `DemoController`，默认最多保留 **2** 个非活动场景；命中时 `reset()` + 刷新相机，不重建。
+- 设置 `LLM_ROBOT_CONTROLLER_CACHE_SIZE=0` 可关闭缓存（关闭后旧场景立即 `close`）。
+- 每个场景约 0.4–1.3 GB RSS；缓存上限可调。淘汰/关闭时 `close()` + 丢引用 + `gc.collect()`。
+- `AgentSession.close()` 先停循环，再在 worker 线程释放所有场景；UI 不直接操作 scene。
+- 动作专家磁盘缓存位于 `~/.cache/llm_robot/experts/`（`LLM_ROBOT_EXPERT_CACHE` 可覆盖为目录），
+  key 覆盖 joint_dim、关节限位、控制周期、网络超参、训练种子/步数；损坏缓存自动重训并原子替换。
+
+### 仍存在的限制
+
+- 首次冷加载的绝对时间瓶颈在上游：`import dexsuite`（torch/Genesis/Quadrants，约 5.7 s）+
+  `gs.Scene.build`（约 8–9 s）+ 物理/IK 首次编译；不在本项目能安全消除的范围内。
+  已将“待机等待”变为“可交互的后台加载”，并用缓存消除重复构建。
+- **Genesis/Quadrants 的线程亲和性**：上游把 LLVM 初始化绑定到首次建场景的线程。桌面应用
+  从进程启动就让 `AgentSession` worker 独占 DexSuite 生命周期（该路径已验证）。同一进程内
+  如果先在其他线程/主线程建过场景，再把新的 `AgentSession` 指向 DexSuite，Quadrants 可能报
+  `std::this_thread::get_id() == main_thread_id_`。集成测试因此用干净子进程复现真实启动路径；
+  不要把同一进程的 DexSuite 主线程测试与 worker 集成混用。
+- 真实窗口的点击/截图验证受本会话桌面控制授权限制；交互链路用同一 `DemoWindow` 的
+  Qt 离屏冒烟日志验证（`artifacts/logs/ui-session-smoke.log`），并补充纯窗口单元测试。
+- 退出时 Genesis 的 atexit 清理仍可能打印 OpenGL GLError（上游清理顺序问题）；退出码为 0。
+
+## 4. 标准格式：LeRobotDataset v3.0 对齐
+
+`src/llm_robot/datasets/lerobot/` 实现的是**真实 Parquet 的 LeRobot v3.0 子集**
+（不含 image/video 特征；tabular state/action 数据可直接用于非视觉策略）。
+
+### 目录与元数据
+
+```
+<dataset_root>/
+├── meta/
+│   ├── info.json                       # codebase_version="v3.0", fps, features, ...
+│   ├── stats.json                      # 每特征 min/max/mean/std/count
+│   ├── tasks.parquet                   # task 字符串为 index，task_index 列
+│   └── episodes/chunk-000/file-000.parquet
+└── data/chunk-000/file-000.parquet
+```
+
+- `features` 含 LeRobot 默认列 `timestamp / frame_index / episode_index / index / task_index`，
+  以及 canonical（`D = arm_dof`）：
+  - `observation.state`：`[q(D), qd(D), gripper.closedness]`，float32，shape `(2D+1,)`
+  - `observation.q_target`：`[q_target(D)]` rad，float32，shape `(D,)`（可选，可关闭）
+  - `action`：`[joint_target(D) rad, gripper.closedness]`，float32，shape `(D+1,)`，
+    **绝对关节目标**（非 delta）；gripper 统一 0=open / 1=closed
+- 状态 q / qd 单位 rad、rad/s；action 为控制目标，不是 100 Hz 插值中间命令；
+  `fps = 20`（DexSuite 控制频率或 chunk 频率）。
+- 每 episode 元数据含 `episode_index/tasks/length/data/chunk_index/data/file_index/
+  dataset_from_index/dataset_to_index/meta/episodes/*` 及逐特征统计。
+- 动作块按 LeRobot 原生的逐帧 `action` + `delta_timestamps` / `get_action_window` 还原，
+  不把整块 flatten 进 action；避免跨 episode 取窗。合成 pair 的 `chunks` 可位精确还原。
+- `validate_dataset` 校验元数据、列/形状、索引连续性、时间戳、字段范围、统计量可重算等；
+  负例测试 23 项。写入依赖 `pandas>=2.3`、`pyarrow>=25`（已加入依赖并锁定在 `uv.lock`）。
+- **未实现**：`observation.images.*` / MP4 视频分片、LeRobot Hub 下载/上传、与 LeRobot
+  官方 `LeRobotDataset` 的运行时交叉校验（本机未安装 `lerobot`，字段按 v3.0 源码对齐并自测）。
+
+### CLI
+
+```powershell
+# 合成 pairs -> LeRobot v3 数据集（D=3 reach，或 --generator joint --joint-dim 7）
+.\.venv\Scripts\llm-robot.exe dataset export --out artifacts\lerobot_reach --generator reach --num-pairs 64 --overwrite
+.\.venv\Scripts\llm-robot.exe dataset inspect artifacts\lerobot_reach
+.\.venv\Scripts\llm-robot.exe dataset validate artifacts\lerobot_reach
+
+# 运行一条真实 DexSuite 指令并记录轨迹（tabular state/action；本机已实测 12 帧、validate OK）
+.\.venv\Scripts\llm-robot.exe record-demo --out artifacts\lerobot_reach_demo `
+  --instruction "move to (0.40, 0.10, 0.35)" --env reach --manipulator franka --gripper robotiq --mode offline --overwrite
+```
+
+`export_pairs`（已有 47 项测试）支持 `reach`（3-DoF，`SimArm`）与 `joint`（任意 D，默认 7），
+输出依次为 `observation.state`、`observation.q_target`、`action`；`load_pairs` / `get_action_window`
+可还原训练输入。`record-demo` 通过 `ActionChunkRunner.on_transition` 的纯回调 seam 记录每个控制周期
+的 pre-step 观测与 canonical command，不修改仿真/模型即可移植到其他机器人。
+
+### 移植到 LeRobot
+
+1. 依赖/环境：把本仓库 `datasets/lerobot` 写出的 `root` 作为 LeRobot 本地数据集目录；在安装了
+   LeRobot v3 读取器的环境里直接读取（tabular 子集，不含视频）。
+2. 策略侧：`observation.state`、`observation.q_target`、`action` 与 `info.json` 一致；
+   接现有 `FlowActionExpert` 时用 `conditions_from_frame` 还原 `[q/2.6, qd/4.0, q_target/2.6]`
+   （缩放只属于模型，不写入数据集）。
+3. 若需要视觉/视频或上游 `LeRobotDataset` 的完整校验，后续安装 `lerobot` 后可直接用官方 reader
+   做交叉验证；本轮未伪称已验证官方库。
+
+## 5. 兼容门面（全部保留，禁止在门面加逻辑）
+
+| 旧路径 | 新 canonical 模块 |
+|---|---|
+| `llm_robot.demo.planner` | `llm_robot.agent.{schemas,targets,policies,prompts,validation,parsers,rule_planner,llm,supervisor,deepseek_planner}` |
+| `llm_robot.demo.controller` | `llm_robot.agent.orchestrator` |
+| `llm_robot.demo.runner` | `llm_robot.agent.executor` |
+| `llm_robot.demo.dexsuite_env` | `llm_robot.simulation.dexsuite.{catalog,bootstrap,adapter}` |
+| `llm_robot.demo.app` | `llm_robot.ui.{app,window,ime,robot_cache,qt_utils}` |
+| `llm_robot.actions.flow_expert` | `llm_robot.models.action_expert`（+ `simulation.synthesis` 的数据生成器） |
+| `llm_robot.actions.types` / `tokenizer` | `llm_robot.models.action_types` / `tokenizer` |
+| `llm_robot.planning.deepseek_client` | `llm_robot.models.deepseek_client` |
+| `llm_robot.robot.sim_arm` | `llm_robot.simulation.planar_arm` |
+| `llm_robot.demo` 包级 `__all__` | 懒加载重导出以上各层；`from llm_robot.demo import app` 仍可用 |
+
+- `demo/planner.py` 保留原 50 个顶层名字（含 `_find_targets_in_order`、`_enforce_grasp_target`、
+  `_validate_steps` 等私有函数）；`demo/runner.py` 保留 `_phase_plan`、`_SkillOutcome` 等。
+- `actions`/`demo` 包 `__init__` 改为 PEP 562 懒导出：`from llm_robot.actions.types import ActionChunk`
+  不再触发 torch 导入（1.75 s → 0.15 s）。
+- 旧 `artifacts/flow_expert.pt` 等 checkpoint 格式不变，`FlowActionExpert.load` 继续可读。
+- CLI 原有 7 个子命令及参数保持不变；只新增 `dataset`、`record-demo`。
+
+## 6. 测试与验证
+
+| 测试文件 | 覆盖 |
+|---|---|
+| `tests/test_core.py`（原有 83） | 规划、解析、流程、DexSuite 集成、规则/执行行为 |
+| `tests/test_deepseek_e2e.py`（原有 1） | mock HTTP 端到端 |
+| `tests/test_agent_modules.py`（61） | 规划层 shim 同一性、签名、prompt SHA、AST 边界、fake client |
+| `tests/test_lerobot_dataset.py`（47） | v3 元数据、Parquet round-trip、stats、窗口、validate 负例、D=3/7 导出 |
+| `tests/test_architecture.py` | 轻量 import 边界、依赖方向、facades、无 UI 重依赖 |
+| `tests/test_recording.py` | `on_transition` → canonical 帧 → LeRobot 数据集 |
+| `tests/test_session.py` | 后台命令/快照/暂停/重置/LRU 缓存（fake controller） |
+| `tests/test_ui_window.py` | 在干净 Qt 子进程中跑 3 项窗口快照/按钮委托检查（fake session + offscreen） |
+| `tests/test_session_integration.py` | 真实 DexSuite 在 worker 线程加载/执行/关闭（干净子进程） |
+| `tests/test_cli_e2e.py` | 真实 `llm-robot.exe` 入口、外部读取产物、损坏数据非零退出 |
+| `tests/test_ui_e2e.py` | 真实 `DemoWindow` + DexSuite 按钮执行与事件循环响应预算 |
+| `tests/test_record_demo_e2e.py` | 真实 `record-demo` → LeRobot v3 → 独立重读/validate |
+| `tests/test_live_deepseek.py` | 带密钥真实 DeepSeek `plan → feedback → verify`（缺 key 自动 skip） |
+| `tests/test_performance.py` / `benchmarks/perf_gate.py` | 用户路径时间预算门禁与 JSON 报告 |
+| `tests/test_snapshots.py` / `tests/snapshots/` | 规则规划 golden 期望输出 |
+| `tests/test_robodojo_protocol.py`（20） | RoboDojo/XR Harness 42 任务协议、252/6300 排程、SR/Score 聚合、严格缺口审计 |
+| `tests/test_video_compression.py`（18） | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线、重建质量与 CLI |
+| `tests/test_real_robot_input.py`（24 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push 技能、step-level 反馈；真实 DexSuite 标定/controller 冒烟 |
+
+运行：
+
+```powershell
+$env:PYTHONUTF8 = '1'
+.\.venv\Scripts\python.exe -m pytest tests -q
+```
+
+当前共收集 **289** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
+录制 3 + 会话/窗口单测 3 + 真实 CLI/UI/录制/worker e2e 6 + 实时 API 2 + 性能 1 + 快照 2 +
+RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 26 + 实时 API 增项 1）。
+最新带覆盖率全量 **289 passed in 373.89s**（0 失败、总行覆盖 78.26%）。
+XR Harness 测试
+标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
+RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；
+视觉 token 压缩算法与实测见 [VIDEO_COMPRESSION.md](VIDEO_COMPRESSION.md)；
+分层命令见 [tests/README.md](../tests/README.md)。

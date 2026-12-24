@@ -1,0 +1,328 @@
+# 真机对齐的多模态 LLM 输入
+
+**目标**：让 System-2 LLM 只使用真机能够提供的信息——RGB 相机图像、关节位置/速度、
+夹爪开合、由正运动学得到的 TCP 位姿、时间、工作空间安全边界——规划与复核任务；
+不再把仿真器的对象列表、目标坐标、颜色、可抓性、尺寸、held 标志或 `task_success`
+喂给模型。
+
+**默认行为**：有可用 DeepSeek 配置且 `LLM_ROBOT_INPUT_MODE=robot`（默认）时，`DemoController`
+走本文件描述的 **robot 模式**。离线/无 key 或无 DeepSeek 时，规则规划仍走原来的 oracle-state
+路径（离线规则需要这些目标名）；也可显式设置 `LLM_ROBOT_INPUT_MODE=oracle` 回退到旧路径作对照。
+旧路径与旧测试完整保留。
+
+## 1. 真机输入契约
+
+`src/llm_robot/core/real_robot.py` 定义 `RobotObservation`：
+
+| 字段 | 真机来源 | LLM 是否可见 |
+|---|---|---|
+| `images: {front, overhead, wrist}` | 标定的 RGB 相机（PNG data URL，作为多模态图像输入） | ✅ 图像本身 |
+| `q` | 关节编码器位置（rad） | ✅ 文本 |
+| `qd` | 关节速度（rad/s）；真机可由编码器差分/滤波得到 | ✅ 文本 |
+| `gripper` | 夹爪开合度 0=open / 1=closed | ✅ 文本 |
+| `tcp` | 由关节角 + 已知运动学（正解）得到的 TCP 位置（m） | ✅ 文本 |
+| `tcp_quat` | FK 得到的 TCP 姿态四元数 | ✅（若提供） |
+| `time` | 控制器时钟（s） | ✅ 文本 |
+| `workspace_min/max` | 机器人安全边界（m，base frame） | ✅ 文本 |
+| `camera` 标定（K, world→camera [R\|t]） | 标定文件/手眼标定 | ❌ 不发给 LLM；由确定性反投影代码使用 |
+| `RobotGeometry(table_z, pick_center_height, place_height)` | 标定后的桌面/抓取平面 | ❌ 不发给 LLM；由确定性反投影代码使用 |
+| 目标列表、对象位姿、颜色、可抓性、尺寸、`task_success`、`held`、`env_name` | 仿真特权信息 | ❌ **不进入 `RobotObservation` / prompt / 反馈 / 最终校验** |
+
+`RobotObservation.state_dict()` 只有 `q_rad`、`qd_rad_s`、`gripper_closedness`、`tcp_xyz_m`、
+`time_s`、`cameras`（仅尺寸元数据）、`workspace_safety_bounds_m`、可选 `tcp_quat_xyzw`；
+`assert_no_oracle_fields()` 在测试中守护这一点（见 `tests/test_real_robot_input.py`）。
+
+相机标定从 DexSuite 实际相机对象提取（`DexSuiteSim.camera_calibrations()`）：内参 K、
+当前的外参（OpenCV 约定 world→camera）；腕部相机每步重新读取 transform，跟随机械臂运动。
+真实机部署时应把这组矩阵换成手眼标定/相机标定文件，接口一致。
+
+## 2. 多模态 prompt 与模型输出
+
+`src/llm_robot/agent/real_prompts.py` 生成 OpenAI-compatible 多模态消息：
+
+```json
+[
+  {"role": "system", "content": "You are the System-2 high-level planner for a real single-arm robot ..."},
+  {"role": "user", "content": [
+    {"type": "text", "text": "Current real-robot state ... q ... qd ... gripper ... TCP ... workspace ..."},
+    {"type": "text", "text": "Camera image: front (240x240 pixels)"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,...", "detail": "high"}},
+    {"type": "text", "text": "Camera image: overhead (240x240 pixels)"},
+    {"type": "image_url", ...},
+    {"type": "text", "text": "Camera image: wrist (240x240 pixels)"},
+    {"type": "image_url", ...},
+    {"type": "text", "text": "Instruction: pick the cube and place it at the goal"}
+  ]}
+]
+```
+
+模型输出仍为 `{"text": ..., "steps": [...]}`，但 `pick`/`place` 改用**标定图像像素**：
+
+```json
+{"type":"pick","params":{"label":"cube","camera":"wrist","pixel":[119,204]}}
+{"type":"place","params":{"label":"goal","camera":"overhead","pixel":[90,103]}}
+```
+
+- `pixel` 约定：左上角原点，`u` 向右列、`v` 向下列，范围 0..W-1 / 0..H-1；物体/目标中心。
+- 可选 `offset: [dx,dy]`（米）用于 beside/next to；`approach_dz` 可选。
+- `move` 支持绝对 xyz（仅当指令显式给出机器人坐标）、相对 `dx/dy/dz`，以及**两点三角化目标**
+  `{"camera":"front","pixel":[u,v],"camera2":"wrist","pixel2":[u2,v2]}`（同一个 3D 点的两个
+  视角；单视角 move 被拒绝，避免把抬高目标误投到桌面）。
+- `push`：`{"label":"cube","camera":"front","pixel":[u,v],"goal_camera":"front","goal_pixel":[u2,v2]}`
+  → 解析物体中心/目标区，由闭爪 push 阶段执行（不抓取、不抬离桌面），详见 §6.2。
+- 纯 `target` 名字（例如 `cube_pos`）没有 `camera+pixel` 时 **会被解析器拒绝**；不存在 oracle 目标名回退。
+- 解析器支持显式 `target_xyz` 以兼容用户自己给坐标，但不从仿真 target 表取值。
+
+## 3. 确定性像素 → 机器人坐标
+
+`src/llm_robot/agent/real_parser.py` 对每个 `pick`/`place`：
+
+1. 取 `camera` 的标定 `(K, E)`（`E` 为 world→camera）。
+2. 取像素射线 `d_cam = K⁻¹ [u,v,1]^T`，转到世界 `d_world = Rᵀ d_cam`，相机中心 `C = -Rᵀ t`。
+3. 与标定平面求交：`pick` 用 `plane_z = table_z + pick_center_height`（默认 0.025 m）；
+   `place` 用 `plane_z = table_z + place_height`（默认 0）。默认 `table_z=0.0`。
+4. 校验像素范围、相机存在、世界点在 `workspace_min/max` 内（infeasible → 该计划解析失败，不会静默截断）。
+5. 把 `target_xyz` 写入 step params（保留 `camera`/`pixel`/`label` 供审计），执行器使用真实坐标，
+   不再按目标名查仿真 AABB 或 `target_graspable`。
+
+`src/llm_robot/agent/executor.py` 的 `pick`/`place` 支持显式 `target_xyz`：相关路径跳过 oracle
+AABB、fixed-marker 拒绝与 already-holding 的仿真 target 解析；抓取/释放仍由实际 IK、物理接触、
+夹爪和动作专家完成。**执行器内部**的成功判定/释放支撑高度仍读取仿真物体状态（见 §7 差距）。
+
+标定配置（可经环境变量覆盖，真机部署按标定结果填写）：
+
+```powershell
+LLM_ROBOT_INPUT_MODE=robot          # robot | oracle
+LLM_ROBOT_TABLE_Z_M=0.0             # 桌面高度
+LLM_ROBOT_PICK_CENTER_Z_M=0.025     # 桌面物体抓取中心的名义高度
+LLM_ROBOT_PLACE_HEIGHT_M=0.0        # 落点相对桌面高度
+LLM_ROBOT_MIN_CAMERA_SIZE=240       # robot 模式最低视觉分辨率（0 关闭下限）
+LLM_ROBOT_THINKING=0                # robot 规划/最终校验是否启用 thinking（默认关，4096 token 预算）
+```
+
+**为什么至少 240px**：默认 UI 抓图 160px 时，一次真实运行模型把 overhead goal 定位偏了
+约 1.7px（≈2.4cm），`sim.task_success=False` 但视觉复核仍说“看起来在目标上”；把 robot 模式的
+相机分辨率下限提到 240px 后，真实烟测 `sim.task_success=True`。因此 robot 模式对
+`DemoController` 的 `camera_size` 取 `max(camera_size, 240)`（`LLM_ROBOT_MIN_CAMERA_SIZE`
+可改）；离线 legacy 模式保持原抓图尺寸。
+
+## 4. 反馈与最终校验（全部使用新图像 + 真机状态）
+
+- **每步反馈**（`REAL_FEEDBACK_SUFFIX`）：只判断“刚完成的这个 skill 是否产生预期物理效果”，
+  并附带 controller 尚未执行的 remaining plan；成功返回 `success=true, steps=[]`（继续原计划）；
+  失败返回 `success=false` + 最多 3 个修正步骤（用当前图像重新给 camera+pixel）。
+  对 `pick`/`place` **不向模型提供仿真成功标志**，由模型从图像判断是否夹住/放稳；对
+  move/home/grip 提供真实机器人执行结果。
+- **最终校验**（`REAL_VERIFY_SUFFIX`）：计划最后一步后，用最新图像/状态判断整条指令是否满足
+  （`aligned`）；不再把 `task_success` 或对象坐标传给模型。模型可以给出纠正步骤或判定失败。
+- **不重复步骤**：反馈语义是 step-level 且明确告诉模型继续执行 remaining plan；此前曾出现
+  “pick 成功后把已在计划里的 place 又提出一次 → pick/place/place”的重复，现已通过
+  step-level 语义 + remaining plan 修正（真实烟测 steps=2，0 重规划）。
+- **`verified_success` 与 `task_success` 分开**：
+  - `metrics["verified_success"]` / `metrics["success"]` 在 robot 模式采用最终视觉复核结果；
+  - `metrics["task_success"]` 仍是仿真器独立评分，只用于基准评估，不进入 LLM 输入。
+  两者可能不一致（见 §5 的 160px 反例）；评测时应同时报告/以 ground-truth 任务评分为准。
+- **失败保守**：robot 模式下 API/解析失败不会回退到 oracle 规则规划，也不会把未经验证的
+  结果当成功；`decide_from_feedback_real` / `verify_completion_real` 返回 `success=false`。
+
+## 5. 实测与验证（2026-12-24，本机）
+
+### 5.1 真实 DeepSeek 多模态烟测（pick_place，默认请求 160px → 自动 240px 视觉）
+
+```powershell
+# 无头运行 DexSuite agent（与 UI AgentSession 同一个 DemoController 路径；需 .env 中有效 key）
+.\.venv\Scripts\llm-robot.exe agent-run "pick the cube and place it at the goal" `
+  --env pick_place --mode deepseek --out artifacts\real_robot_run.json
+
+# UI 同样走这条路径
+.\.venv\Scripts\llm-robot.exe demo --env pick_place --mode deepseek
+```
+
+> 注意：`llm-robot run` 是旧的 **平面 SimArm / RobotRuntime** 文本基准路径，不接相机；
+> 真机对齐的多模态路径属于 `DemoController`/`AgentSession`/`agent-run`/`demo`/`record-demo`。
+
+实现记录（见 `artifacts/logs/real_robot_pick_place_smoke.log` 与 `.json`）：
+
+- 规划：`pick` wrist `[119,204]` → `target_xyz=[0.3551, 0.0026, 0.025]`；
+  `place` overhead `[90,103]` → `target_xyz=[0.5369, 0.2592, 0.0]`。
+- 仅作验证（**未送入 LLM**）的仿真真值：cube `[0.3562, 0.001, 0.024]`、goal `[0.5404, 0.2596, 0.01]`。
+  → 抓取点 xy 误差约 **1.9 mm**，放置点 xy 误差约 **3.5 mm**。
+- 执行：2 个 skill（pick、place）均物理完成；**`sim.task_success=True`**、
+  `metrics.verified_success=True`、`metrics.success=True`、`steps_succeeded=2/2`、`replans=0`；
+  含 DexSuite 初始化 + 3 次真实 DeepSeek 调用（规划 + pick 后视觉反馈 + 最终校验）+ 仿真执行
+  总耗时约 **13.3 s**（152 ticks）。
+- 反馈：pick 后模型从腕部图像判断已夹住白方块（`success=true`）；place 后模型从最新图像判断
+  白方块落在红目标上（最终 `aligned=true`）。
+- **CLI 复验**：`agent-run ... --mode deepseek` 同样得到 2 steps、`task_success=True`、
+  `verified_success=True`、`replans=0`（`artifacts/real_robot_run.json`、
+  `artifacts/logs/real_robot_agent_run_cli.log`）。
+
+**反例（已修复）**：未设 240px 下限时一次 160px 运行中，模型给出的 overhead goal 像素偏约
+1.7px，执行后 `sim.task_success=False`，但视觉最终校验仍答“一致”。这说明：(a) 像素定位对
+分辨率敏感；(b) VLM 复核不能替代独立任务评分。修复后 robot 模式最低 240px，`task_success=True`。
+
+**另一条真实烟测（reach 坐标移动）**：`Move to (0.45, 0.30, 0.35)` 的实际 TCP 停在
+`(0.447, 0.286, 0.351)`，差约 1.4cm；模型最终校验正确判为未达成（连续小幅相对修正未能收敛，
+`task_success=False`）——验证了最终校验不盲信 step success。日志：
+`artifacts/logs/real_robot_reach_smoke.log`。
+
+### 5.2 自动化测试
+
+- `tests/test_real_robot_input.py`：**24 unit + 2 integration = 26 项全部通过**：
+  - 相机投影/反投影、workspace 校验、table 平面几何、env 覆盖；
+  - `RobotObservation` 只含真机字段 + 拒绝非法图像/gripper/qd/tcp；
+  - 多模态 prompt：3 张 PNG data URL、q/qd/gripper/TCP/time/workspace、历史消息、
+    反馈/最终校验新图；断言无 `cube_pos`/`goal_pos`/`target_graspable`/`task_sizes`/`task_success`/`DexSuite`；
+  - `camera+pixel` → `target_xyz` 精确反投影、无像素 oracle 名被拒、坏相机/越界像素/越界目标被拒；
+    反馈/校验纠正步骤同样反投影；
+  - scripted multimodal client 验证 planner/supervisor；坏 JSON 时保守失败；
+  - DexSuite 实际相机标定（3 相机 K/E 与目标投影一致、腕部相机随臂运动更新）；
+  - scripted 端到端 controller（raw→grounded plan→step feedback→final verify→
+    `task_success=True`/`verified_success=True`/`replans=0`）。
+  - 两点三角化往返/错误匹配拒绝、两视角 move 解析与单视角拒绝、`push` 地球坐标解析/阶段计划、
+    非 thinking 默认预算、校验失败自动修复重试。
+- `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
+  接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
+- 既有 262 项回归保留 + 本轮 27 项新增 = **289 项全量通过**（下）。
+- **全量回归（有 key、覆盖率开启）**：**289 passed, 2 warnings in 373.89s**；
+  全仓行覆盖 **78.26%**（`core/real_robot.py` 89%、`agent/real_prompts.py` 95%、
+  `agent/real_parser.py` 71%、`agent/deepseek_planner.py` 94%、`agent/executor.py` 83%）。日志：
+  `artifacts/logs/pytest-real-robot-input.log`。
+
+## 6. 全环境实测与 skills 优化（2026-12-24）
+
+用 `benchmarks/real_robot_envs.py` 对 11 个 DexSuite 单臂环境逐个执行一条代表性指令
+（`seed=0`、`camera_size=240`、真实 `deepseek-flash`、robot 输入；每个环境每次运行 1 trial，
+`sim.task_success` 独立判分，不作为 LLM 输入）。
+
+### 6.1 基线（优化前）：2 / 11 成功
+
+- 成功：`pick_place`（2 步、`task_success=True`）、`pick_place_mug`（2 步、`task_success=True`）。
+- 规划阶段失败：`reach`/`push`/`lift`/`pick_place_fruit`/`drill_to_point`/`tool_hang`/
+  `make_coffee` 的 thinking 输出耗尽 token（`finish_reason=length`，空内容）；
+  `stack` JSON 截断；`pick_place_pan` 执行 7 步、2 次重规划后失败（VLM 把空抓误判为抓取成功）。
+- 结果：`artifacts/all_envs/baseline/results.json`、`artifacts/logs/all_envs_baseline.log`。
+
+### 6.2 本轮 skills / prompt / planner 优化
+
+1. **规划不再被 thinking 预算卡死**：robot 模式规划/最终校验默认 `thinking=False` 且
+   `max_tokens>=4096`（`LLM_ROBOT_THINKING=0`，可设 1 恢复思考）；旧 oracle 路径不受影响。
+   规划被确定性校验拒绝时，把校验错误回给模型**自动修复一次**（如单视角 move → 补两视角）。
+2. **两点三角化 `move`**：`camera+pixel` + `camera2+pixel2` 表示同一个 3D 点，由
+   `CameraCalibration.triangulate` 解两条射线（默认重投影误差 ≤20px，否则拒绝）；
+   **单视角 move 不再接受**。用于 `reach` 的抬高红球、`lift` 的高处目标；`reach` 实测落点
+   误差约 2.8mm，`lift` 以 `pick + move` 2 步完成。
+3. **新增 `push` skill**：`camera+pixel` 是物体中心，`goal_camera+goal_pixel` 是目标区。
+   闭爪、先到物体后方 `PUSH_STANDOFF_M=0.06m`、直线推过物体中心、在目标前
+   `PUSH_STOP_OFFSET_M=0.028m` 停下、再抬起撤离；不抓取、不抬离桌面。提示优先用能同时看到
+   物体和目标的 **front** 宽视图。`push` 环境实测 `task_success=True`。
+4. **工作空间边界**：像素反投影落点超出 workspace ≤2cm 时夹到边界（VLM 像素误差），更大越界
+   仍拒绝；避免机器边缘 1–2px 直接废掉整个计划。
+5. **多阶段任务每次只规划下一对 `pick+place`**：`stack`/多物体不再一次性给出会随第一次移动
+   而过期的像素目标；每对结束后用**新图像**由最终校验给出下一对。`stack` 蓝→红、绿→蓝可用
+   6 步/2 次重规划完成；`fruit` 苹果、柠檬入碗用 4–6 步/1–2 次重规划完成。
+6. **容器/大目标用宽视角**：bowl、rack、mat、tray、pan 优先 overhead/front（避免腕部裁切），
+   并在 prompt 中提示「全闭夹爪（≈1.00）且指间为空 = 空抓」；push 最终校验要求物体**中心**
+   落在目标区，不能“在旁边/只碰边”也算成功。
+
+### 6.3 最终代码的复测结果
+
+**统一 `final` run（11 环境顺序跑）**：4/11 独立成功——`pick_place`、`push`、`pick_place_mug`、
+`pick_place_fruit`；`lift` 在该长进程中被 Genesis `glBindFramebuffer` 异常中断（同一代码在
+单独 run 中成功），`reach`/`drill_to_point` 模型仍给单视角 move 被拒，`make_coffee` 超界被拒；
+`stack`/`pan`/`tool_hang` 执行未达成。结果：
+`artifacts/all_envs/final/results.json`、`artifacts/logs/all_envs_final.log`。
+
+**把相同最终代码的多次运行合并看**（每环境 1–3 次，非统计显著性实验）：
+
+| 环境 | 基线 | 最终代码表现 | 备注 |
+|---|---|---|---|
+| reach | 规划空返回 | ✅ 成功 1 次（1 步，落点误差 ~2.8mm） | 另 2 次模型仍给单视角被校验拒绝，修复重试未挽救 |
+| pick_place | ✅ 2 步 | ✅ 2 步（final 13.4s） | 稳定 |
+| push | 规划空返回 | ✅ 2 次成功（1 步；optimized2/final） | 首轮 wrist 像素偏移失败，改 front 后成功；2/3 |
+| lift | 规划空返回 | ✅ 成功 1 次（pick + 两点 move，2 步） | final 长进程被 Genesis GL 异常中断 |
+| stack | JSON 截断 | ✅ 成功 1 次（6 步、2 次重规划） | final 另一次失败；依赖逐对重定位，仍有波动 |
+| pick_place_mug | ✅ 2 步 | ✅ final 3 步、1 次重规划 | 3/3 |
+| pick_place_fruit | 规划空返回 | ✅ 2 次成功（4–6 步、1–2 次重规划） | 2/2；bowl 用 overhead 中心 |
+| pick_place_pan | ❌ | ❌ 0/3（含基线） | 抓取/滑脱，VLM step 反馈误判，需更强抓取策略 |
+| drill_to_point | 规划空返回 | ❌ 0/2 | pick 实际滑脱但视觉曾判成功；需末端姿态/尖端接触 |
+| tool_hang | 规划空返回 | ❌ 0/2 | 两视角 84px 不一致 / 10 步未达成；需插接姿态技能 |
+| make_coffee | 规划空返回 | ❌ 0/5 | 模型点击机器机身导致越界；修复重试后可执行但 task False；需 tray 目标/朝向技能 |
+
+即：**基线 2/11 → 最终代码在 7/11 环境至少成功一次**（reach、pick_place、push、lift、stack、
+mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决**。主要剩余瓶颈不是输入
+缺信息，而是缺少**姿态/朝向控制、插接/挂钩、宽物体抓取、容器释放高度**等技能；另有 VLM
+像素/判断的随机波动（同一环境重复运行可能变好或变差）和长进程 Genesis GL 清理问题。
+
+## 7. 尚未对齐真机的部分（不声称已完成）
+
+1. **没有真机硬件验证**：本轮实测是 DexSuite + 真实 DeepSeek 多模态 API；相机 K/E 从仿真
+   相机提取，桌面高度/物体中心高度是标定常量。真机部署必须替换为实际手眼标定和实测桌面几何。
+2. **执行器内部仍有仿真 oracle**：`ActionChunkRunner` 的 pick/place 成功判定
+   （`tracked_object_position`/`last_grasped_position`）和放置支撑高度
+   （`support_surface_z`/`held_object_height`）仍读仿真物体状态；这些**不进入 LLM 输入/反馈**，
+   但严格“完全对齐真机”需要真机夹爪/视觉/力反馈与高度图替代，并把 legacy oracle 路径从
+   真机运行中移除。`metrics["task_success"]` 也仍是仿真评分，不用于 LLM。
+3. **视觉定位仍主要依赖投影几何**：`pick` 在 `table_z + 0.025m` 平面求交、`place` 在桌面求交；
+    两点三角化只覆盖 `move` 点（reach/lift 已验证），高物体/堆叠/多高度场景的 xy 会偏差；
+    遮挡时依赖模型选相机或 stop；模型对像素/目标类别的判断仍可能出错。全环境已测，
+    pan/drill/tool-hang/coffee 仍未解决（见 §6.3），尚未上真机。
+4. **最终复核是 VLM 判断，不是传感器真值**：可能把“看起来接近”误判为成功（160px 已复现）。
+   真机应叠加独立检查（力/夹爪宽度/深度/相机标定/任务专有传感器）；benchmark 里以
+   `sim.task_success` 为准，不能把 `verified_success` 当 ground truth。
+5. **RoboDojo 完整对齐仍未完成**：R4 已从 missing 变为 partial（LLM 输入不再有 oracle），
+   但 R1/R2/R3/R5/R6/R7/R9/R10/E1 等（Isaac Sim 运行时、双臂 ARX-X5、42 任务、7-tool/
+   XPolicyLab、252/6300 episode、预算与官方结果）仍是缺口；详见
+   [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)。当前仍是单臂 DexSuite 上的验证。
+6. **隐私/成本**：每次规划/反馈/最终校验都会把 3 张 camera PNG 发给 DeepSeek API；真实部署
+   需确认数据脱敏、带宽/延迟与 API 费用策略。当前 prompt 未发送标定矩阵、仿真对象状态或 key。
+
+## 8. 代码与运行入口
+
+| 文件 | 作用 |
+|---|---|
+| `core/real_robot.py` | `RobotObservation`、`CameraCalibration` 投影/反投影、`RobotGeometry` |
+| `agent/real_prompts.py` | 真机多模态 system/user prompt、PNG data URL、step-level feedback/verify |
+| `agent/real_parser.py` | 解析 `camera+pixel` / `target_xyz`，反投影、workspace 校验、反馈/最终校验解析 |
+| `agent/deepseek_planner.py` | `plan_real`、`decide_from_feedback_real`、`verify_completion_real`（无 oracle fallback） |
+| `agent/orchestrator.py` | 默认 `LLM_ROBOT_INPUT_MODE=robot`；图像捕获、标定、逐步视觉反馈、最终复核、`verified_success` |
+| `agent/executor.py` | 支持显式 `target_xyz` 的 pick/place；robot 路径不查 oracle AABB/可抓性；`verified_success` 指标；新 `push` 4 阶段技能（闭爪/standoff/stop offset）；`move` 支持两点三角化目标 |
+| `benchmarks/real_robot_envs.py` | 11 环境真实多模态 benchmark harness（结果 JSON + 每步计划/events） |
+| `simulation/dexsuite/adapter.py` | `camera_calibrations()`（3 相机 K/E，腕部实时 pose） |
+| `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 26 + 1 项测试 |
+| `artifacts/logs/real_robot_pick_place_smoke.{log,json}` | 真实 API + DexSuite 成功烟测 |
+| `artifacts/logs/real_robot_reach_smoke.log` | 真实 reach 坐标移动（视觉复核判定未达成） |
+| `artifacts/all_envs/{baseline,final,optimized,optimized2,repair}/results.json` | 全环境基线/最终/skill 迭代结果 |
+| `artifacts/logs/all_envs_{baseline,final}.log` | 全环境运行日志 |
+
+运行：
+
+```powershell
+cd C:\Users\20311\Desktop\actllm
+$env:PYTHONUTF8 = '1'
+
+# 默认 robot 多模态输入（需要有效 DEEPSEEK_API_KEY；否则自动走离线 legacy 规则）
+.\.venv\Scripts\llm-robot.exe agent-run "pick the cube and place it at the goal" `
+  --env pick_place --mode deepseek --out artifacts\real_robot_run.json
+
+# A/B：显式回退旧 oracle-state 路径
+$env:LLM_ROBOT_INPUT_MODE = 'oracle'
+.\.venv\Scripts\llm-robot.exe agent-run "pick the cube and place it at the goal" `
+  --env pick_place --mode deepseek --out artifacts\legacy_oracle_run.json
+
+# UI 入口（同一 DemoController/AgentSession 路径）
+.\.venv\Scripts\llm-robot.exe demo --env pick_place --mode deepseek
+
+# 全环境真实多模态 benchmark（11 个环境各 1 trial；可 --only 指定子集）
+.\.venv\Scripts\python.exe benchmarks\real_robot_envs.py --tag final --camera-size 240
+
+# 测试
+.\.venv\Scripts\python.exe -m pytest tests\test_real_robot_input.py -q -m unit
+.\.venv\Scripts\python.exe -m pytest tests\test_real_robot_input.py -q -m integration
+.\.venv\Scripts\python.exe -m pytest tests\test_live_deepseek.py -q
+```
+
+**一句话**：LLM 输入已经切换为真机可获得的多模态观测（图像 + q/qd/gripper/TCP + 时间/边界），
+plan/feedback/verify 三步都测试了“无 oracle 字段”的输入与真实 DeepSeek 视觉链路，并在
+`pick_place` 上取得了 `sim.task_success=True` 的真实烟测；执行器内部 oracle、真机硬件、
+深度/高度感知以及 RoboDojo 的运行时/双臂/任务/工具差距仍如实保留为后续工作。

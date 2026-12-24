@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..planning.planner import PlanStep
-from ..robot.sim_arm import Observation, SimArm
+from ..simulation.planar_arm import Observation, SimArm
 
 
 @dataclass

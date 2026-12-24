@@ -11,11 +11,11 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
-from ..actions.flow_expert import FlowActionExpert
-from ..actions.types import ActionChunk
+from ..models.action_expert import FlowActionExpert
+from ..models.action_types import ActionChunk
 from ..config import RobotSettings
 from ..planning.planner import PlanStep, Stage1Plan
-from ..robot.sim_arm import Observation, SimArm
+from ..simulation.planar_arm import Observation, SimArm
 from .skills import SkillExecution
 
 

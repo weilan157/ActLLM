@@ -8,24 +8,14 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from .actions.flow_expert import (
-    ExpertConfig,
-    FlowActionExpert,
-    evaluate_expert,
-    generate_reach_dataset,
-    train_flow_expert,
-)
-from .benchmarks.suite import format_suite_report, load_suite, run_suite
 from .config import Settings
-from .execution.runtime import RobotRuntime
-from .planning.deepseek_client import DeepSeekClient
-from .planning.planner import DeepSeekPlanner, RuleBasedPlanner
-from .robot.sim_arm import SimArm
 
 DEFAULT_MODEL_PATH = Path("artifacts/flow_expert.pt")
 
 
 def _expert_config_from_args(args: argparse.Namespace, settings: Settings) -> ExpertConfig:
+    from .actions.flow_expert import ExpertConfig
+
     return ExpertConfig(
         joint_dim=settings.robot.joint_dim,
         chunk_horizon=settings.robot.chunk_horizon,
@@ -35,6 +25,13 @@ def _expert_config_from_args(args: argparse.Namespace, settings: Settings) -> Ex
 
 
 def cmd_train_expert(args: argparse.Namespace) -> int:
+    from .actions.flow_expert import (
+        evaluate_expert,
+        generate_reach_dataset,
+        train_flow_expert,
+    )
+    from .simulation.planar_arm import SimArm
+
     settings = Settings.load()
     config = _expert_config_from_args(args, settings)
     arm = SimArm(control_dt=settings.robot.control_dt)
@@ -59,6 +56,9 @@ def cmd_train_expert(args: argparse.Namespace) -> int:
 
 
 def _load_or_train_expert(args: argparse.Namespace, settings: Settings) -> FlowActionExpert:
+    from .actions.flow_expert import FlowActionExpert, generate_reach_dataset, train_flow_expert
+    from .simulation.planar_arm import SimArm
+
     path = Path(args.model)
     if path.exists():
         return FlowActionExpert.load(path)
@@ -75,6 +75,9 @@ def _load_or_train_expert(args: argparse.Namespace, settings: Settings) -> FlowA
 
 
 def _build_planner(args: argparse.Namespace, settings: Settings) -> tuple[object, bool]:
+    from .models.deepseek_client import DeepSeekClient
+    from .planning.planner import DeepSeekPlanner, RuleBasedPlanner
+
     mode = args.mode
     if mode == "offline":
         return RuleBasedPlanner(), False
@@ -96,6 +99,8 @@ def _build_planner(args: argparse.Namespace, settings: Settings) -> tuple[object
 
 
 def cmd_test_api(args: argparse.Namespace) -> int:
+    from .models.deepseek_client import DeepSeekClient
+
     settings = Settings.load()
     if not settings.llm.api_key.strip():
         print("DEEPSEEK_API_KEY is not configured.", file=sys.stderr)
@@ -132,6 +137,8 @@ def cmd_test_api(args: argparse.Namespace) -> int:
 
 
 def cmd_suite(args: argparse.Namespace) -> int:
+    from .benchmarks.suite import format_suite_report, load_suite, run_suite
+
     settings = Settings.load()
     expert = _load_or_train_expert(args, settings)
     planner, _ = _build_planner(args, settings)
@@ -167,6 +174,9 @@ def cmd_suite(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    from .execution.runtime import RobotRuntime
+    from .simulation.planar_arm import SimArm
+
     settings = Settings.load()
     expert = _load_or_train_expert(args, settings)
     planner, _ = _build_planner(args, settings)
@@ -201,6 +211,69 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if result.success else 1
 
 
+def cmd_agent_run(args: argparse.Namespace) -> int:
+    """Run the DexSuite DemoController (UI/AgentSession's agent path) headlessly."""
+    from .agent.orchestrator import DemoController
+
+    settings = Settings.load()
+    if args.mode == "deepseek" and not settings.llm.configured:
+        print(
+            "error: DeepSeek mode requires DEEPSEEK_API_KEY (or use --mode offline / auto)",
+            file=sys.stderr,
+        )
+        return 2
+    use_deepseek = args.mode in ("auto", "deepseek") and bool(settings.llm.configured)
+    controller = DemoController(
+        env_name=args.env,
+        llm_settings=settings.llm,
+        use_deepseek=use_deepseek,
+        manipulator=args.manipulator,
+        gripper=args.gripper,
+        camera_size=args.camera_size,
+        model_path=args.model or None,
+        seed=args.seed,
+        max_replans=args.max_replans,
+        llm_input_mode=args.llm_input_mode,
+    )
+    try:
+        run = controller.start(args.instruction)
+        ticks = 0
+        while controller.tick(1) and ticks < int(args.max_ticks):
+            ticks += 1
+        summary = {
+            "instruction": args.instruction,
+            "env": args.env,
+            "effective_camera_size": int(controller.camera_size),
+            "llm_input_mode": "robot" if controller.real_mode_active else "legacy/oracle",
+            "plan": run.plan.to_dict(),
+            "events": list(run.events),
+            "metrics": controller.runner.metrics(),
+            "replans": int(controller.replans),
+            "ticks": int(ticks),
+        }
+        print(f"Instruction: {args.instruction}")
+        print(f"Plan ({run.plan.source}): {run.plan.text}")
+        for step in run.plan.steps:
+            print(f"  - {step.type} {step.params}")
+        for event in run.events:
+            print(f"  [{event.get('kind', '')}] {event.get('message', '')}")
+        print(json.dumps(summary["metrics"], indent=2, ensure_ascii=False))
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n",
+                encoding="utf-8",
+            )
+            print(f"Wrote result to {args.out}")
+        return 0 if summary["metrics"].get("success") else 1
+    except Exception as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        controller.close()
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     from .reporting import format_report_table
 
@@ -214,6 +287,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_rde(args: argparse.Namespace) -> int:
     from .benchmarks.rde import format_rde_report, rde_tasks, to_suite_dict, SCENES
+    from .benchmarks.suite import format_suite_report, run_suite
 
     settings = Settings.load()
     scene = args.scene
@@ -279,6 +353,195 @@ def cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dataset_export(args: argparse.Namespace) -> int:
+    """Export synthetic System-1 pairs as a LeRobot v3.0-aligned dataset."""
+    from .datasets.lerobot import LeRobotDataset, export_pairs, validate_dataset
+
+    kwargs: dict[str, object] = {
+        "generator": args.generator,
+        "num_pairs": args.num_pairs,
+        "seed": args.seed,
+        "chunk_horizon": args.chunk_horizon,
+        "chunk_dt": args.chunk_dt,
+        "control_dt": args.control_dt,
+        "fps": args.fps,
+        "joint_dim": args.joint_dim,
+        "robot_type": args.robot_type,
+        "task": args.task,
+        "chunks_size": args.chunks_size,
+        "data_files_size_in_mb": args.data_files_size_mb,
+        "overwrite": args.overwrite,
+    }
+    out = export_pairs(args.out, **kwargs)
+    dataset = LeRobotDataset(out)
+    report = validate_dataset(out)
+    summary = {
+        "dataset": str(out),
+        "codebase_version": dataset.info.get("codebase_version"),
+        "robot_type": dataset.info.get("robot_type"),
+        "fps": dataset.info.get("fps"),
+        "episodes": dataset.num_episodes,
+        "frames": dataset.total_frames,
+        "features": list(dataset.features),
+        "tasks": list(dataset.tasks),
+        "validation": report.to_dict(),
+    }
+    dataset.close()
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"\nWrote LeRobot v3 dataset to {out}")
+    return 0 if report.ok else 1
+
+
+def cmd_dataset_inspect(args: argparse.Namespace) -> int:
+    from .datasets.lerobot import LeRobotDataset
+
+    try:
+        dataset = LeRobotDataset(args.dataset)
+    except Exception as exc:
+        print(f"cannot read dataset: {exc}", file=sys.stderr)
+        return 2
+    summary = {
+        "root": str(dataset.root),
+        "codebase_version": dataset.info.get("codebase_version"),
+        "robot_type": dataset.info.get("robot_type"),
+        "fps": dataset.fps,
+        "episodes": dataset.num_episodes,
+        "frames": dataset.total_frames,
+        "tasks": list(dataset.tasks),
+        "features": dataset.features,
+        "episode_lengths": [int(ep["length"]) for ep in dataset.episodes],
+        "stats_features": sorted((dataset.stats or {}).keys()),
+    }
+    dataset.close()
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_dataset_validate(args: argparse.Namespace) -> int:
+    from .datasets.lerobot import validate_dataset
+
+    report = validate_dataset(args.dataset, check_stats=not args.no_stats)
+    print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    return 0 if report.ok else 1
+
+
+def cmd_record_demo(args: argparse.Namespace) -> int:
+    """Execute a DexSuite instruction and save its trajectory in LeRobot v3 format."""
+    from .datasets.lerobot import record_demo_episode
+
+    result = record_demo_episode(
+        args.out,
+        args.instruction,
+        env_name=args.env,
+        manipulator=args.manipulator,
+        gripper=args.gripper,
+        mode=args.mode,
+        model_path=args.model or None,
+        camera_size=args.camera_size,
+        seed=args.seed,
+        fps=args.fps,
+        overwrite=args.overwrite,
+        max_ticks=args.max_ticks,
+    )
+    summary = {
+        "dataset": str(result.path),
+        "episode_index": result.episode_index,
+        "frames": result.frames,
+        "success": result.success,
+        "plan_source": result.plan_source,
+        "metrics": result.metrics,
+        "validation": result.validation.to_dict() if result.validation else None,
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0 if (result.success and (result.validation is None or result.validation.ok)) else 1
+
+
+def cmd_robodojo(args: argparse.Namespace) -> int:
+    """RoboDojo protocol tools and strict readiness audit (stdlib-only)."""
+    from .benchmarks import robodojo
+
+    subcommand = getattr(args, "robodojo_command", None)
+    rules = robodojo.load_task_rules(args.rules)
+    if subcommand == "protocol":
+        overview = robodojo.build_protocol_overview(rules=rules)
+        print(f"RoboDojo protocol: {overview['tasks']} tasks | dimensions {overview['dimension_counts']}")
+        print(
+            f"Public rubric tiers: {overview['rubric_complete_tasks']}/42 complete; "
+            f"fallback: {', '.join(overview['rubric_fallback_tasks'])}"
+        )
+        for profile, stats in overview["episode_profiles"].items():
+            print(
+                f"{profile}: {stats['total']} episodes; seeds={stats['by_seed']}; "
+                f"layouts={stats['by_layout']}; tasks={stats['tasks']}; "
+                f"episodes/task={stats['episodes_per_task']}"
+            )
+        return 0
+    if subcommand == "audit":
+        report = robodojo.build_readiness_audit(rules=rules)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(robodojo.format_readiness_audit(report))
+        return 0
+    if subcommand == "score":
+        try:
+            raw = json.loads(Path(args.results).read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"error: cannot read results JSON: {exc}", file=sys.stderr)
+            return 2
+        records = raw.get("episodes") if isinstance(raw, dict) else raw
+        try:
+            summary = robodojo.summarize_results(records, profile=args.profile, rules=rules)
+        except robodojo.RoboDojoProtocolError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(robodojo.format_summary(summary))
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(summary.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        return 0
+    print("error: missing robodojo subcommand", file=sys.stderr)
+    return 2
+
+
+def cmd_video_compress(args: argparse.Namespace) -> int:
+    """Compare the original full-frame path with Astra-style visual-token compression."""
+    from .vision.video_compression import (
+        VideoCompressionError,
+        compare_frames,
+        evaluate_strategy,
+        format_comparison,
+        format_evaluation,
+        load_frame_stack,
+        synthetic_clip,
+    )
+
+    try:
+        frames = (
+            load_frame_stack(args.frames)
+            if args.frames
+            else synthetic_clip(args.clip)
+        )
+        if args.strategy == "compare":
+            report = compare_frames(frames, compression=args.compression)
+            print(format_comparison(report))
+        else:
+            report = evaluate_strategy(frames, strategy=args.strategy, compression=args.compression)
+            print(format_evaluation(report))
+    except (VideoCompressionError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="llm-robot", description="DeepSeek System-2 planner + System-1 action expert")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -315,6 +578,24 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", default="artifacts/last_run.json")
     run.set_defaults(func=cmd_run)
 
+    agent_run = sub.add_parser(
+        "agent-run",
+        help="run a DexSuite instruction through DemoController/AgentSession's LLM agent (real-robot multimodal input by default)",
+    )
+    agent_run.add_argument("instruction")
+    agent_run.add_argument("--env", default="pick_place", help="DexSuite environment (default: pick_place)")
+    agent_run.add_argument("--manipulator", default="franka")
+    agent_run.add_argument("--gripper", default="robotiq")
+    agent_run.add_argument("--mode", choices=["auto", "offline", "deepseek"], default="auto")
+    agent_run.add_argument("--llm-input-mode", choices=["robot", "oracle"], default=None)
+    agent_run.add_argument("--model", default="", help="optional action expert checkpoint")
+    agent_run.add_argument("--camera-size", type=int, default=160)
+    agent_run.add_argument("--seed", type=int, default=0)
+    agent_run.add_argument("--max-ticks", type=int, default=4000)
+    agent_run.add_argument("--max-replans", type=int, default=3)
+    agent_run.add_argument("--out", default="artifacts/agent_run.json")
+    agent_run.set_defaults(func=cmd_agent_run)
+
     rep = sub.add_parser("report", help="print per-task execution table from a report JSON")
     rep.add_argument("report")
     rep.set_defaults(func=cmd_report)
@@ -348,10 +629,119 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--model", default="", help="optional action chunk expert checkpoint path (auto-built when omitted)")
     demo.set_defaults(func=cmd_demo)
 
+    dataset = sub.add_parser("dataset", help="LeRobot v3.0-aligned dataset tools (export / inspect / validate)")
+    dataset_sub = dataset.add_subparsers(dest="dataset_command", required=True)
+
+    export = dataset_sub.add_parser("export", help="export synthetic System-1 pairs as a LeRobot v3.0 dataset")
+    export.add_argument("--out", required=True, help="new dataset root directory")
+    export.add_argument("--generator", choices=["reach", "joint"], default="reach")
+    export.add_argument("--num-pairs", type=int, default=64)
+    export.add_argument("--seed", type=int, default=0)
+    export.add_argument("--chunk-horizon", type=int, default=None)
+    export.add_argument("--chunk-dt", type=float, default=None)
+    export.add_argument("--control-dt", type=float, default=None)
+    export.add_argument("--fps", type=int, default=None)
+    export.add_argument("--joint-dim", type=int, default=None, help="only for generator=joint")
+    export.add_argument("--robot-type", default=None)
+    export.add_argument("--task", default=None)
+    export.add_argument("--chunks-size", type=int, default=1000)
+    export.add_argument("--data-files-size-mb", type=int, default=100)
+    export.add_argument("--overwrite", action="store_true")
+    export.set_defaults(func=cmd_dataset_export)
+
+    inspect = dataset_sub.add_parser("inspect", help="print metadata and feature summary for a local dataset")
+    inspect.add_argument("dataset")
+    inspect.set_defaults(func=cmd_dataset_inspect)
+
+    validate = dataset_sub.add_parser("validate", help="validate structure, frames, indices and statistics")
+    validate.add_argument("dataset")
+    validate.add_argument("--no-stats", action="store_true", help="skip recomputing statistics")
+    validate.set_defaults(func=cmd_dataset_validate)
+
+    record = sub.add_parser(
+        "record-demo",
+        help="run one DexSuite instruction and record its state/action trajectory as a LeRobot v3 dataset",
+    )
+    record.add_argument("--out", required=True, help="new dataset root directory")
+    record.add_argument("--instruction", required=True)
+    record.add_argument("--env", default="reach")
+    record.add_argument("--manipulator", default="franka")
+    record.add_argument("--gripper", default="robotiq")
+    record.add_argument("--mode", choices=["auto", "offline", "deepseek"], default="auto")
+    record.add_argument("--model", default="", help="optional action expert checkpoint")
+    record.add_argument("--camera-size", type=int, default=160)
+    record.add_argument("--seed", type=int, default=0)
+    record.add_argument("--fps", type=int, default=20)
+    record.add_argument("--max-ticks", type=int, default=4000)
+    record.add_argument("--overwrite", action="store_true")
+    record.set_defaults(func=cmd_record_demo)
+
+    robodojo_parser = sub.add_parser(
+        "robodojo",
+        help="RoboDojo / XR Harness protocol overview, strict gap audit and episode-result scoring",
+    )
+    robodojo_sub = robodojo_parser.add_subparsers(dest="robodojo_command", required=True)
+
+    rd_protocol = robodojo_sub.add_parser("protocol", help="show the 42-task catalog and 252/6300 episode schedules")
+    rd_protocol.add_argument("--rules", default=None, help="override RoboDojo public rules JSON")
+    rd_protocol.set_defaults(func=cmd_robodojo)
+
+    rd_audit = robodojo_sub.add_parser("audit", help="strict, evidence-backed RoboDojo readiness/gap audit")
+    rd_audit.add_argument("--rules", default=None, help="override RoboDojo public rules JSON")
+    rd_audit.add_argument("--out", default=None, help="write the audit JSON to this path")
+    rd_audit.set_defaults(func=cmd_robodojo)
+
+    rd_score = robodojo_sub.add_parser(
+        "score", help="strictly validate a complete result JSON and compute SR / partial Score"
+    )
+    rd_score.add_argument("results", help="JSON list or {'episodes': [...]} of per-episode results")
+    rd_score.add_argument(
+        "--profile",
+        choices=["xr_harness_252", "official_full_6300"],
+        default="xr_harness_252",
+    )
+    rd_score.add_argument("--rules", default=None, help="override RoboDojo public rules JSON")
+    rd_score.add_argument("--out", default=None, help="write the aggregated summary JSON here")
+    rd_score.set_defaults(func=cmd_robodojo)
+
+    video = sub.add_parser(
+        "video-compress",
+        help="A/B compare original full-frame encoding with Astra paired-SSIM visual-token compression",
+    )
+    video.add_argument(
+        "--strategy",
+        choices=["compare", "original", "astra"],
+        default="compare",
+        help="compare both strategies (default), or report just one",
+    )
+    video.add_argument(
+        "--clip",
+        choices=["static-gray", "moving-square", "aligned-block", "offset-block"],
+        default="static-gray",
+        help="built-in synthetic clip when --frames is not given",
+    )
+    video.add_argument(
+        "--frames",
+        default=None,
+        help="optional .npy/.npz RGB uint8 frame stack NxHxWx3; overrides --clip",
+    )
+    video.add_argument("--compression", type=float, default=0.05, help="Astra SSIM dissimilarity threshold")
+    video.add_argument("--out", default=None, help="write the comparison/evaluation JSON to this path")
+    video.set_defaults(func=cmd_video_compress)
+
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # DexSuite prints emoji; keep legacy Windows consoles from crashing before
+    # a command's own logging setup runs.
+    for stream in (sys.stdout, sys.stderr):
+        encoding = str(getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if encoding and encoding != "utf8":
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

@@ -1,0 +1,992 @@
+"""Threaded agent session: run the DexSuite demo without blocking a UI thread.
+
+The Qt layer only talks to :class:`AgentSession` through immutable snapshots and
+queued commands.  All heavy work (DexSuite/Genesis import, scene construction,
+action-expert loading, DeepSeek HTTP calls, simulation stepping, camera
+captures) happens on this single background worker, which also owns the
+environment.  Keeping the whole simulation on one thread is deliberate: the
+upstream renderer/OpenGL state is not assumed to be thread-safe.
+
+No Qt imports live here.  The class is usable from headless tests, a future
+web UI or a plain CLI loop.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import queue
+import threading
+import time
+import traceback
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Optional
+
+from ..config import Settings
+from ..simulation.dexsuite.catalog import GRIPPERS, MANIPULATORS, SINGLE_ARM_ENVS
+
+DEFAULT_TICK_INTERVAL_S = 0.033
+DEFAULT_CAMERA_INTERVAL_S = 0.4
+DEFAULT_LOAD_STATUS = "正在准备 DexSuite…"
+MAX_LOG_LINES = 1200
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """A consistent, read-only view for UI threads.
+
+    Image arrays are replaced wholesale, never mutated in place, so readers can
+    hold references without copying.  ``revision`` increments on every publish.
+    """
+
+    revision: int = 0
+    state: str = "starting"  # starting|loading|ready|planning|running|paused|completed|failed|error|closed
+    status: str = DEFAULT_LOAD_STATUS
+    env_name: str = ""
+    manipulator: str = ""
+    gripper: str = ""
+    arm_dof: int = 0
+    plan_text: str = ""
+    log_text: str = ""
+    plan_source: str = ""
+    plan_model: str = ""
+    plan_thinking: bool = False
+    tcp: tuple[float, float, float] | None = None
+    gripper_value: float | None = None
+    sim_time: float = 0.0
+    task_success: bool = False
+    metrics: dict[str, Any] = field(default_factory=dict)
+    images: dict[str, Any] = field(default_factory=dict)
+    image_revision: int = 0
+    available_envs: tuple[str, ...] = SINGLE_ARM_ENVS
+    available_manipulators: tuple[str, ...] = MANIPULATORS
+    available_grippers: tuple[str, ...] = GRIPPERS
+    gripper_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    paused: bool = False
+    busy: bool = False
+    error: str = ""
+    pending_instruction: str = ""
+
+    def grippers_for(self, manipulator: str) -> tuple[str, ...]:
+        """Grippers compatible with ``manipulator`` (static fallback if unknown)."""
+        return self.gripper_map.get(str(manipulator), self.available_grippers)
+
+
+@dataclass(frozen=True)
+class _LoadCommand:
+    env_name: str
+    manipulator: str
+    gripper: str
+    mode: str
+    model_path: Optional[str]
+
+
+@dataclass(frozen=True)
+class _RunCommand:
+    instruction: str
+
+
+@dataclass(frozen=True)
+class _ResetCommand:
+    pass
+
+
+@dataclass(frozen=True)
+class _PauseCommand:
+    paused: bool
+
+
+@dataclass(frozen=True)
+class _CloseCommand:
+    pass
+
+
+def _format_plan_text(
+    controller: Any,
+    run: Any,
+    llm_settings: Any = None,
+) -> tuple[str, str, str, bool]:
+    """Build the plan view text and return (text, source, model, thinking)."""
+    plan = getattr(run, "plan", None)
+    if plan is None:
+        return "", "", "", False
+    source = str(getattr(plan, "source", "") or "")
+    model = str(getattr(plan, "model", "") or "")
+    thinking = bool(getattr(plan, "thinking", False))
+    turn = int(getattr(controller, "turn_count", 0) or 0)
+    lines = [f"[第 {turn} 轮 · {source}] {plan.text}"]
+    for index, step in enumerate(plan.steps, start=1):
+        lines.append(f"  {index}. {step.type} {step.params}")
+    if source == "deepseek":
+        plan_model = model or (
+            str(getattr(llm_settings, "model", "") or "") if llm_settings is not None else ""
+        )
+        mode = "思考" if thinking else "不思考"
+        lines.append(f"模型: DeepSeek {plan_model}（{mode}）· 耗时 {float(plan.latency_ms):.0f} ms")
+        if llm_settings is not None and bool(getattr(llm_settings, "tiered", False)):
+            supervisor = llm_settings.supervisor
+            sup_mode = "思考" if supervisor.thinking else "不思考"
+            lines.append(
+                f"监督: DeepSeek {supervisor.model}（{sup_mode}）—— 执行中逐步判定，结束时再复核目标"
+            )
+    if getattr(plan, "error", ""):
+        lines.append(f"提示: {plan.error}")
+    return "\n".join(lines), source, model, thinking
+
+
+class AgentSession:
+    """Own a :class:`DemoController` on a dedicated worker thread.
+
+    Public methods are safe to call from the UI thread.  Configuration is
+    submitted as commands; results are read from :meth:`snapshot` (or a future
+    listener callback in the UI).  ``auto_start=False`` is useful for tests
+    that want to enqueue work before launching the thread.
+    """
+
+    def __init__(
+        self,
+        env_name: str = "reach",
+        manipulator: str = "franka",
+        gripper: str = "robotiq",
+        *,
+        mode: str = "auto",
+        model_path: Optional[str] = None,
+        camera_size: int = 160,
+        seed: int = 0,
+        tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
+        camera_interval_s: float = DEFAULT_CAMERA_INTERVAL_S,
+        max_cached_controllers: Optional[int] = None,
+        auto_start: bool = True,
+    ) -> None:
+        self._requested = _LoadCommand(
+            env_name=str(env_name),
+            manipulator=str(manipulator),
+            gripper=str(gripper),
+            mode=str(mode),
+            model_path=str(model_path) if model_path else None,
+        )
+        self._camera_size = int(camera_size)
+        self._seed = int(seed)
+        self._tick_interval_s = float(tick_interval_s)
+        self._camera_interval_s = float(camera_interval_s)
+        if max_cached_controllers is None:
+            try:
+                max_cached_controllers = int(
+                    os.environ.get("LLM_ROBOT_CONTROLLER_CACHE_SIZE", "2")
+                )
+            except ValueError:
+                max_cached_controllers = 2
+        self._max_cached_controllers = max(0, int(max_cached_controllers))
+        # key -> constructed DemoController for instant switch-back.  Each scene
+        # costs a few hundred MB; two cached scenes plus the active one is a
+        # deliberate, configurable trade-off (set the env var to 0 to disable).
+        self._controller_cache: "OrderedDict[tuple[Any, ...], Any]" = OrderedDict()
+        self._active_key: Optional[tuple[Any, ...]] = None
+
+        self._commands: "queue.Queue[Any]" = queue.Queue()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._snapshot = SessionSnapshot(
+            state="starting",
+            status=DEFAULT_LOAD_STATUS,
+            env_name=self._requested.env_name,
+            manipulator=self._requested.manipulator,
+            gripper=self._requested.gripper,
+        )
+        self._revision = 0
+        self._image_revision = 0
+
+        # Worker-thread-owned state (never read directly from UI code).
+        self._controller: Any = None
+        self._run: Any = None
+        self._llm_settings: Any = None
+        self._log_lines: list[str] = []
+        self._seen_events = 0
+        self._plan_text = ""
+        self._plan_source = ""
+        self._plan_model = ""
+        self._plan_thinking = False
+        self._plan_metrics: dict[str, Any] = {}
+        self._turn_header = ""
+        self._images: dict[str, Any] = {}
+        self._last_obs: Any = None
+        self._last_capture = 0.0
+        self._next_tick = 0.0
+        self._paused = False
+        self._started = False
+
+        if auto_start:
+            self.start()
+
+    # ---- public UI-facing API -------------------------------------------
+    def start(self) -> None:
+        """Start the worker (enqueueing the initial environment load)."""
+        if self._started:
+            return
+        self._started = True
+        self._commands.put(self._requested)
+        self._thread = threading.Thread(
+            target=self._worker_main,
+            name="actllm-agent-session",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def snapshot(self) -> SessionSnapshot:
+        """Return the latest immutable snapshot (cheap; safe cross-thread)."""
+        return self._snapshot
+
+    def load(
+        self,
+        env_name: str,
+        manipulator: str,
+        gripper: str,
+        *,
+        mode: Optional[str] = None,
+        model_path: Optional[str] = None,
+    ) -> None:
+        """Request a new environment/robot.  The old environment is replaced."""
+        current = self._requested
+        self._requested = _LoadCommand(
+            env_name=str(env_name),
+            manipulator=str(manipulator),
+            gripper=str(gripper),
+            mode=str(mode if mode is not None else current.mode),
+            model_path=str(model_path) if model_path else current.model_path,
+        )
+        self._commands.put(self._requested)
+
+    def run(self, instruction: str) -> int:
+        """Queue an instruction; returns the snapshot revision before submitting."""
+        text = str(instruction).strip()
+        if not text:
+            return self.snapshot().revision
+        revision = self.snapshot().revision
+        self._commands.put(_RunCommand(text))
+        return revision
+
+    def reset(self) -> None:
+        self._commands.put(_ResetCommand())
+
+    def set_paused(self, paused: bool) -> None:
+        self._commands.put(_PauseCommand(bool(paused)))
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop the worker and release the environment (best effort within timeout)."""
+        if not self._started:
+            return
+        self._stop.set()
+        self._commands.put(_CloseCommand())
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def wait_for(
+        self,
+        predicate: Callable[[SessionSnapshot], bool],
+        *,
+        timeout: float = 60.0,
+    ) -> SessionSnapshot:
+        """Block until ``predicate(snapshot)`` is true; for tests/CLI scripting."""
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            snap = self.snapshot()
+            if predicate(snap):
+                return snap
+            thread = self._thread
+            if thread is not None and not thread.is_alive() and not predicate(snap):
+                # Worker stopped (e.g. closed) before satisfying the condition.
+                break
+            time.sleep(0.01)
+        snap = self.snapshot()
+        raise TimeoutError(
+            f"timed out waiting for session state; latest state={snap.state!r} "
+            f"status={snap.status!r} error={snap.error!r}"
+        )
+
+    def wait_ready(
+        self,
+        timeout: float = 60.0,
+        *,
+        after_revision: Optional[int] = None,
+    ) -> SessionSnapshot:
+        """Wait until an environment is ready; raises on error.
+
+        Pass ``after_revision=<snapshot.revision before load()>`` when waiting
+        for a *new* load; otherwise a currently-ready snapshot would satisfy
+        the predicate before the worker handles the queued request.
+        """
+        snap = self.wait_for(
+            lambda s: (
+                s.state in {"ready", "error", "closed"}
+                and (after_revision is None or s.revision > after_revision)
+            ),
+            timeout=timeout,
+        )
+        if snap.state == "error":
+            raise RuntimeError(snap.error or snap.status)
+        if snap.state == "closed":
+            raise RuntimeError("session closed before environment became ready")
+        return snap
+
+    def wait_turn(
+        self,
+        timeout: float = 180.0,
+        *,
+        after_revision: Optional[int] = None,
+    ) -> SessionSnapshot:
+        """Wait for an instruction turn to reach a terminal state.
+
+        Pass the integer returned by :meth:`run` as ``after_revision`` for a
+        race-free wait, especially with very fast fake/simulation turns.
+        """
+        start_revision = self.snapshot().revision if after_revision is None else int(after_revision)
+        return self.wait_for(
+            lambda s: (
+                s.revision > start_revision
+                and s.state in {"completed", "failed", "error", "closed"}
+            ),
+            timeout=timeout,
+        )
+
+    def wait_idle(
+        self,
+        timeout: float = 180.0,
+        *,
+        after_revision: Optional[int] = None,
+    ) -> SessionSnapshot:
+        """Alias for :meth:`wait_turn` (waits for a terminal turn state)."""
+        return self.wait_turn(timeout, after_revision=after_revision)
+
+    # ---- worker internals ------------------------------------------------
+    def _thread_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _publish(self, **changes: Any) -> SessionSnapshot:
+        """Publish a new snapshot; must be called from the worker thread."""
+        with self._lock:
+            self._revision += 1
+            new = replace(self._snapshot, revision=self._revision, **changes)
+            self._snapshot = new
+            return new
+
+    def _publish_current(self, *, state: str, status: str, **extra: Any) -> SessionSnapshot:
+        snap = self._snapshot
+        controller = self._controller
+        values: dict[str, Any] = {
+            "state": state,
+            "status": status,
+            "env_name": getattr(controller, "env_name", snap.env_name),
+            "manipulator": getattr(controller, "manipulator", snap.manipulator),
+            "gripper": getattr(getattr(controller, "sim", None), "gripper", snap.gripper),
+            "arm_dof": int(getattr(getattr(controller, "sim", None), "arm_dof", snap.arm_dof) or 0),
+            "images": self._images,
+            "image_revision": self._image_revision,
+            "paused": self._paused,
+            "busy": state in {"loading", "planning", "running", "paused"},
+            "plan_text": self._plan_text,
+            "log_text": "\n".join(self._log_lines[-MAX_LOG_LINES:]),
+            "plan_source": self._plan_source,
+            "plan_model": self._plan_model,
+            "plan_thinking": self._plan_thinking,
+            "metrics": dict(self._plan_metrics),
+        }
+        if state not in {"error", "failed"}:
+            values["error"] = ""
+        obs = self._last_obs
+        if obs is not None:
+            try:
+                tcp = tuple(float(v) for v in obs.tcp[:3])
+                values["tcp"] = tcp if len(tcp) == 3 else None
+                values["gripper_value"] = float(obs.gripper)
+                values["sim_time"] = float(obs.time)
+                values["task_success"] = bool(getattr(controller.sim, "task_success", False))
+            except Exception:
+                pass
+        values.update(extra)
+        return self._publish(**values)
+
+    def _safe_metrics(self) -> dict[str, Any]:
+        controller = self._controller
+        if controller is None:
+            return {}
+        try:
+            return dict(controller.runner.metrics())
+        except Exception:
+            return {}
+
+    def _update_obs_lightweight(self) -> None:
+        """Read TCP/gripper quickly without triggering camera work."""
+        controller = self._controller
+        if controller is None:
+            return
+        try:
+            self._last_obs = controller.sim.observe(capture_images=False)
+        except Exception:
+            pass
+
+    def _capture_images(self, *, read_obs: bool = True) -> None:
+        controller = self._controller
+        if controller is None:
+            return
+        try:
+            obs = controller.sim.observe(capture_images=True)
+            self._images = {
+                str(name): frame
+                for name, frame in dict(getattr(obs, "images", {}) or {}).items()
+                if frame is not None
+            }
+            self._image_revision += 1
+            if read_obs:
+                self._last_obs = obs
+            self._last_capture = time.monotonic()
+        except Exception:
+            # Rendering must never take the whole agent session down; keep the
+            # last good frames and surface the traceback in the run log.
+            self._append_log("warn", "相机渲染失败: " + traceback.format_exc(limit=2).strip().splitlines()[-1])
+
+    def _append_log(self, kind: str, message: str) -> None:
+        self._log_lines.append(f"[{kind}] {message}")
+
+    def _append_events(self) -> None:
+        controller = self._controller
+        if controller is None:
+            return
+        events = list(getattr(controller.runner, "events", []) or [])
+        if self._seen_events > len(events):
+            # New turn/reset replaced the event list.
+            self._seen_events = 0
+        for event in events[self._seen_events:]:
+            self._log_lines.append(
+                f"t={float(event.get('t', 0.0)):5.2f}s  [{event.get('kind', '')}] {event.get('message', '')}"
+            )
+        self._seen_events = max(self._seen_events, len(events))
+
+    def _catalog(self) -> dict[str, Any]:
+        """Refresh DexSuite catalogs; heavy import happens on this worker thread."""
+        try:
+            from ..simulation.dexsuite import (
+                grippers_for,
+                list_environments,
+                list_grippers,
+                list_manipulators,
+            )
+
+            envs = tuple(list_environments())
+            manipulators = tuple(list_manipulators())
+            grippers = tuple(list_grippers())
+            mapping = {name: tuple(grippers_for(name) or grippers) for name in manipulators}
+            return {
+                "available_envs": envs or SINGLE_ARM_ENVS,
+                "available_manipulators": manipulators or MANIPULATORS,
+                "available_grippers": grippers or GRIPPERS,
+                "gripper_map": mapping,
+            }
+        except Exception:
+            return {
+                "available_envs": SINGLE_ARM_ENVS,
+                "available_manipulators": MANIPULATORS,
+                "available_grippers": GRIPPERS,
+                "gripper_map": {},
+            }
+
+    def _load_key(self, req: _LoadCommand) -> tuple[Any, ...]:
+        return (
+            req.env_name,
+            req.manipulator,
+            req.gripper,
+            req.mode,
+            req.model_path or "",
+            self._camera_size,
+            self._seed,
+        )
+
+    def _clear_display_state(self) -> None:
+        """Reset per-turn presentation/memory (called from the worker thread)."""
+        self._paused = False
+        self._run = None
+        self._plan_text = ""
+        self._plan_source = ""
+        self._plan_model = ""
+        self._plan_thinking = False
+        self._plan_metrics = {}
+        self._turn_header = ""
+        self._log_lines = []
+        self._seen_events = 0
+        self._last_obs = None
+
+    def _close_controller(self, controller: Any) -> None:
+        if controller is None:
+            return
+        try:
+            controller.close()
+        except Exception:
+            pass
+
+    def _trim_controller_cache(self) -> None:
+        while len(self._controller_cache) > self._max_cached_controllers:
+            _key, evicted = self._controller_cache.popitem(last=False)
+            self._close_controller(evicted)
+            # Genesis env.close() is mostly a no-op; dropping references + GC
+            # recovers the bulk of the ~400 MB scene allocation.
+            try:
+                gc.collect()
+            except Exception:
+                pass
+
+    def _park_active_controller(self) -> None:
+        """Move the active controller to the LRU cache (or close it)."""
+        controller = self._controller
+        key = self._active_key
+        self._controller = None
+        self._active_key = None
+        if controller is None:
+            return
+        if self._max_cached_controllers > 0 and key is not None:
+            self._controller_cache[key] = controller
+            self._controller_cache.move_to_end(key)
+            self._trim_controller_cache()
+        else:
+            self._close_controller(controller)
+            try:
+                gc.collect()
+            except Exception:
+                pass
+
+    def _ready_status(self, controller: Any, *, reused: bool = False) -> str:
+        gripper_label = "内置夹爪" if controller.gripper == "builtin" else controller.gripper
+        suffix = "（缓存复用）" if reused else ""
+        return (
+            f"DexSuite 环境 {controller.env_name} 就绪"
+            f"（{controller.sim.manipulator}+{gripper_label} · {controller.sim.arm_dof} 自由度）{suffix}"
+        )
+
+    def _warm_up_ik(self) -> None:
+        """Pay the one-off Quadrants IK kernel compile cost before ready.
+
+        A fresh scene's first ``solve_ik`` takes 2.3-7.0 s (JIT); subsequent
+        calls take 1-3 ms.  Warming both the hold and position-only paths here
+        removes the huge first-tick freeze without changing solver behavior.
+        """
+        controller = self._controller
+        if controller is None:
+            return
+        try:
+            import numpy as np
+
+            obs = controller.sim.observe(capture_images=False)
+            target = np.asarray(obs.tcp, dtype=float).reshape(3) + np.array([0.005, 0.0, 0.0])
+            for orientation in ("hold", "none"):
+                try:
+                    controller.sim.solve_ik(
+                        target,
+                        q_init=getattr(obs, "q", None),
+                        orientation=orientation,
+                    )
+                except Exception:
+                    # Some arms cannot hold orientation at the probe point; the
+                    # fallback still compiles the position-only kernel.
+                    pass
+        except Exception:
+            pass
+
+    def _handle_load(self, req: _LoadCommand) -> None:
+        key = self._load_key(req)
+
+        # Re-applying the already active env/robot should not tear down a ready
+        # scene (matches the old UI's early return for the same key).
+        if self._controller is not None and self._active_key == key:
+            self._catalog_info = self._catalog()
+            try:
+                self._capture_images()
+                self._last_obs = self._controller.sim.observe(capture_images=False)
+                status = self._ready_status(self._controller, reused=True)
+                self._publish_current(state="ready", status=status, **self._catalog_info)
+            except Exception as exc:
+                self._publish_current(state="error", status=f"环境刷新失败: {exc}", error=str(exc), busy=False)
+            return
+
+        # LRU hit: switching back is a reset + camera refresh instead of a
+        # multi-second Genesis rebuild.
+        cached = None
+        if self._max_cached_controllers > 0:
+            cached = self._controller_cache.pop(key, None)
+        if cached is not None:
+            old = self._controller
+            old_key = self._active_key
+            self._controller = None
+            self._active_key = None
+            try:
+                cached.reset()
+                self._clear_display_state()
+                self._controller = cached
+                self._active_key = key
+                self._llm_settings = Settings.load().llm
+                self._catalog_info = self._catalog()
+                self._images = {}
+                self._image_revision += 1
+                self._capture_images()
+                self._last_obs = cached.sim.observe(capture_images=False)
+                # The reused scene is ready; now park the previous active one
+                # under its own key so switching back again stays fast too.
+                if old is not None and old is not cached:
+                    if self._max_cached_controllers > 0 and old_key is not None:
+                        self._controller_cache[old_key] = old
+                        self._controller_cache.move_to_end(old_key)
+                        self._trim_controller_cache()
+                    else:
+                        self._close_controller(old)
+                self._publish_current(
+                    state="ready",
+                    status=self._ready_status(cached, reused=True),
+                    **self._catalog_info,
+                )
+                return
+            except Exception:
+                # A cached scene that cannot reset is useless; drop it and
+                # build fresh rather than leaving the session stranded.
+                self._close_controller(cached)
+                if old is not None:
+                    self._controller = old
+                    self._active_key = old_key
+                try:
+                    gc.collect()
+                except Exception:
+                    pass
+
+        # Cache miss: park the current scene (keeping it warm for switch-back),
+        # then construct the new environment with a loading snapshot already
+        # visible to the UI.
+        self._park_active_controller()
+        self._clear_display_state()
+        self._images = {}
+        self._image_revision += 1
+        self._publish(
+            state="loading",
+            status=f"后台加载 DexSuite 环境 {req.env_name}（{req.manipulator}+{req.gripper}）…",
+            env_name=req.env_name,
+            manipulator=req.manipulator,
+            gripper=req.gripper,
+            plan_text="",
+            log_text="",
+            plan_source="",
+            plan_model="",
+            plan_thinking=False,
+            tcp=None,
+            gripper_value=None,
+            sim_time=0.0,
+            task_success=False,
+            metrics={},
+            images={},
+            image_revision=self._image_revision,
+            busy=True,
+            paused=False,
+            error="",
+            pending_instruction="",
+        )
+        try:
+            # Import controller lazily in this worker thread. Importing it in the
+            # UI thread would pull in PyTorch before the first window paint.
+            from .orchestrator import DemoController
+
+            settings = Settings.load()
+            llm_settings = settings.llm
+            use_deepseek = req.mode in ("auto", "deepseek") and bool(llm_settings.configured)
+            controller = DemoController(
+                env_name=req.env_name,
+                llm_settings=llm_settings,
+                use_deepseek=use_deepseek,
+                manipulator=req.manipulator,
+                gripper=req.gripper,
+                camera_size=self._camera_size,
+                model_path=req.model_path,
+                seed=self._seed,
+            )
+        except Exception as exc:
+            message = f"加载失败: {exc}"
+            self._publish(state="error", status=message, error=str(exc), busy=False)
+            return
+
+        self._controller = controller
+        self._active_key = key
+        self._llm_settings = llm_settings
+        self._paused = False
+        self._catalog_info = self._catalog()
+        try:
+            # Tell the UI what we are paying for while the IK kernels compile.
+            self._publish_current(
+                state="loading",
+                status=f"预热逆运动学求解器（{controller.env_name}）…",
+                **self._catalog_info,
+            )
+            self._warm_up_ik()
+            # Initial camera capture can be the slowest single step (first GL
+            # upload); it is intentional here on the worker.
+            self._capture_images(read_obs=False)
+            self._last_obs = controller.sim.observe(capture_images=False)
+            self._publish_current(
+                state="ready",
+                status=self._ready_status(controller),
+                **self._catalog_info,
+            )
+        except Exception as exc:
+            self._publish(
+                state="error",
+                status=f"环境初始化失败: {exc}",
+                error=str(exc),
+                busy=False,
+                **self._catalog_info,
+            )
+
+    def _handle_run(self, req: _RunCommand) -> None:
+        controller = self._controller
+        if controller is None:
+            self._publish(state="error", status="环境尚未就绪，无法执行指令", error="controller not loaded", busy=False)
+            return
+        if controller.is_running():
+            return
+        self._paused = False
+        self._run = None
+        self._seen_events = 0
+        planner_tag = "DeepSeek" if bool(getattr(controller, "use_deepseek", False)) else "规则"
+        self._publish_current(
+            state="planning",
+            status=f"规划中（DexSuite {controller.env_name} · {planner_tag}）…",
+            pending_instruction=req.instruction,
+            paused=False,
+        )
+        try:
+            # Planning is synchronous in the controller and can take seconds on
+            # a real API; the UI keeps painting from the planning snapshot.
+            run = controller.start(req.instruction)
+        except Exception as exc:
+            self._append_log("error", f"规划失败: {type(exc).__name__}: {exc}")
+            self._publish_current(
+                state="error",
+                status=f"规划失败: {exc}",
+                error=str(exc),
+                busy=False,
+                pending_instruction="",
+            )
+            return
+        self._run = run
+        # New turn header is shown even if the plan has zero executable steps.
+        self._turn_header = f"───── 第 {int(getattr(controller, 'turn_count', 0))} 轮 · 指令：{req.instruction} ─────"
+        self._log_lines.append(self._turn_header)
+        self._append_events()
+        (
+            self._plan_text,
+            self._plan_source,
+            self._plan_model,
+            self._plan_thinking,
+        ) = _format_plan_text(controller, run, self._llm_settings)
+        self._plan_metrics = self._safe_metrics()
+        source = self._plan_source
+        model_tag = "DeepSeek" if source == "deepseek" else f"规则({source})"
+        now = time.monotonic()
+        self._last_capture = now - self._camera_interval_s  # capture on first tick
+        self._next_tick = now
+        self._publish_current(
+            state="running",
+            status=f"执行中（DexSuite {controller.env_name} · 规划 {model_tag}）…",
+            pending_instruction="",
+        )
+
+    def _handle_reset(self) -> None:
+        controller = self._controller
+        if controller is None:
+            return
+        try:
+            controller.reset()
+            self._run = None
+            self._plan_text = ""
+            self._plan_source = ""
+            self._plan_model = ""
+            self._plan_thinking = False
+            self._plan_metrics = {}
+            self._turn_header = ""
+            self._log_lines = []
+            self._seen_events = 0
+            self._paused = False
+            self._capture_images()
+            self._last_obs = controller.sim.observe(capture_images=False)
+            self._publish_current(
+                state="ready",
+                status=(
+                    f"DexSuite 环境 {controller.env_name} 已重置"
+                    f"（{controller.sim.manipulator}+{controller.gripper}）"
+                ),
+                paused=False,
+                busy=False,
+            )
+        except Exception as exc:
+            self._publish_current(state="error", status=f"重置失败: {exc}", error=str(exc), busy=False)
+
+    def _handle_pause(self, cmd: _PauseCommand) -> None:
+        controller = self._controller
+        if controller is None or not controller.is_running():
+            return
+        self._paused = bool(cmd.paused)
+        if self._paused:
+            self._publish_current(state="paused", status="已暂停", paused=True)
+        else:
+            self._next_tick = time.monotonic()
+            self._publish_current(state="running", status="继续执行", paused=False)
+
+    def _tick_once(self) -> None:
+        controller = self._controller
+        if controller is None:
+            return
+        try:
+            still_running = controller.tick(control_steps=1)
+        except Exception as exc:
+            self._append_log("error", f"执行异常: {type(exc).__name__}: {exc}")
+            self._publish_current(
+                state="error",
+                status=f"执行异常: {exc}",
+                error=str(exc),
+                busy=False,
+            )
+            # Best-effort stop; leave the environment intact for reset.
+            try:
+                controller.runner.aborted = True
+                controller.runner.completed = True
+                controller.runner.failed_reason = str(exc)
+            except Exception:
+                pass
+            return
+        self._run = controller.run
+        now = time.monotonic()
+        self._next_tick = max(self._next_tick + self._tick_interval_s, now + 0.001)
+        self._update_obs_lightweight()
+        events_changed = False
+        before = self._seen_events
+        self._append_events()
+        events_changed = self._seen_events != before
+        if self._plan_text == "" or events_changed:
+            # Rebuild after replans so newly injected corrective steps are visible.
+            (
+                self._plan_text,
+                self._plan_source,
+                self._plan_model,
+                self._plan_thinking,
+            ) = _format_plan_text(controller, controller.run, self._llm_settings)
+        self._plan_metrics = self._safe_metrics()
+        if now - self._last_capture >= self._camera_interval_s:
+            self._capture_images()
+        run = controller.run
+        if not still_running or run is None or run.completed:
+            self._finish_run()
+        else:
+            self._publish_current(
+                state="paused" if self._paused else "running",
+                status=("已暂停" if self._paused else f"执行中（DexSuite {controller.env_name} · 规划 {self._model_tag()}）…"),
+                paused=self._paused,
+            )
+
+    def _model_tag(self) -> str:
+        run = self._run
+        if run is None:
+            return ""
+        source = str(getattr(run.plan, "source", "") or "")
+        return "DeepSeek" if source == "deepseek" else f"规则({source})"
+
+    def _finish_run(self) -> None:
+        controller = self._controller
+        if controller is None:
+            return
+        self._capture_images()
+        self._last_obs = controller.sim.observe(capture_images=False)
+        self._append_events()
+        (
+            self._plan_text,
+            self._plan_source,
+            self._plan_model,
+            self._plan_thinking,
+        ) = _format_plan_text(controller, controller.run, self._llm_settings)
+        metrics = self._safe_metrics()
+        self._plan_metrics = metrics
+        run = self._run
+        failed = str(getattr(run, "failed_reason", "") or "") if run is not None else ""
+        if failed:
+            state, status = "failed", f"结束（{failed}）"
+        else:
+            state = "completed"
+            status = (
+                f"完成 ✓  steps={metrics.get('steps_succeeded', 0)}/{metrics.get('steps', 0)} "
+                f"chunks={metrics.get('chunks', 0)} t={float(metrics.get('simulation_time_s', 0.0)):.2f}s"
+            )
+        self._paused = False
+        self._publish_current(state=state, status=status, busy=False, paused=False)
+
+    def _wait_timeout(self) -> float:
+        controller = self._controller
+        if (
+            not self._stop.is_set()
+            and controller is not None
+            and controller.is_running()
+            and not self._paused
+        ):
+            return max(0.0, min(0.02, self._next_tick - time.monotonic()))
+        return 0.02
+
+    def _worker_main(self) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    cmd = self._commands.get(timeout=self._wait_timeout())
+                except queue.Empty:
+                    cmd = None
+                if cmd is not None:
+                    if isinstance(cmd, _LoadCommand):
+                        self._handle_load(cmd)
+                    elif isinstance(cmd, _RunCommand):
+                        self._handle_run(cmd)
+                    elif isinstance(cmd, _ResetCommand):
+                        self._handle_reset()
+                    elif isinstance(cmd, _PauseCommand):
+                        self._handle_pause(cmd)
+                    elif isinstance(cmd, _CloseCommand):
+                        break
+                    continue
+                controller = self._controller
+                if (
+                    controller is not None
+                    and controller.is_running()
+                    and not self._paused
+                    and time.monotonic() >= self._next_tick
+                ):
+                    self._tick_once()
+        except Exception as exc:  # pragma: no cover - last-resort worker guard
+            self._publish(
+                state="error",
+                status=f"后台线程异常: {type(exc).__name__}: {exc}",
+                error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                busy=False,
+            )
+        finally:
+            controllers = [self._controller, *self._controller_cache.values()]
+            for controller in controllers:
+                self._close_controller(controller)
+            self._controller = None
+            self._active_key = None
+            self._controller_cache.clear()
+            try:
+                gc.collect()
+            except Exception:
+                pass
+            try:
+                with self._lock:
+                    self._revision += 1
+                    self._snapshot = replace(
+                        self._snapshot,
+                        revision=self._revision,
+                        state="closed",
+                        status="已关闭",
+                        busy=False,
+                        paused=False,
+                    )
+            except Exception:
+                pass

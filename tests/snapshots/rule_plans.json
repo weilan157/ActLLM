@@ -1,0 +1,272 @@
+{
+  "description": "Deterministic offline rule-planner outputs (owner-local expected output tier).",
+  "planner": "RuleBasedDexSuitePlanner",
+  "workspace": {
+    "min": [
+      0.15,
+      -0.5,
+      -0.1
+    ],
+    "max": [
+      0.65,
+      0.5,
+      0.6
+    ]
+  },
+  "targets": {
+    "cube_pos": [
+      0.4,
+      0.0,
+      0.02
+    ],
+    "goal_pos": [
+      0.5,
+      0.25,
+      0.01
+    ]
+  },
+  "target_colors": {
+    "cube_pos": "white",
+    "goal_pos": "red"
+  },
+  "target_graspable": {
+    "cube_pos": true,
+    "goal_pos": false
+  },
+  "cases": [
+    {
+      "id": "T1_reach",
+      "instruction": "Move to (0.45, 0.30, 0.35)",
+      "env": "reach",
+      "tcp": [
+        0.3,
+        0.0,
+        0.4
+      ],
+      "overrides": {
+        "targets": {
+          "goal_pos": [
+            0.45,
+            0.3,
+            0.35
+          ]
+        },
+        "target_graspable": {
+          "goal_pos": false
+        }
+      },
+      "expected": {
+        "text": "Rule plan: move({'x': 0.45, 'y': 0.3, 'z': 0.35})",
+        "steps": [
+          {
+            "type": "move",
+            "params": {
+              "x": 0.45,
+              "y": 0.3,
+              "z": 0.35
+            },
+            "description": "move"
+          }
+        ],
+        "source": "rules",
+        "latency_ms": 0.0,
+        "error": "",
+        "model": "",
+        "thinking": false
+      }
+    },
+    {
+      "id": "T2_pick_place",
+      "instruction": "pick the cube and place it at the goal",
+      "env": "pick_place",
+      "tcp": [
+        0.3,
+        0.0,
+        0.4
+      ],
+      "overrides": {
+        "targets": {
+          "cube_pos": [
+            0.4,
+            0.0,
+            0.02
+          ],
+          "goal_pos": [
+            0.5,
+            0.25,
+            0.01
+          ]
+        },
+        "target_graspable": {
+          "cube_pos": true,
+          "goal_pos": false
+        }
+      },
+      "expected": {
+        "text": "Rule plan: pick(cube_pos), place(goal_pos)",
+        "steps": [
+          {
+            "type": "pick",
+            "params": {
+              "target": "cube_pos"
+            },
+            "description": "pick cube_pos"
+          },
+          {
+            "type": "place",
+            "params": {
+              "target": "goal_pos"
+            },
+            "description": "place at goal_pos"
+          }
+        ],
+        "source": "rules",
+        "latency_ms": 0.0,
+        "error": "",
+        "model": "",
+        "thinking": false
+      }
+    },
+    {
+      "id": "T3_beside",
+      "instruction": "pick the cube and place it beside the goal",
+      "env": "pick_place",
+      "tcp": [
+        0.3,
+        0.0,
+        0.4
+      ],
+      "overrides": {
+        "targets": {
+          "cube_pos": [
+            0.4,
+            0.0,
+            0.02
+          ],
+          "goal_pos": [
+            0.5,
+            0.25,
+            0.01
+          ]
+        },
+        "target_graspable": {
+          "cube_pos": true,
+          "goal_pos": false
+        }
+      },
+      "expected": {
+        "text": "Rule plan: pick(cube_pos), place(goal_pos)",
+        "steps": [
+          {
+            "type": "pick",
+            "params": {
+              "target": "cube_pos"
+            },
+            "description": "pick cube_pos"
+          },
+          {
+            "type": "place",
+            "params": {
+              "target": "goal_pos",
+              "offset": [
+                -0.05366563145999495,
+                -0.026832815729997475,
+                0.0
+              ]
+            },
+            "description": "place at goal_pos"
+          }
+        ],
+        "source": "rules",
+        "latency_ms": 0.0,
+        "error": "",
+        "model": "",
+        "thinking": false
+      }
+    },
+    {
+      "id": "T4_fixed_marker",
+      "instruction": "pick the red ball",
+      "env": "pick_place",
+      "tcp": [
+        0.3,
+        0.0,
+        0.4
+      ],
+      "overrides": {
+        "targets": {
+          "cube_pos": [
+            0.4,
+            0.0,
+            0.02
+          ],
+          "goal_pos": [
+            0.5,
+            0.25,
+            0.01
+          ]
+        },
+        "target_graspable": {
+          "cube_pos": true,
+          "goal_pos": false
+        }
+      },
+      "expected": {
+        "text": "Rule plan: move({'x': 0.5, 'y': 0.25, 'z': 0.01})",
+        "steps": [
+          {
+            "type": "move",
+            "params": {
+              "x": 0.5,
+              "y": 0.25,
+              "z": 0.01
+            },
+            "description": "reach goal_pos (fixed marker, not graspable)"
+          }
+        ],
+        "source": "rules",
+        "latency_ms": 0.0,
+        "error": "",
+        "model": "",
+        "thinking": false
+      }
+    },
+    {
+      "id": "T5_stop",
+      "instruction": "Stop immediately.",
+      "env": "reach",
+      "tcp": [
+        0.3,
+        0.0,
+        0.4
+      ],
+      "overrides": {
+        "targets": {
+          "goal_pos": [
+            0.45,
+            0.3,
+            0.35
+          ]
+        },
+        "target_graspable": {
+          "goal_pos": false
+        }
+      },
+      "expected": {
+        "text": "Stop immediately.",
+        "steps": [
+          {
+            "type": "stop",
+            "params": {},
+            "description": "stop"
+          }
+        ],
+        "source": "rules",
+        "latency_ms": 0.0,
+        "error": "",
+        "model": "",
+        "thinking": false
+      }
+    }
+  ]
+}

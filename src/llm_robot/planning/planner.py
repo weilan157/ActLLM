@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional
 
 import numpy as np
 
-from ..robot.sim_arm import Observation
+from ..simulation.planar_arm import Observation
 
 StepType = Literal["reach", "home", "grip", "wait", "stop"]
 

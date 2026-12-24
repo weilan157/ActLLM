@@ -9,10 +9,10 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ..actions.flow_expert import FlowActionExpert
+from ..models.action_expert import FlowActionExpert
 from ..config import RobotSettings
 from ..execution.runtime import RuntimeResult, RobotRuntime
-from ..robot.sim_arm import SimArm
+from ..simulation.planar_arm import SimArm
 
 DEFAULT_SUITE_PATH = Path(__file__).resolve().parents[3] / "benchmarks" / "standard_suite.json"
 

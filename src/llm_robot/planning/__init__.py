@@ -1,6 +1,6 @@
 """System-2 planning layer: DeepSeek API client and skill planners."""
 
-from .deepseek_client import DeepSeekAPIError, DeepSeekClient
+from ..models.deepseek_client import DeepSeekAPIError, DeepSeekClient
 from .planner import (
     DeepSeekPlanner,
     PlanStep,

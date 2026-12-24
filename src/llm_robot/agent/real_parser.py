@@ -1,0 +1,521 @@
+"""Parse and ground real-robot multimodal plans (pixel targets -> robot frame).
+
+The model emits pick/place targets as ``camera`` + ``pixel``.  This module
+deterministically turns those pixels into robot-frame coordinates using the
+calibrated camera matrices and calibrated tabletop geometry, then validates the
+workspace.  No simulator target list or oracle object state is involved.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Mapping, Optional, Sequence
+
+import numpy as np
+
+from ..core.real_robot import CameraCalibration, RobotGeometry
+from .parsers import _extract_json_object
+from .schemas import MAX_PLAN_STEPS, DemoPlan, DemoPlanStep, FeedbackDecision
+
+
+def _xyz3(value: Any, *, name: str) -> np.ndarray:
+    try:
+        arr = np.asarray(value, dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be three numeric values") from exc
+    if arr.size != 3 or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must be three finite values, got {value!r}")
+    return arr
+
+
+def _clean_offset(params: Mapping[str, Any]) -> Optional[list[float]]:
+    offset = params.get("offset")
+    if offset is None:
+        return None
+    try:
+        if isinstance(offset, Mapping):
+            delta = [float(offset.get("dx", 0.0)), float(offset.get("dy", 0.0))]
+        else:
+            seq = list(offset)
+            delta = [float(seq[0]), float(seq[1]) if len(seq) > 1 else 0.0]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(delta) != 2 or not all(np.isfinite(v) for v in delta):
+        return None
+    return [float(np.clip(delta[0], -0.2, 0.2)), float(np.clip(delta[1], -0.2, 0.2))]
+
+
+WORKSPACE_CLIP_TOLERANCE_M = 0.02
+
+
+def _check_workspace(point: np.ndarray, lo: np.ndarray, hi: np.ndarray, *, label: str) -> np.ndarray:
+    """Validate a grounded point and clip tiny pixel-rounding overshoots.
+
+    Up to 2 cm beyond a safety bound is clipped onto the boundary (a VLM pixel
+    click can land a few mm outside the workspace at the machine edge); larger
+    violations are rejected instead of silently moving outside the cell.
+    """
+    tol = WORKSPACE_CLIP_TOLERANCE_M
+    if np.any(point < lo - tol) or np.any(point > hi + tol):
+        raise ValueError(
+            f"{label} {np.round(point, 4).tolist()} is outside workspace "
+            f"min={np.round(lo, 3).tolist()} max={np.round(hi, 3).tolist()} "
+            f"(clip tolerance {tol:.3f} m)"
+        )
+    return np.clip(point, lo, hi)
+
+
+def _ground_pick_place(
+    step_type: str,
+    params: Mapping[str, Any],
+    *,
+    index: int,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+) -> dict[str, Any]:
+    """Resolve one pick/place spec into a clean step with explicit target_xyz."""
+    label = str(params.get("label") or params.get("target") or "").strip() or "target"
+    explicit = params.get("target_xyz", params.get("xyz"))
+    camera_name: Optional[str] = None
+    pixel: Optional[list[float]] = None
+    clean_second_camera: Optional[str] = None
+    clean_second_pixel: Optional[list[float]] = None
+    if explicit is not None:
+        xyz = _xyz3(explicit, name=f"step {index} target_xyz")
+    else:
+        raw_camera = params.get("camera")
+        raw_pixel = params.get("pixel")
+        if not raw_camera or raw_pixel is None:
+            raise ValueError(
+                f"step {index} {step_type} requires calibrated 'camera' + 'pixel' "
+                "(or explicit target_xyz)"
+            )
+        camera_name = str(raw_camera)
+        calibration = calibrations.get(camera_name)
+        if calibration is None:
+            raise ValueError(
+                f"step {index} camera {camera_name!r} is not calibrated; "
+                f"available: {sorted(calibrations)}"
+            )
+        try:
+            uv = np.asarray(raw_pixel, dtype=float).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"step {index} pixel must be [u, v]") from exc
+        if uv.size != 2 or not np.all(np.isfinite(uv)):
+            raise ValueError(f"step {index} pixel must be two finite values, got {raw_pixel!r}")
+        second_camera = params.get("camera2", params.get("second_camera"))
+        second_pixel = params.get("pixel2", params.get("second_pixel"))
+        if second_camera and second_pixel is not None:
+            calibration2 = calibrations.get(str(second_camera))
+            if calibration2 is None:
+                raise ValueError(
+                    f"step {index} second camera {second_camera!r} is not calibrated; "
+                    f"available: {sorted(calibrations)}"
+                )
+            xyz = calibration.triangulate(calibration2, uv, second_pixel)
+            clean_second_camera = str(second_camera)
+            clean_second_pixel = [float(v) for v in np.asarray(second_pixel, dtype=float).reshape(-1)]
+        else:
+            plane_z = geometry.pick_plane_z if step_type == "pick" else geometry.place_plane_z
+            xyz = calibration.unproject_to_plane(uv, plane_z)
+            clean_second_camera = None
+            clean_second_pixel = None
+        pixel = [float(uv[0]), float(uv[1])]
+
+    xyz = _check_workspace(xyz, workspace_min, workspace_max, label=f"step {index} {step_type} target")
+    clean: dict[str, Any] = {"label": label, "target_xyz": [float(v) for v in xyz]}
+    if camera_name is not None and pixel is not None:
+        clean["camera"] = camera_name
+        clean["pixel"] = pixel
+        if clean_second_camera is not None and clean_second_pixel is not None:
+            clean["camera2"] = clean_second_camera
+            clean["pixel2"] = clean_second_pixel
+    if "approach_dz" in params:
+        try:
+            clean["approach_dz"] = float(params["approach_dz"])
+        except (TypeError, ValueError):
+            pass
+    if step_type == "place":
+        offset = _clean_offset(params)
+        if offset is not None:
+            clean["offset"] = offset
+    return clean
+
+
+def _resolve_push_point(
+    params: Mapping[str, Any],
+    *,
+    index: int,
+    role: str,
+    camera_key: str,
+    pixel_key: str,
+    camera2_key: str,
+    pixel2_key: str,
+    plane_key: str,
+    default_plane_z: float,
+    calibrations: Mapping[str, CameraCalibration],
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    camera_name = params.get(camera_key)
+    raw_pixel = params.get(pixel_key)
+    if not camera_name or raw_pixel is None:
+        raise ValueError(f"step {index} push requires {camera_key!r} + {pixel_key!r} for the {role}")
+    camera_name = str(camera_name)
+    calibration = calibrations.get(camera_name)
+    if calibration is None:
+        raise ValueError(
+            f"step {index} push {role} camera {camera_name!r} is not calibrated; "
+            f"available: {sorted(calibrations)}"
+        )
+    try:
+        uv = np.asarray(raw_pixel, dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"step {index} push {role} pixel must be [u, v]") from exc
+    if uv.size != 2 or not np.all(np.isfinite(uv)):
+        raise ValueError(f"step {index} push {role} pixel must be two finite values")
+    second_camera = params.get(camera2_key)
+    second_pixel = params.get(pixel2_key)
+    if second_camera and second_pixel is not None:
+        calibration2 = calibrations.get(str(second_camera))
+        if calibration2 is None:
+            raise ValueError(f"step {index} push {role} second camera {second_camera!r} is not calibrated")
+        xyz = calibration.triangulate(calibration2, uv, second_pixel)
+        meta = {
+            camera_key: camera_name,
+            pixel_key: [float(uv[0]), float(uv[1])],
+            camera2_key: str(second_camera),
+            pixel2_key: [float(v) for v in np.asarray(second_pixel, dtype=float).reshape(-1)],
+        }
+    else:
+        try:
+            plane_z = float(params.get(plane_key, default_plane_z))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"step {index} push {plane_key} must be numeric") from exc
+        xyz = calibration.unproject_to_plane(uv, plane_z)
+        meta = {
+            camera_key: camera_name,
+            pixel_key: [float(uv[0]), float(uv[1])],
+            plane_key: plane_z,
+        }
+    xyz = _check_workspace(xyz, workspace_min, workspace_max, label=f"step {index} push {role}")
+    return xyz, meta
+
+
+def _ground_push(
+    params: Mapping[str, Any],
+    *,
+    index: int,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+) -> dict[str, Any]:
+    label = str(params.get("label") or "object").strip() or "object"
+    cube_xyz, cube_meta = _resolve_push_point(
+        params,
+        index=index,
+        role="object",
+        camera_key="camera",
+        pixel_key="pixel",
+        camera2_key="camera2",
+        pixel2_key="pixel2",
+        plane_key="plane_z",
+        default_plane_z=geometry.pick_plane_z,
+        calibrations=calibrations,
+        workspace_min=workspace_min,
+        workspace_max=workspace_max,
+    )
+    goal_xyz, goal_meta = _resolve_push_point(
+        params,
+        index=index,
+        role="goal",
+        camera_key="goal_camera",
+        pixel_key="goal_pixel",
+        camera2_key="goal_camera2",
+        pixel2_key="goal_pixel2",
+        plane_key="goal_plane_z",
+        default_plane_z=geometry.place_plane_z,
+        calibrations=calibrations,
+        workspace_min=workspace_min,
+        workspace_max=workspace_max,
+    )
+    if float(np.linalg.norm(goal_xyz[:2] - cube_xyz[:2])) < 0.01:
+        raise ValueError(f"step {index} push goal is too close to the object (less than 1 cm)")
+    return {
+        "label": label,
+        "target_xyz": [float(v) for v in cube_xyz],
+        "goal_xyz": [float(v) for v in goal_xyz],
+        **cube_meta,
+        **goal_meta,
+    }
+
+
+def validate_real_steps(
+    steps: Any,
+    *,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+) -> list[DemoPlanStep]:
+    """Validate model-emitted real-robot skills and ground pixel targets."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("plan must contain a non-empty 'steps' list")
+    if len(steps) > MAX_PLAN_STEPS:
+        raise ValueError(f"plan has {len(steps)} steps, maximum is {MAX_PLAN_STEPS}")
+    lo = np.asarray(workspace_min, dtype=float).reshape(-1)[:3]
+    hi = np.asarray(workspace_max, dtype=float).reshape(-1)[:3]
+    validated: list[DemoPlanStep] = []
+    for index, item in enumerate(steps):
+        if not isinstance(item, dict):
+            raise ValueError(f"step {index} must be an object")
+        step_type = str(item.get("type", ""))
+        params = item.get("params", {}) or {}
+        if not isinstance(params, dict):
+            raise ValueError(f"step {index} params must be an object")
+        clean: dict[str, Any] = {}
+        if step_type == "move":
+            point_camera = params.get("camera")
+            point_pixel = params.get("pixel")
+            point_explicit = params.get("target_xyz")
+            if point_explicit is not None or point_camera is not None or point_pixel is not None:
+                if point_explicit is not None:
+                    xyz = _xyz3(point_explicit, name=f"step {index} move target_xyz")
+                    point_meta: dict[str, Any] = {}
+                else:
+                    if not point_camera or point_pixel is None:
+                        raise ValueError(
+                            f"step {index} move needs both camera and pixel (or explicit target_xyz)"
+                        )
+                    camera_name = str(point_camera)
+                    calibration = calibrations.get(camera_name)
+                    if calibration is None:
+                        raise ValueError(
+                            f"step {index} camera {camera_name!r} is not calibrated; "
+                            f"available: {sorted(calibrations)}"
+                        )
+                    try:
+                        uv = np.asarray(point_pixel, dtype=float).reshape(-1)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"step {index} pixel must be [u, v]") from exc
+                    if uv.size != 2 or not np.all(np.isfinite(uv)):
+                        raise ValueError(f"step {index} pixel must be two finite values")
+                    second_camera = params.get("camera2", params.get("second_camera"))
+                    second_pixel = params.get("pixel2", params.get("second_pixel"))
+                    if second_camera and second_pixel is not None:
+                        calibration2 = calibrations.get(str(second_camera))
+                        if calibration2 is None:
+                            raise ValueError(
+                                f"step {index} second camera {second_camera!r} is not calibrated; "
+                                f"available: {sorted(calibrations)}"
+                            )
+                        xyz = calibration.triangulate(calibration2, uv, second_pixel)
+                        point_meta = {
+                            "camera": camera_name,
+                            "pixel": [float(uv[0]), float(uv[1])],
+                            "camera2": str(second_camera),
+                            "pixel2": [float(v) for v in np.asarray(second_pixel, dtype=float).reshape(-1)],
+                        }
+                    else:
+                        if "plane_z" not in params and "z_plane" not in params:
+                            raise ValueError(
+                                f"step {index} move to a visible point requires TWO camera views "
+                                "(camera+pixel and camera2+pixel2) of the same 3D point; "
+                                "a single-view move is not accepted"
+                            )
+                        plane_z = params.get("plane_z", params.get("z_plane"))
+                        try:
+                            plane_z = float(plane_z)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f"step {index} plane_z must be numeric") from exc
+                        xyz = calibration.unproject_to_plane(uv, plane_z)
+                        point_meta = {
+                            "camera": camera_name,
+                            "pixel": [float(uv[0]), float(uv[1])],
+                            "plane_z": plane_z,
+                        }
+                xyz = _check_workspace(xyz, lo, hi, label=f"step {index} move target")
+                clean = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2]), **point_meta}
+                validated.append(
+                    DemoPlanStep(type=step_type, params=clean, description=str(item.get("description", "")))
+                )
+                continue
+            relative = bool(params.get("relative")) or any(
+                key in params for key in ("dx", "dy", "dz")
+            )
+            if relative:
+                try:
+                    delta = [float(params.get("dx", 0.0)), float(params.get("dy", 0.0)), float(params.get("dz", 0.0))]
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"step {index} relative move requires numeric dx, dy, dz") from exc
+                if not all(np.isfinite(v) for v in delta):
+                    raise ValueError(f"step {index} relative move deltas must be finite")
+                clean = {
+                    "relative": True,
+                    "dx": float(np.clip(delta[0], -0.6, 0.6)),
+                    "dy": float(np.clip(delta[1], -0.6, 0.6)),
+                    "dz": float(np.clip(delta[2], -0.6, 0.6)),
+                }
+            else:
+                try:
+                    xyz = [float(params["x"]), float(params["y"]), float(params.get("z", 0.2))]
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f"step {index} move requires numeric x, y (and optional z)") from exc
+                if not all(np.isfinite(v) for v in xyz):
+                    raise ValueError(f"step {index} move coordinates must be finite")
+                for axis in range(3):
+                    xyz[axis] = float(np.clip(xyz[axis], lo[axis], hi[axis]))
+                clean = {"x": xyz[0], "y": xyz[1], "z": xyz[2]}
+        elif step_type == "grip":
+            try:
+                value = float(params.get("value", 0.0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"step {index} grip value must be numeric") from exc
+            if not np.isfinite(value):
+                raise ValueError(f"step {index} grip value must be finite")
+            clean = {"value": float(np.clip(value, 0.0, 1.0))}
+        elif step_type == "wait":
+            try:
+                duration = float(params.get("duration_s", 0.5))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"step {index} wait duration must be numeric") from exc
+            if not np.isfinite(duration):
+                raise ValueError(f"step {index} wait duration must be finite")
+            clean = {"duration_s": float(np.clip(duration, 0.0, 3.0))}
+        elif step_type in ("home", "stop"):
+            clean = {}
+        elif step_type in ("pick", "place"):
+            clean = _ground_pick_place(
+                step_type,
+                params,
+                index=index,
+                calibrations=calibrations,
+                geometry=geometry,
+                workspace_min=lo,
+                workspace_max=hi,
+            )
+        elif step_type == "push":
+            clean = _ground_push(
+                params,
+                index=index,
+                calibrations=calibrations,
+                geometry=geometry,
+                workspace_min=lo,
+                workspace_max=hi,
+            )
+        else:
+            raise ValueError(f"step {index} has unsupported type {step_type!r}")
+        validated.append(
+            DemoPlanStep(type=step_type, params=clean, description=str(item.get("description", "")))
+        )
+    return validated
+
+
+def parse_real_plan_response(
+    raw: str,
+    *,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+) -> DemoPlan:
+    payload = _extract_json_object(raw)
+    steps = validate_real_steps(
+        payload.get("steps"),
+        calibrations=calibrations,
+        geometry=geometry,
+        workspace_min=workspace_min,
+        workspace_max=workspace_max,
+    )
+    return DemoPlan(
+        text=str(payload.get("text", "")),
+        steps=steps,
+        source=source,
+        latency_ms=latency_ms,
+    )
+
+
+def parse_real_feedback_response(
+    raw: str,
+    *,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+) -> FeedbackDecision:
+    payload = _extract_json_object(raw)
+    success = bool(payload.get("success", False))
+    reason = str(payload.get("reason", ""))
+    raw_steps = payload.get("steps") or []
+    steps = (
+        validate_real_steps(
+            raw_steps,
+            calibrations=calibrations,
+            geometry=geometry,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+        )
+        if raw_steps
+        else []
+    )
+    return FeedbackDecision(
+        success=success,
+        reason=reason,
+        steps=steps,
+        source=source,
+        latency_ms=latency_ms,
+    )
+
+
+def parse_real_verify_response(
+    raw: str,
+    *,
+    calibrations: Mapping[str, CameraCalibration],
+    geometry: RobotGeometry,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+    model: str = "",
+) -> FeedbackDecision:
+    payload = _extract_json_object(raw)
+    if "aligned" in payload:
+        success = bool(payload.get("aligned"))
+    else:
+        success = bool(payload.get("success", False))
+    reason = str(payload.get("reason", ""))
+    raw_steps = payload.get("steps") or []
+    steps = (
+        validate_real_steps(
+            raw_steps,
+            calibrations=calibrations,
+            geometry=geometry,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+        )
+        if raw_steps
+        else []
+    )
+    return FeedbackDecision(
+        success=success,
+        reason=reason,
+        steps=steps,
+        source=source,
+        latency_ms=latency_ms,
+        model=model,
+    )
+
+
+__all__ = [
+    "validate_real_steps",
+    "parse_real_plan_response",
+    "parse_real_feedback_response",
+    "parse_real_verify_response",
+]

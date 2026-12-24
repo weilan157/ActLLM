@@ -2,6 +2,29 @@
 
 面向"DeepSeek 规划 + 连续高频控制"的工程化实现：**System-2（DeepSeek）只做技能级规划**，**System-1（动作专家）生成连续动作块**，**执行运行时以 100 Hz 插值执行并异步预取**。仿真环境可选 **DexSuite**。
 
+> **2026-12 模块化重构**：代码已按 `ui / agent / models / simulation / datasets` 分层，UI 通过后台 `AgentSession` 消费快照，不再在主线程建场、规划、步进或渲染；新增 LeRobot v3.0 对齐的 Parquet 数据集与录制 CLI。原有 `demo/*`、`actions/*` 等导入路径保留为兼容门面，旧脚本与测试无需修改。完整设计、性能数据与迁移表见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 模块化结构与性能要点
+
+| 层 | 目录 | 职责 |
+|---|---|---|
+| UI | `ui/` | 仅 PySide6 窗口 / 轮询 `SessionSnapshot` / QPixmap；不含 torch、DexSuite 或 HTTP |
+| Agent | `agent/` | 规划提示词/解析/规则/DeepSeek 监督、`ActionChunkRunner`、`DemoController`、专家缓存、后台 `AgentSession` |
+| 模型 | `models/` | `FlowActionExpert`、动作 tokenizer、DeepSeek 客户端（不依赖仿真/UI） |
+| 仿真 | `simulation/` | 平面臂、合成数据生成、DexSuite bootstrap（torch/URDF 兼容）与 adapter |
+| 数据 | `datasets/lerobot/` | LeRobot v3.0 目录/元数据/Parquet 写入读取、统计校验、合成与真实 Demo 录制 |
+| 评测 | `benchmarks/` | 标准测试集、RDE 适配；`tests/` 为回归与边界守卫 |
+
+- **界面卡顿**：窗口构造/显示从基线 **21.76 s → 0.031 s**；加载、DeepSeek 规划/反馈、IK/相机/物理全部在后台 `AgentSession` 线程；点击执行期间 Qt 事件循环最大间隔约 **18 ms**（基线会冻结 0.5–1.7 s 甚至更久）。加载期间窗口可拖动、重绘和关闭。
+- **加载**：切回已加载环境 **0.02 s**（基线 6.2–8.0 s，控制器 LRU 默认保留 2 个场景）；首次 IK 在后台预热（基线首次执行卡 2.3–7.0 s，预热后首个 move 约 0.4 s）；动作专家缓存 load ≈ 9 ms。窗口只使用静态机器人目录，不再为建下拉框导入 dexsuite。**首次冷场景就绪仍需约 20–25 s**，受上游 Genesis 建场/import 限制；UI 不再被其冻结。
+- **标准格式**：`llm-robot dataset export` 可从合成 pairs 生成真实 Parquet 的 LeRobot v3.0 数据集；`record-demo` 可运行一条 DexSuite 指令并记录轨迹（本机实测 12 帧、`validate` 通过）；`dataset inspect / validate` 可检查元数据、索引、统计和负例。当前为 tabular 子集（`observation.state` / `observation.q_target` / `action`），不含图像/视频。
+- **测试标准**：已对照 [X-Square-Robot/xr-harness](https://github.com/X-Square-Robot/xr-harness) 补齐带密钥真实 DeepSeek e2e、真实 CLI/窗口/录制入口 e2e、性能预算门禁、覆盖率基线（78.26% 实测，70% 回退门槛）、golden 快照与干净子进程隔离；测试总数 **289**，详见 [docs/XR_HARNESS_TEST_ALIGNMENT.md](docs/XR_HARNESS_TEST_ALIGNMENT.md) 与 [tests/README.md](tests/README.md)。
+- **RoboDojo / XR Harness 基准对齐**：严格对照 42 任务、5 维度、252-episode XR 排程与官方 6,300-episode 排程，新增可执行的 `llm-robot robodojo protocol / audit / score` 与 20 项协议测试。当前 **0/42 任务可运行、0/252 episode 已执行、无 SR/Score 可报**（15 项检查：3 met / 3 partial / 9 missing）；逐项差距与补课路线见 [docs/ROBODOJO_ALIGNMENT.md](docs/ROBODOJO_ALIGNMENT.md)。测试总数 **289**。
+- **真机对齐 LLM 输入（多模态）**：DeepSeek 可用时默认 `LLM_ROBOT_INPUT_MODE=robot`，LLM 只收到 RGB 相机图像（`front`/`overhead`/`wrist`）+ 关节 `q`/`qd` + gripper + TCP + workspace 与执行反馈；`pick`/`place` 输出 `camera+pixel`，由标定矩阵反投影成机器人坐标执行。不再把仿真 targets/objects/颜色/抓取性/尺寸/`task_success` 喂给模型；真实 DeepSeek `pick_place` 烟测 **2 步成功、sim task_success=True、verified=True**（约 13 s 含 API 与仿真）。legacy oracle 路径保留为 `LLM_ROBOT_INPUT_MODE=oracle`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md)。
+- **全环境实测与 skills 优化**：11 个 DexSuite 单臂环境真实多模态实测，基线 **2/11** 成功 → 最终代码在 **7/11** 环境至少成功一次（reach、pick_place、push、lift、stack、mug、fruit）；新增两点三角化 `move`、`push` 4 阶段技能、多物体每轮只规划下一对 pick+place、非 thinking 规划 + 校验失败自动修复、workspace 边界 2cm 夹紧与空抓/容器视角提示。`pan`、`drill_to_point`、`tool_hang`、`make_coffee` 仍未解决（姿态/插接/宽物体抓取等技能缺口），详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §6。
+- **视觉 Token 视频压缩**：新增 [LMMs-Lab 对 GPT-6.3 Astra 视频压缩的推断算法](https://www.lmms-lab.com/posts/openai-visual-token-compression/)复现（`astra`：相邻帧贪心配对、32px 块 RGB-SSIM 阈值、保留两角、`T(m)=floor(1.2m)`）；原 `original` 全帧路径保留作 A/B。真实 DexSuite 相机 8 帧 160×160：视觉 token **240→128（省 46.7%）**，PSNR 38.27 dB，但最大像素误差 161（小变化可能丢失）。命令 `llm-robot video-compress --clip static-gray`；详见 [docs/VIDEO_COMPRESSION.md](docs/VIDEO_COMPRESSION.md)。
+- 原有 7 个 CLI 子命令与默认值、旧 checkpoint、`demo.*` 私有符号与 84 个原始测试全部兼容；新增 `dataset` / `record-demo` / `robodojo` / `video-compress` / `agent-run`（DexSuite agent 无头入口，UI 同一路径）。`tests/test_architecture.py` 用子进程 import 与 AST 锁定分层边界。
+
 ## 架构
 
 ```
@@ -71,6 +94,15 @@ uv run llm-robot report artifacts/suite_report_deepseek.json
 
 # 7) 三条路径对比基准
 uv run python benchmarks/compare_paths.py
+
+# 8) LeRobot v3.0 对齐数据集：合成导出 / 检查 / 校验（Parquet；tabular 子集）
+uv run llm-robot dataset export --out artifacts/lerobot_reach --generator reach --num-pairs 64 --overwrite
+uv run llm-robot dataset inspect artifacts/lerobot_reach
+uv run llm-robot dataset validate artifacts/lerobot_reach
+
+# 9) 真实 DexSuite 指令录制为 LeRobot v3.0 episode
+uv run llm-robot record-demo --out artifacts/lerobot_reach_demo --env reach --mode offline `
+  --instruction "move to (0.40, 0.10, 0.35)" --overwrite
 ```
 
 > 如果 shell 里存在 ROS 的 `PYTHONPATH`（`/opt/ros/humble/...`），`pyproject.toml` 已通过
@@ -157,25 +189,26 @@ uv run python -c "from llm_robot.demo.controller import DemoController; c=DemoCo
 
 ```
 src/llm_robot/
+  core/                      常量与 Protocol 契约（无重依赖）
+  models/                    FlowActionExpert / tokenizer / DeepSeekClient
+  agent/                     Planner / Supervisor / Executor / Orchestrator / AgentSession / expert_cache
+  simulation/                planar_arm / synthesis / dexsuite（bootstrap + adapter）
+  ui/                        app / window / ime / robot_cache / qt_utils
+  vision/                    video_compression（original 全帧基线 vs Astra 成对块 SSIM 视觉 token 压缩）
+  datasets/lerobot/          LeRobot v3.0 Parquet 写入读取、统计校验、export / record
+  execution/runtime.py       平面 100 Hz runtime（仍用于标准集 / RDE）
+  planning/planner.py        平面 stage-1 planner（兼容保留）
+  benchmarks/suite.py        测试集执行与报告
+  benchmarks/rde.py          Robot Daily Exam (RDE) 官方数据集适配
+  reporting.py               终端结果表格
   config.py                 环境变量 / .env 读取（key、base_url、模型、节拍参数）
-  cli.py                    命令行入口（test-api / train-expert / run-suite / run）
-  planning/deepseek_client.py  httpx 实现，重试、错误分类、连通性检查
-  planning/planner.py       System-2 提示词、JSON 解析、安全校验、规则规划器
-  actions/flow_expert.py    System-1 动作专家（残差头 + 流匹配）与数据生成/训练
-  actions/tokenizer.py      路径 1：离散动作 token 与自回归延迟估算
-  execution/runtime.py      慢快解耦运行时（异步规划、异步 chunk、100 Hz 控制）
-  execution/skills.py       技能状态机（reach/grip/home/wait/stop）
-  robot/sim_arm.py          3-DOF 平面臂与解析 IK
-  benchmarks/suite.py       测试集执行与报告
-  benchmarks/rde.py         Robot Daily Exam (RDE) 官方数据集适配
-  reporting.py              终端结果表格
-  demo/dexsuite_env.py      DexSuite 环境适配（切换、IK、观测/动作转换、相机）
-  demo/runner.py            ActionChunkRunner 动作块回放执行
-  demo/planner.py           DexSuite 3D 技能规划（DeepSeek / 规则）
-  demo/controller.py        环境创建、动作专家构建与运行编排
-  demo/app.py               PySide6 桌面界面（环境切换 + 相机 + 日志）
-tests/                      单元测试（核心、mock HTTP、RDE、物体交互）
-benchmarks/                 冒烟测试集 JSON 与路径对比脚本
+  cli.py                     CLI 入口（原命令 + dataset / record-demo / robodojo / video-compress / agent-run；重依赖按命令懒加载）
+  demo/*                     旧路径薄门面：planner / controller / runner / dexsuite_env / app 原符号全部 re-export
+docs/ARCHITECTURE.md         分层、线程模型、性能对照、LeRobot schema、迁移表
+docs/XR_HARNESS_TEST_ALIGNMENT.md / ROBODOJO_ALIGNMENT.md / VIDEO_COMPRESSION.md  测试标准、基准审计、视觉压缩
+tests/                       原有 84 项 + 规划 / 数据 / 架构 / 录制 / 会话 / UI / RoboDojo / 视觉压缩回归
+benchmarks/                 冒烟测试集 JSON、perf_gate、视频压缩 A/B 脚本
 data/rde/                   官方 RDE subtasks.jsonl / exams.jsonl（下载所得）
-artifacts/                  训练好的模型与运行报告（gitignored）
+data/robodojo/              RoboDojo 公开任务/评分梯快照（协议审计用）
+artifacts/                  训练好的模型、运行报告、LeRobot 示例数据集（gitignored）
 ```
