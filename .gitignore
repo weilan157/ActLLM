@@ -8,3 +8,7 @@ artifacts/
 .coverage.*
 htmlcov/
 coverage.xml
+uv.toml
+dexsuite_mjcf/
+llm_robot_dexsuite_urdf/
+pytest-of-*/
