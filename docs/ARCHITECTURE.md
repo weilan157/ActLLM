@@ -326,3 +326,162 @@ RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMEN
 - ROS 2 后端只有契约与 `DummyRealRobotBackend`；真正的 `ros2_control` / MoveIt 2 / 手部驱动没有接入。
 - 触觉数据只提供了存储与手部策略契约；仿真器本身目前不输出触觉阵列。
 - `perception` 目前提供几何工具与对象状态结构，没有接入相机检测模型（VLM 仍用像素 + 标定落点）。
+
+## 9. 三种 System-1 动作策略族（ACT / Diffusion Policy / Flow Matching）
+
+`src/llm_robot/models/action_policies.py` 在同一个接口下实现三种绝对动作块策略
+（与 `FlowActionExpert` 相同的 `sample(q, qd, q_target) -> ActionChunk`）：
+
+| 策略 | 关键结构 | 训练目标 | 采样 |
+|---|---|---|---|
+| `ActPolicy` (ACT) | CVAE：编码器 `q(z\|chunk)` + 解码器 `chunk=Dec(cond,z)` | 重构 + KL | 单次前向 |
+| `DiffusionPolicy` | DDPM 噪声预测网络（cosine noise level `tau`） | epsilon / v-pred | 确定性 DDIM |
+| `FlowMatchingPolicy` | rectified-flow 速度场 | `v = x1-x0` | Euler 积分 |
+
+同一合成数据集（`simulation/synthesis.generate_joint_dataset`）、同 seed、同训练
+预算、留出集评估；基准脚本 `benchmarks/compare_action_policies.py` 输出
+`artifacts/policy_comparison.json`，并附带仓库原有残差 `FlowActionExpert` 作为
+参照。
+
+实测（RTX 5060，7-DOF / 10×7 chunk，128 训练 / 32 留出样本，seed=0，6000 步；
+「残差」指在关节空间插值基线上学习残差，与 `FlowActionExpert` 同构）：
+
+| 策略 | 开环 MAE | 末行误差 | 推理 ms | 训练 s | 3-DOF 闭环 |
+|---|---|---|---|---|---|
+| Flow Matching（绝对） | 0.1333 rad | 0.1000 | 2.34 | 8.7 | 5/7 |
+| Diffusion Policy（绝对） | 0.1387 rad | 0.1097 | 5.34 | 8.8 | 6/7 |
+| ACT（绝对） | 0.2029 rad | 0.1914 | 0.24 | 15.2 | 7/7 |
+| Flow Matching + 残差 | 0.1253 rad | 0.0929 | 2.22 | 8.3 | 7/7 |
+| Diffusion + 残差 | 0.1211 rad | 0.0894 | 4.79 | 9.4 | 7/7 |
+| ACT + 残差 | 0.1204 rad | 0.0830 | 0.26 | 14.6 | 7/7 |
+| FlowActionExpert（残差基线） | 0.1639 rad | — | — | 31.0 | 7/7 |
+| 插值基线（无学习） | 0.1181 rad | — | — | — | 7/7 |
+
+多种子（seed 0/1/2）复测开环排序稳定：flow 0.135 < diffusion 0.152 < 残差基线 0.174 < act 0.186。
+结论：同等容量与预算下 **Flow Matching** 是精度/延迟最均衡的选择；**Diffusion
+Policy** 精度接近但推理最慢（10 步 DDIM）；**ACT** 推理最快但绝对模式欠拟合；三种
+家族**加残差后都达到与残差基线同级的闭环成功率**，其中 ACT+残差 推理最快（0.26ms）、
+Flow Matching+残差 综合最稳。
+
+## 10. System-1 运动提议层与默认 LLM + IK（2026-12-25）
+
+`src/llm_robot/motion_policy/` 把「谁提议动作块」从执行器中解耦出来，三套实现共用
+`propose(q, qd, q_target) -> ActionChunk`：
+
+| 模块 | 模式 | 说明 |
+|---|---|---|
+| `llm_motion_policy.LlmMotionPolicy` | `llm_ik`（默认） | LLM 提议相对位姿（`reference_frame: tcp` / `base`，单次 ≤2cm）；IK + 关节限位 + 限速插值；proposer 失败/缺失自动回退插值 |
+| `expert_motion_policy.ExpertMotionPolicy` | `expert` | 包装 FlowActionExpert / ACT / Diffusion / Flow Matching |
+| `hybrid_motion_policy.HybridMotionPolicy` | `hybrid` | LLM 目标做锚点，专家只加有界残差，终态仍钉在 LLM 目标上 |
+
+- 执行器 `ActionChunkRunner(motion_policy=..., execution_mode=..., motion_proposer=...)`；
+  `DemoController(execution_mode=...)` 默认 `llm_ik` 且**不训练专家**；
+  `LLM_ROBOT_EXECUTION_MODE` / `--execution-mode` 可切换；显式传入 `expert` 时保持
+  `expert` 模式。
+- 提议接口：`agent/schemas.MotionProposal` + `agent/real_parser.parse_real_motion_response`
+  + `agent/real_prompts.build_real_motion_messages`（`REAL_MOTION_SUFFIX`）+
+  `DexSuitePlanner.propose_motion_real`。LLM 只在技能阶段边界被调用（事件驱动），
+  不进入 100 Hz 循环；IK、限位、工作空间、释放仲裁都是确定性 System 0。
+- 平面臂 `execution/runtime.RobotRuntime` 也接入同一 `MotionPolicy`（默认 `llm_ik`）。
+
+### 深度图输出
+
+- DexSuite `capture_images()` 渲染每个相机的 **metric depth**（z-buffer，米，
+  float32 HxW），默认开启（`LLM_ROBOT_DEPTH_ENABLED=0` 关闭），`DexSuiteObservation.depth_images`；
+  `observe(capture_images=True)` 会一并渲染。
+- `RobotObservation.depth_images` 承载同一契约（`state_dict()["depth_cameras"]`），
+  提示词状态行报告深度范围。
+- `agent/depth_grounding.unproject_pixel_with_depth` 按 **z-buffer 深度**语义反投影
+  （`z*K^-1[u,v,1]`，再变到基座帧）。
+- **pick/place/push 的目标 XY 一律来自标定射线与 pick/place 平面的交点
+  （`unproject_to_plane`），深度图不参与移动目标 XY**：深度反投影命中物体可见表面
+  （方块顶面 z=0.05），把它当 z=0.025 的抓取点沿射线外移 1–3 cm，正是“抓空”的根因。
+  单视角下像素每偏 5 px 约等于 7 cm 位置误差，所以提示词要求 **pick/place 尽量给出
+  `camera2 + pixel2` 双视角**，控制器用双射线三角化（`CameraCalibration.triangulate`）
+  精确恢复 3-D 中心（5 px 点击误差 → ~1 cm）；只在一个相机可见时才退回单视角平面解算。
+- `LLM_ROBOT_DEPTH_ENABLED` 控制是否渲染深度图；无深度时同一路径退化到平面解算。
+
+## 11. System-1 运行时模块（参照 XR-Harness 拆分，2026-12-25）
+
+XR-Harness 把「机械臂执行力」和「任务编排 / 过程监督 / 经验复用」分开。ActLLM 的
+`ActionChunkRunner` 原本把回放、成败判定、经验记录揉在一个约 2000 行的类里；现在的
+`src/llm_robot/runtime/` 把三者拆成独立、纯 NumPy/data 的模块（不 import torch /
+仿真器），由 `DemoController` 持有：
+
+| 模块 | 角色 | 关键契约 |
+|---|---|---|
+| `runtime.capabilities` | **RAP 式能力发现**（System 0 边界） | `describe_backend(backend) -> RobotDescriptor`（设备树 arm/hand/camera/sensor + 能力 units/frame/constraint，含 `arm.limits` / `arm.workspace`）；`read_capability` / `write_capability` 按声明调用；不假定机器人型号（`arm.move_eef` 由 `solve_ik` 解）。后端也可自带 `describe()`（RAP 映射原样用；DexSuite 的旧式 introspection dict 会并入派生树，不会被误当空 descriptor）。 |
+| `runtime.verifier` | **Watcher / SkillVerifier**（独立于控制器回执） | `verify_place(object_xyz, target_xyz, target_size_m, gripper, object_velocity_m_s, was_moved_after_retreat)` → `PlacementVerification`，成功条件 `object_on_target_support(3-D 高度, 非 2-D 像素) and object_is_stable and gripper_released`；`verify_pick(...)` 区分 PASS/FAIL/UNKNOWN；**只有证据能判成功，控制器“执行结束”不算**。 |
+| `runtime.monitor` | **Monitor / SceneMonitor**（时间序列变化） | `observe(positions, gripper, holding, expected_holding)` → `MonitorEvent`（`OBJECT_MOVED`/`OBJECT_DISAPPEARED`/`OBJECT_APPEARED`/`GRIPPER_EMPTY_WHILE_HOLDING`/`HELD_OBJECT_SLIPPED`）；滑动基线 + 阈值，供 System 2 决定重观察/重抓/重规划。 |
+| `runtime.scene_memory` | **Scene Memory**（结构化经验） | `SceneMemoryEntry`（task/object/target/camera/pixel_width/outcome/failure_type/recovery/device/calibration_version/object_size/occlusion/uncertainty/vision_agrees_physics）；`search(...)`、`recommend_camera(...)`（**guidance_only=True，只给相机提示，绝不给坐标**）、JSON 落盘。 |
+
+`DemoController` 暴露：`describe_robot()` / `robot_capabilities()` /
+`scene_memory_summary()` / `scene_monitor_summary()`，并持有 `skill_verifier` /
+`scene_monitor` / `scene_memory` 实例。
+
+**已接入主执行循环**（`orchestrator.py` + `executor.py`）：
+
+RAP（Describe → Read/Write）：
+- `ActionChunkRunner.__init__` 调 `describe_backend(sim)` 建 `runner.descriptor` /
+  `runner.capability_names`；所有设备状态读取走 `runner.capability_read(...)`
+  （`arm.state` / `arm.tcp` / `arm.limits` / `arm.workspace` / `hand.state`），
+  IK 目标走 `runner.capability_write("arm.move_eef", {...})`（含 `q_init`）。
+  未声明的 capability 直接 `KeyError`（不静默猜测、不假装成功）。
+- 每个 tick 的关节指令经 `_check_joint_command` 对照声明的 `arm.limits` 校验：
+  越界会记 warn 并裁剪，尺寸不符抛 `ValueError`（而非盲目 clip）。
+- `DemoController.start` → `capability_audit()` 做一次 RAP Discover 审计，缺失执行器
+  依赖的 capability 时记 warn；`describe_robot()` / `robot_capabilities()` 使用
+  runner 的同一份 descriptor（`as_dict()` 含 `device_count`）。
+
+Watcher / Monitor / Scene Memory：
+- `_on_step_finish_real`：每个接触技能（pick/place）结束时调 `_watch_step`
+  （Watcher 物理校验，verdict 写入 `feedback_history["watcher"]` 与 `state` 行）和
+  `_monitor_scene`（Monitor 位移/滑脱事件，匿名化后写入 `feedback_history["monitor"]`
+  ——**只暴露事件类型与幅度，绝不把 `cube_pos` 等仿真器 GT 名/坐标给 LLM**）。
+- `_failure_process`：把本轮的 `watcher` / `monitor` 证据并入交给 LLM 的详细失败过程。
+- `_align_check_real`：预放置悬停对齐阶段也调 `_monitor_scene(expected_holding=True)`，
+  滑脱会作为证据交给对齐门 LLM。
+- `_reflect_after_round` → `_remember_scene`：每轮收尾把 (task/object/target/outcome/
+  failure_type/camera/round) 写入 `SceneMemory`，并出现在反思 review JSON 里。
+- `_plan_from_real_inputs` → `_scene_memory_guidance`：把历史相机成功率作为
+  `guidance_only=True` 的提示条目附在 `skill_refinements` 里传给规划 LLM（仅提示，
+  不注入坐标）。
+
+**边界纪律（沿用 XR-Harness）**：
+- LLM 与 Watcher 都能参与判断，但**最终安全许可（是否开爪）仍由确定性 System 0
+  的 `ReleaseInterlock` 掌握**（见 `safety/release_interlock.py`）。
+- 历史经验只能作决策辅助，**不能替代当前现场证据**，也不能复用旧坐标/旧动作参数。
+- Watcher 的成功判定要求 **3-D 支撑关系**，不能只看 2-D 像素中心（这正是「控制器回
+  执成功但方块落在旁边」被误判的根源）。
+
+**测试**：`tests/test_runtime_modules.py`（capability 发现/read/write、旧式 describe
+并入、未声明 capability 拒绝、`write arm.move_eef` 透传 `q_init`/orientation、
+place 3-D 支撑+释放校验、pick 空抓、monitor 位移/滑脱/消失、scene memory 检索与
+JSON 往返、controller 运行时接口、**RAP 接线**：executor descriptor/read/write、
+orchestrator `capability_audit`、关节指令超声明限位被拒绝）；`tests/test_architecture.py`
+增加 `llm_robot.runtime*` 的轻量导入护栏（禁 torch/PySide6/dexsuite/genesis）。
+
+### 11.1 对齐门决策层拆分（`runtime.alignment`，2026-12-25）
+
+`ActionChunkRunner._run_alignment_gate` 原本一个 337 行方法干五件事：解析 LLM 回复、
+几何/释放仲裁、预算判断、决定下一步、执行（插阶段/记日志）。过去几轮 bug（修正把
+目标一起平移、几何差权威、几何振荡、waypoint 抖动）都出在 decision 与 execution
+的耦合上。
+
+现在拆为两层：
+
+- **`runtime.alignment.evaluate_alignment(...) -> AlignmentOutcome`**（纯逻辑，无
+  仿真/机器人）：输入模型的 `aligned/action/corrections/holding/confidence/evidence`
+  + `GeometryAlignmentCheck` + `ReleaseInterlock.evaluate` + `AlignmentBudget`
+  （修正/抬升/位移/耗时上限）+ 上次修正；输出 `action`（release/correct/raise/abort）、
+  有界 `corrections`、`raise_dz`、`interlock`（完整 `ReleaseArbitration.as_dict()`）、
+  `geometry_correction`、`oscillation_rejected`、`budget_exhausted`、`abort_reason`、
+  日志行。含 `normalize_corrections`（裁剪 ±5cm、dz 强制 0）、
+  `geometry_fallback_correction`（含**振荡守卫**：与上次修正点积为负则拒绝）。
+- **executor `_run_alignment_gate`** 只做执行：调用 `evaluate_alignment` → 记录
+  `alignment_history` → 打印日志 → 按 `outcome.action` 插入 `align_correct` /
+  `align_raise` 阶段或 `_abort_step`。行为与拆分前逐项一致（22 个对齐门测试全过）。
+
+边界：`runtime.alignment` 不 import torch/dexsuite（`test_architecture.py` 护栏），
+可脱离模拟器单测；`tests/test_runtime_modules.py::TestAlignmentDecision` 覆盖
+normalize / 几何 veto→abort / 几何兜底 / 振荡拒绝 / 预算耗尽。

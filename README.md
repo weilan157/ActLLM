@@ -25,7 +25,7 @@
 - **RoboDojo / XR Harness 基准对齐**：严格对照 42 任务、5 维度、252-episode XR 排程与官方 6,300-episode 排程，新增可执行的 `llm-robot robodojo protocol / audit / score` 与 20 项协议测试。当前 **0/42 任务可运行、0/252 episode 已执行、无 SR/Score 可报**（15 项检查：3 met / 3 partial / 9 missing）；逐项差距与补课路线见 [docs/ROBODOJO_ALIGNMENT.md](docs/ROBODOJO_ALIGNMENT.md)。测试总数 **298**。
 - **真机对齐 LLM 输入（多模态）**：DeepSeek 可用时默认 `LLM_ROBOT_INPUT_MODE=robot`，LLM 只收到 RGB 相机图像（`front`/`overhead`/`wrist`）+ 关节 `q`/`qd` + gripper + TCP + workspace 与执行反馈；`pick`/`place` 输出 `camera+pixel`，由标定矩阵反投影成机器人坐标执行。不再把仿真 targets/objects/颜色/抓取性/尺寸/`task_success` 喂给模型；真实 DeepSeek `pick_place` 烟测 **2 步成功、sim task_success=True、verified=True**（约 13 s 含 API 与仿真）。legacy oracle 路径保留为 `LLM_ROBOT_INPUT_MODE=oracle`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md)。
 - **全环境实测与 skills 优化**：11 个 DexSuite 单臂环境真实多模态实测，基线 **2/11** 成功 → 最终代码在 **7/11** 环境至少成功一次（reach、pick_place、push、lift、stack、mug、fruit）；新增两点三角化 `move`、`push` 4 阶段技能、多物体每轮只规划下一对 pick+place、非 thinking 规划 + 校验失败自动修复、workspace 边界 2cm 夹紧与空抓/容器视角提示。`pan`、`drill_to_point`、`tool_hang`、`make_coffee` 仍未解决（姿态/插接/宽物体抓取等技能缺口），详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §6。
-- **对齐门 / 逐步监督 / 多轮经验记忆（决策全部由 LLM 完成）**：`place` 在下放前于预放置悬停位用新图做 VLM 对齐确认；执行器不再用任何 closedness 阈值或重试次数上限做判断，只把 TCP/gripper/历史对齐记录交给 LLM 并原样执行它返回的 `action`（`release`/`correct`/`raise`/`abort`）、`holding`、`corrections`、`raise_dz`——未对齐则按模型给的 ±5cm 水平慢速微调、或按 `raise_dz` 抬升悬停复看、或 `abort` 保持夹持不释放重规划；确认后只对最后约 1.2cm 做慢速下降，稳定后再开爪。模型判 `holding=false`（图像显示空手）则 abort 不开爪；API/解析失败 fail-closed。**每次规划任务结束（成功、失败、stop、abort）都必做一次 `reflect_real`**，失败时先把完整执行过程（每技能结论/phase 时间线、TCP/夹爪、对齐门、观测告警）交给 LLM，再提炼 `refined_skill`（trigger→check→action）写入 `skill_refinements`，下一轮 `plan_real` 用 `Learned skill refinements` 携带；界面日志 `[learn] 精炼技能[...]`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §7。
+- **对齐门 / 逐步监督 / 多轮经验记忆（LLM 提议，确定性层仲裁）**：`place` 在下放前于预放置悬停位用新图做 VLM 对齐确认；LLM 返回 `action`（`release`/`correct`/`raise`/`abort`）、`holding`、`corrections`、`raise_dz`、`object_pixel`/`object_camera`，执行器原样执行**但**释放必须先通过确定性安全仲裁：`safety.ReleaseInterlock`（System 0，不调用模型）检查夹持信号（`holding=false` 硬约束）、对齐置信度、几何 XY 误差（把 `object_pixel` 反投影到放置平面，或仿真路径读持有物体位姿）、以及修正次数/抬升次数/累计位移/耗时四类预算；任一项不通过则拒绝开爪、记录 veto 原因。未对齐则按模型给的 ±5cm 水平慢速微调、或按 `raise_dz` 抬升悬停复看、或 `abort` 保持夹持不释放重规划；确认后只对最后约 1.2cm 做慢速下降，稳定后再开爪。API/解析失败 fail-closed。**每次规划任务结束（成功、失败、stop、abort）都必做一次 `reflect_real`**，失败时先把完整执行过程（每技能结论/phase 时间线、TCP/夹爪、对齐门、观测告警）交给 LLM，再提炼 `refined_skill`（trigger→check→action）写入 `skill_refinements`，并把结构化失败样本写入 `skill_memory`（失败类型→恢复策略，`agent/skill_memory.py`）；下一轮 `plan_real` 用 `Learned skill refinements` 携带；界面日志 `[learn] 精炼技能[...]`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §7。
 - **视觉 Token 压缩 A/B（Astra）**：复现 [LMMs-Lab 对 GPT-6.3 Astra 视频压缩的推断算法](https://www.lmms-lab.com/posts/openai-visual-token-compression/)（`astra`：相邻帧贪心配对、32px 块 RGB-SSIM 阈值、保留两角、`T(m)=floor(1.2m)`），并接进 real-robot 多模态输入：`LLM_ROBOT_VISUAL_MODE=original|astra`（默认 `original`）。受控真实 VLM 问答 **original 4/4 vs Astra 3/4**（对齐网格的浅灰块被完全丢掉）；真实 `reach` 两模式均 `task_success=True`；文章模型视觉 token 省 43–63%，但 **DeepSeek API 实际 prompt tokens 不降**（无块级 token 缓存），重建 PSNR 41–44 dB。详见 [docs/VIDEO_COMPRESSION.md](docs/VIDEO_COMPRESSION.md) §6 与 [qa_difference.png](artifacts/visual_context_ab/qa_difference.png)。
 - 原有 7 个 CLI 子命令与默认值、旧 checkpoint、`demo.*` 私有符号与 84 个原始测试全部兼容；新增 `dataset` / `record-demo` / `robodojo` / `video-compress` / `agent-run`（DexSuite agent 无头入口，UI 同一路径）。`tests/test_architecture.py` 用子进程 import 与 AST 锁定分层边界。
 
@@ -41,7 +41,11 @@
    │  PlanStep（只给坐标/参数，不给轨迹）
    ▼
 ┌─────────────────────────────── System-1（快，每 chunk ~1 ms）──────────────────────────┐
-│ 技能 → IK → q_target；动作专家对 (q, qd, q_target) 输出 K=10 × 0.05 s 的连续关节位置块   │
+│ 技能 → IK → q_target；动作策略对 (q, qd, q_target) 输出 K=10 × 0.05 s 的连续关节位置块   │
+│ 执行模式可切换（--execution-mode / LLM_ROBOT_EXECUTION_MODE）：                             │
+│   llm_ik（默认）: LLM 相对位姿提议 → IK → 插值；无需训练专家，失败自动回退插值             │
+│   expert: 学习型动作专家（FlowActionExpert / ACT / Diffusion / Flow Matching）            │
+│   hybrid: LLM 目标 + 有界专家残差（终态仍钉在 LLM 目标）                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
    │  ActionChunk（K×3，20 Hz 等效）
    ▼
@@ -50,6 +54,25 @@
 │ 仿真机械臂：3-DOF 平面臂 + PD 关节位置控制（可选 --realtime 挂钟节拍验证实时性）           │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+## System-1 执行模式（默认 LLM + IK）
+
+同一个 `MotionPolicy` 接口下有三种可切换的执行模式（DexSuite 执行器与平面臂运行时共用）：
+
+| 模式 | 谁提议动作 | 需训练 | 说明 |
+|---|---|---|---|
+| `llm_ik`（默认） | LLM 输出相对位姿（`reference_frame: tcp/base`，单次 ≤2cm） | 否 | 传统 IK + 限速插值执行；模型缺失/失败自动回退插值 |
+| `expert` | 学习型动作专家（FlowActionExpert/ACT/Diffusion/Flow） | 是 | 之前默认路径 |
+| `hybrid` | LLM 目标 + 有界专家残差 | 是 | 专家只做有界轨迹整形，终态仍钉在 LLM 目标 |
+
+LLM 只在技能阶段边界做事件驱动提议（不进 100 Hz 回路）；IK、限位、工作空间、释放安全仲裁为确定性 System 0。
+切换：`uv run llm-robot agent-run "<指令>" --execution-mode llm_ik|expert|hybrid` 或环境变量 `LLM_ROBOT_EXECUTION_MODE`。
+
+**环境默认输出深度图**：DexSuite 每相机 metric depth（`LLM_ROBOT_DEPTH_ENABLED=0` 关闭）。
+像素目标的 XY 始终来自标定射线与 pick/place 平面的交点（深度图不移动目标：深度命中
+物体表面，会让抓取点沿射线外移 1–3 cm，正是抓空根因）；深度图用于感知/点云与提示词
+状态。单视角像素每偏 5 px 约等于 7 cm 误差，因此 pick/place 优先给 `camera2 + pixel2`
+双视角，控制器做双射线三角化（5 px → ~1 cm）；仅单相机可见时退回单视角平面解算。
 
 ## 三条技术路径的取舍
 
@@ -98,6 +121,10 @@ uv run llm-robot report artifacts/suite_report_deepseek.json
 
 # 7) 三条路径对比基准
 uv run python benchmarks/compare_paths.py
+
+# 7b) 三种 System-1 动作策略族对比（ACT / Diffusion Policy / Flow Matching）
+uv run python benchmarks/compare_action_policies.py --steps 6000
+# -> artifacts/policy_comparison.json（同一合成数据集、同 seed、同预算、留出集评估）
 
 # 8) LeRobot v3.0 对齐数据集：合成导出 / 检查 / 校验（Parquet；tabular 子集）
 uv run llm-robot dataset export --out artifacts/lerobot_reach --generator reach --num-pairs 64 --overwrite

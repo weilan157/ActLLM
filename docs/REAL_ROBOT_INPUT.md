@@ -268,6 +268,13 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 
 ### 7.1 Place 预释放对齐门（慢对齐 → 确认 → 慢放）
 
+- **安全仲裁（System 0）**：执行器在开爪前调用 `safety.ReleaseInterlock`（`src/llm_robot/safety/release_interlock.py`，纯 NumPy、不调用模型）做确定性检查，任一项不通过就拒绝释放并把 veto 原因记录进 `alignment_history`：
+  - 夹持信号：`holding=false` 硬约束；perception 层 `contact`/`gripper blocked` 信号也参与；
+  - 对齐置信度：低于阈值（默认 0.5）拒绝；无几何可测量时额外要求非空 `evidence`；
+  - 几何 XY 误差：把模型报告的 `object_pixel` 用标定相机反投影到放置平面与下放点比较，默认 ≤1.5cm（legacy 路径才读持物位姿真值）；
+  - 回路预算：修正次数、抬升次数、累计修正位移、对齐总耗时四类上限，超出即中止。
+  - 环境变量：`LLM_ROBOT_RELEASE_MAX_XY_ERROR_M`、`LLM_ROBOT_RELEASE_MAX_TRAVEL_M`、`LLM_ROBOT_RELEASE_MAX_ALIGN_S`、`LLM_ROBOT_MAX_ALIGN_CORRECTIONS`、`LLM_ROBOT_MAX_ALIGN_RAISES`。
+
 - **阶段**：`carry` 快速到预放置悬停（release 高度上方约 5cm）→ **对齐门**（新图：
   wrist/front/overhead + TCP/gripper）→ 未对齐则水平慢速微调 → 复看 → 确认后
   `pre_descend`（到 1.2cm 上方）→ `descend`（0.35× 慢速、多路点）→ `settle` 0.35s →
@@ -285,8 +292,29 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   - 模型返回 `holding=false`（图像显示夹爪空手）时 `abort`，执行器不会开爪；API/解析失败
     仍 fail-closed（不释放），但这不是规则判断而是安全兜底。
 - 对齐门输出 `{aligned, action, holding, corrections:{dx,dy,dz}, raise_dz, reason,
-  confidence, evidence}`；`parse_real_align_response` 解析并忽略 `aligned=true` 却
-  `action=abort` 的矛盾（改为不释放）。
+  confidence, evidence, object_pixel, object_camera, object_pixel2, object_camera2}`；
+  `parse_real_align_response` 解析并忽略 `aligned=true` 却 `action=abort` 的矛盾（改为
+  不释放）。
+- **对齐需要不同视角确认**：`object_pixel`/`object_camera` 是持物中心的像素/相机；
+  持物在第二个相机也可见时再给 `object_pixel2`/`object_camera2`。几何层在有双视角时
+  用 `CameraCalibration.triangulate` 精确三角化持物 3-D 位置（8px 像素误差 → 1.4cm，
+  单视角平面投影 3.8cm），双视角不一致视为未对齐、不释放。
+- **对齐微调改用思考模式**（`LLM_ROBOT_ALIGN_THINKING`，默认开）：对齐微调是空间
+  推理题（从图里换算偏移米数），不思考时模型反复给同一个错误米数/零修正。现在对齐门
+  单独走 thinking，用 front/overhead（未被持物遮挡）判断横向偏移、wrist 只确认夹持，
+  `object_pixel` 也优先取未被遮挡的视角。
+- **几何差不做权威、只作兜底**：`GeometryAlignmentCheck.correction_xy =
+  target_xy - object_xy` 来自模型 `object_pixel`（持物遮挡下像素抖动 → 符号翻转，
+  日志里 Δy 在 ±0.01 间跳变）。所以 LLM（思考模式）给了 dx/dy 就原样采用；只有
+  LLM 没给数值时才用几何差兜底，且**与上次修正方向相反时拒绝采用**（防来回振荡）。
+- **微调调不准的两个根因已修**：
+  1. 修正必须**移动手臂、不动落点**。旧实现把 `_place_target_pos` 和 `pre_descend`/
+     `descend` 的相对目标都按 `corr` 一起平移，于是手臂移多少、目标也移多少，**相对
+     偏差永不收缩**（模型一直说还差一点、每次 +2cm 都“过头”）。现在只移动手臂，落点
+     与下降阶段保持绝对目标不变。
+  2. `align_correct`/`align_raise` 改为**单目标平滑移动**（不再用 4 路点逐点停等——
+     路点推进阈值 `max(tol,1.5cm)` 让 2cm 的微调还没到位就算“到达”，且逐点起停把
+     夹持的方块抖松），位置容差收紧到 2mm/3mm。
 - 对齐未通过且模型既无 action 也无修正时，`check_alignment_real` 自动再问一次要求它
   明确给出一个 action；不会替模型编造动作。
 - `AlignmentDecision`/`parse_real_align_response`、`check_alignment_real`、

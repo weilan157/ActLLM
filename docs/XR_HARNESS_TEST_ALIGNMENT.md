@@ -104,7 +104,7 @@ UI/worker 只有 fake 测试，真实窗口流程全靠手工日志；部分测�
 | 资源隔离/teardown | 每例自持资源；只隔离进程不够；Teardown 必释放 | 本轮发现：Qt 与 Genesis 同进程混跑会在 teardown 触发原生崩溃；Genesis 首次建场绑定线程 | 所有 Qt/Genesis 真路径 e2e 用**干净子进程**；临时目录自动清理；session 关闭/控制器释放；文档解释线程/进程亲和性 | ✅ 已补齐（有实证） |
 | 性能预算门禁 | 必需 PR gate；时间/堆/扩展预算 | 只有一次性手工测量 | `benchmarks/perf_gate.py` + `test_performance.py`；6 项毫秒预算，JSON 输出；实测全部 PASS | ✅ 部分对齐（未做堆/扩展预算） |
 | 快照/期望输出 | 录制会话回放 + Web/ARIA 快照 | prompt SHA-256 测试 | 新增 `tests/snapshots/rule_plans.json` + `test_snapshots.py`（5 个确定性计划）；prompt SHA 保留 | ⚠️ 部分（无会话 replay/浏览器快照） |
-| 能力/限制溯源 | 每个硬限制记录来源、版本、单位、失败行为 | 关节/工作空间来自 DexSuite 实例；规划/安全阈值部分为代码常量 | 未改行为；在本文列出“环境提供 vs 项目策略”的差距 | ⚠️ 待补齐 |
+| 能力/限制溯源 | 每个硬限制记录来源、版本、单位、失败行为 | 关节/工作空间来自 DexSuite 实例；规划/安全阈值部分为代码常量 | **RAP Describe/Read/Write 已接入执行器**：`describe_backend` 产出设备树（含 `arm.limits`/`arm.workspace` 声明约束），`capability_read`/`capability_write` 覆盖状态/IK/限位，越界关节指令会被拒绝并记 warn（不静默截断）；`capability_audit` 在每轮起点审计缺失能力；规划/安全阈值仍为代码常量（未追溯） | ⚠️ 部分对齐（capability 接线完成；阈值溯源仍待补齐） |
 | 机器人验收 | 6 后端、1 mm/0.02 rad、双臂/另一臂保持、静态反馈/滑脱负例、真机 | 单 DexSuite 族；已有对象位置/高度/接触/堵塞/固定标记/重复失败等真实验收；无多后端矩阵、无 1mm 门槛、无真机 | 保留原有真实物理验收并整理映射（§3）；无新增硬件/多后端 | ⚠️ 原则对齐，规模/精度标准不照搬 |
 | CI | GitHub Actions 必需门禁 | 无 CI 配置 | 本地分层命令 + JSON/日志；未接托管 CI | ❌ 未对齐（延期） |
 
