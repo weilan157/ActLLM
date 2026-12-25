@@ -11,6 +11,9 @@ import numpy as np
 
 from ..models.action_expert import FlowActionExpert
 from ..core.real_robot import CameraCalibration, RobotGeometry, RobotObservation
+from ..motion_policy.base import ExecutionMode, resolve_execution_mode
+from ..safety.release_interlock import ReleaseInterlock
+from .skill_memory import build_failure_sample, summarize_failure_samples
 from .expert_cache import build_demo_expert, load_or_build_demo_expert
 from ..config import LLMSettings
 from ..vision.visual_context import VisualContextCompressor
@@ -76,8 +79,16 @@ class DemoController:
         visual_compression_threshold: Optional[float] = None,
         backend: Optional[Any] = None,
         max_residual_rad: Optional[float] = None,
+        execution_mode: Optional[str] = None,
     ) -> None:
         self.manipulator = str(manipulator)
+        # System-1 mode: "llm_ik" (default: LLM proposes relative pose, IK
+        # executes), "expert" (learned action expert) or "hybrid".  The env
+        # var LLM_ROBOT_EXECUTION_MODE overrides when no explicit value is
+        # given; an explicit ``expert`` argument keeps the expert path.
+        self.execution_mode = resolve_execution_mode(
+            execution_mode, expert=expert
+        )
         self.gripper = str(gripper)
         self.camera_size = int(camera_size)
         self.seed = int(seed)
@@ -131,6 +142,17 @@ class DemoController:
         # collected after every round (success or failure) and injected into
         # later plans/rounds.
         self.skill_refinements: list[dict[str, Any]] = []
+        # Structured failure samples (Skill Memory): failure class, camera,
+        # uncertainty, recovery — selectable by policy, not prose only.
+        self.skill_memory: list[dict[str, Any]] = []
+        # XR-Harness-inspired System-1 runtime: a Watcher (skill outcome
+        # verification from physical evidence), a Monitor (scene change over
+        # time) and a structured Scene Memory (searchable task experience).
+        from ..runtime import SceneMemory, SceneMonitor, SkillVerifier
+
+        self.skill_verifier = SkillVerifier()
+        self.scene_monitor = SceneMonitor()
+        self.scene_memory = SceneMemory()
         self.round_history: list[dict[str, Any]] = []
         self.max_lessons = 6
         self._round_active = False
@@ -161,7 +183,13 @@ class DemoController:
         self.expert = expert if expert is not None else None
         if self.expert is not None and int(getattr(self.expert.config, "joint_dim", -1)) != arm_dof:
             self.expert = None
-        if self.expert is None:
+        # ``llm_ik`` (the default) needs no learned expert: the LLM proposes a
+        # relative pose and classical IK + rate-limited interpolation executes.
+        # In ``expert``/``hybrid`` modes the expert is built (cached demo
+        # expert or a neutral one for a hardware-shaped backend).
+        if self.expert is None and self.execution_mode is ExecutionMode.LLM_IK:
+            self.expert = None
+        elif self.expert is None:
             if hasattr(self.sim, "capabilities") and not getattr(
                 self.sim.capabilities, "world_state_source", ""
             ) == "simulator_ground_truth":
@@ -179,30 +207,33 @@ class DemoController:
             fallback=None,
             client_factory=llm_client_factory,
         )
-        try:
-            max_align = int(os.environ.get("LLM_ROBOT_MAX_ALIGN_CORRECTIONS", "2") or "2")
-        except ValueError:
-            max_align = 2
-        try:
-            max_raises = int(os.environ.get("LLM_ROBOT_MAX_ALIGN_RAISES", "2") or "2")
-        except ValueError:
-            max_raises = 2
-        self.max_align_corrections = max(0, max_align)
-        self.max_align_raises = max(0, max_raises)
+        # Deterministic release interlock (System 0): the LLM proposes a
+        # release, these bounded budgets + geometry checks permit or veto it.
+        self.release_interlock = ReleaseInterlock.from_env()
+        self.max_align_corrections = int(self.release_interlock.config.max_corrections)
+        self.max_align_raises = int(self.release_interlock.config.max_raises)
+        expert_config = getattr(self.expert, "config", None)
         self.runner = ActionChunkRunner(
             self.sim,
             self.expert,
             self.planner,
-            chunk_horizon=int(getattr(self.expert.config, "chunk_horizon", 10)),
-            chunk_dt=float(getattr(self.expert.config, "chunk_dt", 0.05)),
+            chunk_horizon=int(getattr(expert_config, "chunk_horizon", 10)),
+            chunk_dt=float(getattr(expert_config, "chunk_dt", 0.05)),
             control_dt=self.sim.control_dt,
             seed=self.seed,
             on_step_finish=self._on_step_finish,
             on_align_check=self._align_check_real,
             max_align_corrections=self.max_align_corrections,
             max_align_raises=self.max_align_raises,
+            max_align_seconds=float(self.release_interlock.config.max_align_seconds),
+            max_align_travel_m=float(
+                self.release_interlock.config.max_correction_travel_m
+            ),
             slow_place=bool(self.real_mode_active),
             max_residual_rad=max_residual_rad,
+            release_interlock=self.release_interlock,
+            execution_mode=self.execution_mode.value,
+            motion_proposer=self._motion_proposal,
         )
         self.run: Optional[DemoRun] = None
 
@@ -236,6 +267,16 @@ class DemoController:
         self.replans = 0
         self.feedback_history = []
         self._consecutive_failures = 0
+        # RAP Discover: audit the device capabilities once per round and
+        # surface anything the executor depends on that the robot never
+        # declared (never guess silently).
+        audit = self.capability_audit()
+        if audit.get("missing_required"):
+            self.runner.log(
+                "warn",
+                f"RAP 能力缺口: {', '.join(sorted(audit['missing_required'].keys()))}"
+                f" 未被 {audit.get('robot_id', '?')} 声明",
+            )
         history = list(self.conversation)
         if self.real_mode_active:
             plan = self._plan_from_real_inputs(instruction, history)
@@ -275,6 +316,25 @@ class DemoController:
         if self.visual_context is not None and frames:
             frames, visual_stats = self.visual_context.process(frames)
             self.last_visual_stats = visual_stats
+        # Optional metric depth maps (metres), if the backend renders them.
+        depth_images = {
+            str(name): np.ascontiguousarray(np.asarray(frame, dtype=np.float32))
+            for name, frame in (getattr(self.sim, "depth_images", {}) or {}).items()
+            if name in allowed
+        } or None
+        # Workspace comes from the declared capability (RAP read) when the
+        # runner exposes it; fall back to the backend attribute only if the
+        # device never declared one.
+        ws = None
+        capability_read = getattr(self.runner, "capability_read", None)
+        if callable(capability_read):
+            ws = capability_read("arm.workspace", default=None)
+        if isinstance(ws, dict) and "min" in ws and "max" in ws:
+            workspace_min = np.asarray(ws["min"], dtype=float)
+            workspace_max = np.asarray(ws["max"], dtype=float)
+        else:
+            workspace_min = self.sim.workspace_min
+            workspace_max = self.sim.workspace_max
         return RobotObservation(
             images=frames,
             q=obs.q,
@@ -283,8 +343,9 @@ class DemoController:
             tcp=obs.tcp,
             tcp_quat=getattr(obs, "tcp_quat", None),
             time=float(obs.time),
-            workspace_min=self.sim.workspace_min,
-            workspace_max=self.sim.workspace_max,
+            workspace_min=workspace_min,
+            workspace_max=workspace_max,
+            depth_images=depth_images,
         )
 
     def visual_summary(self) -> dict[str, Any]:
@@ -295,6 +356,23 @@ class DemoController:
         obs = self.sim.observe(capture_images=True)
         robot_obs = self._robot_observation(obs, capture_images=False)
         calibrations = self.sim.camera_calibrations()
+        refinements = list(self.skill_refinements)
+        # Scene Memory guidance: which camera worked before for a similar
+        # task/object.  Passed as a hint only (guidance_only=True) — the LLM
+        # still decides how to look; coordinates are never injected.
+        guidance = self._scene_memory_guidance()
+        if isinstance(guidance, dict) and guidance.get("camera"):
+            refinements.append(
+                {
+                    "skill": "scene_memory",
+                    "trigger": f"任务={str(self._instruction or '')[:60]}",
+                    "check": "历史场景记忆（仅提示，可忽略）",
+                    "action": f"历史上 {guidance.get('camera')} 视角成功率更高"
+                    f"（置信度 {guidance.get('confidence', 0):.2f}，"
+                    f"样本 {guidance.get('counts', [])}）",
+                    "guidance_only": True,
+                }
+            )
         return self.planner.plan_real(
             instruction,
             observation=robot_obs,
@@ -303,8 +381,72 @@ class DemoController:
             workspace_min=self.sim.workspace_min,
             workspace_max=self.sim.workspace_max,
             history=history,
-            skill_refinements=list(self.skill_refinements),
+            skill_refinements=refinements,
         )
+
+    def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """LLM motion proposal for ``llm_ik`` (mode A) at a skill phase boundary.
+
+        Only called in real-robot mode when a model is configured; otherwise
+        ``None`` makes the executor use its deterministic IK interpolation.
+        The model is asked for a *relative TCP pose* for the current phase
+        (never a 100 Hz joint command).  Any failure returns ``None`` so the
+        deterministic baseline keeps running.
+        """
+        if not self.real_mode_active:
+            return None
+        propose = getattr(self.planner, "propose_motion_real", None)
+        if propose is None:
+            return None
+        # Only call at the start of a move phase (the executor supplies the
+        # phase name); other phases (grip/wait) interpolate to their own
+        # target without an LLM round-trip.
+        skill_goal = context.get("skill_goal") or {}
+        phase = str(skill_goal.get("phase", "") or "")
+        if phase and phase not in {
+            "carry", "approach", "descend", "pre_descend", "retreat", "move",
+            "align_correct", "align_raise", "lift",
+        }:
+            return None
+        obs = self.sim.observe(capture_images=True)
+        robot_obs = self._robot_observation(obs, capture_images=False)
+        try:
+            decision = propose(
+                instruction=self._instruction,
+                observation=robot_obs,
+                calibrations=self.sim.camera_calibrations(),
+                geometry=self.robot_geometry,
+                workspace_min=self.sim.workspace_min,
+                workspace_max=self.sim.workspace_max,
+                skill=str(context.get("skill", "") or ""),
+                phase=phase,
+                tcp=context.get("tcp"),
+                q=context.get("q"),
+                qd=context.get("qd"),
+                q_target=context.get("q_target"),
+                trace=self._real_plan_trace(),
+                history=list(self.conversation),
+            )
+        except Exception as exc:
+            self.runner.log(
+                "warn", f"LLM 动作提议失败，回退 IK 插值: {type(exc).__name__}: {exc}"
+            )
+            return None
+        if decision is None:
+            return None
+        payload = decision.to_dict() if hasattr(decision, "to_dict") else decision
+        if not isinstance(payload, dict):
+            return None
+        self.feedback_history.append(
+            {
+                "motion_proposal": {
+                    "skill": str(context.get("skill", "") or ""),
+                    "phase": phase,
+                    "decision": payload,
+                }
+            }
+        )
+        return payload
 
     def _align_check_real(self, step: Any, obs: Any, attempt: int = 1) -> Optional[Any]:
         """Visual alignment gate callback used by the executor at the hover pose."""
@@ -312,6 +454,10 @@ class DemoController:
             return None
         robot_obs = self._robot_observation(obs, capture_images=True)
         calibrations = self.sim.camera_calibrations()
+        # Monitor during the hover/align phase: the object is expected to be
+        # held while the LLM judges alignment; a slip here is surfaced to the
+        # model as evidence rather than silently ignored.
+        self._monitor_scene(obs, expected_holding=True)
         decision = self.planner.check_alignment_real(
             self._instruction,
             observation=robot_obs,
@@ -323,10 +469,10 @@ class DemoController:
             trace=self._real_plan_trace(),
             history=list(self.conversation),
             attempt=int(attempt),
-            # No hardcoded attempt cap: the LLM decides when to stop
-            # correcting/raising and abort.  We still pass the prior attempts
-            # so it can see what was already tried.
-            max_attempts=0,
+            # The LLM may still choose its own action, but the executor's
+            # release interlock enforces bounded budgets (corrections, raises,
+            # total travel, elapsed time) so it can never correct forever.
+            max_attempts=int(self.max_align_corrections),
             previous_attempts=[dict(item) for item in self.runner.alignment_history[-8:]],
         )
         payload = decision.to_dict() if hasattr(decision, "to_dict") else dict(decision)
@@ -389,6 +535,18 @@ class DemoController:
                 status = "executed; physical result must be judged from the images"
             else:
                 status = "ok" if item.success else f"failed ({item.reason or 'unknown'})"
+            # A pick that ended without a grasp is most likely a few-pixel click
+            # error: a single-view ray-plane intersection magnifies a 5 px click
+            # error to ~7 cm.  Tell the planner to re-ground with TWO views so
+            # the controller can triangulate the exact 3-D centre.
+            if item.type == "pick" and not item.success:
+                params = dict(getattr(item, "params", {}) or {})
+                if not (params.get("camera2") and params.get("pixel2") is not None):
+                    status += (
+                        " [single-view pick: a small click error becomes a large "
+                        "position error - retry with camera2/pixel2 from a second "
+                        "view of the same object so the controller triangulates]"
+                    )
             lines.append(f"{item.type} {dict(item.params)} -> {status}")
         for index, record in enumerate(self.runner.alignment_history, 1):
             attempt = record.get("attempt", "?")
@@ -404,6 +562,16 @@ class DemoController:
                 status = (
                     f"aligned=false (attempt {attempt}); no correction applied; place aborted; "
                     "object STILL HELD, NOT released"
+                )
+            # Make the arbitration outcome visible to the model: a release that
+            # the deterministic interlock vetoed is logged as such, so future
+            # plans/diagnostics see why the gripper stayed shut.
+            interlock = record.get("interlock")
+            if isinstance(interlock, dict) and interlock.get("allow") is False:
+                status += (
+                    " [release VETOED by safety interlock: "
+                    + "; ".join(str(v) for v in interlock.get("vetoes", []))
+                    + "]"
                 )
             lines.append(f"alignment gate #{index}: {status}" + (f" ({reason})" if reason else ""))
         return lines
@@ -473,6 +641,343 @@ class DemoController:
         # failure by the vision supervisor later.
         return str(getattr(step, "type", "")) in {"pick", "place", "push"}
 
+    def _record_failure_samples(
+        self, alignments: list[dict[str, Any]], *, verified: Optional[bool]
+    ) -> None:
+        """Store structured failure samples (Skill Memory) for this round."""
+        samples: list[dict[str, Any]] = []
+        for step_number, outcome in enumerate(self.runner.step_outcomes):
+            if bool(getattr(outcome, "success", False)):
+                continue
+            step_type = str(getattr(outcome, "type", ""))
+            params = dict(getattr(outcome, "params", {}) or {})
+            gates = [
+                dict(item)
+                for item in alignments
+                if int(item.get("step_index", -1)) == step_number
+            ]
+            last_gate = gates[-1] if gates else {}
+            holding = last_gate.get("holding")
+            uncertainty = None
+            geometry = last_gate.get("geometry")
+            if isinstance(geometry, dict) and geometry.get("xy_error_m") is not None:
+                uncertainty = geometry.get("xy_error_m")
+            samples.append(
+                build_failure_sample(
+                    skill=step_type,
+                    reason=str(getattr(outcome, "reason", "") or ""),
+                    target_camera=str(params.get("camera", "") or ""),
+                    target_pixel=params.get("pixel"),
+                    target_pixel_width=params.get("pixel_width"),
+                    target_pose_uncertainty=uncertainty,
+                    alignment_gates=gates,
+                    holding=holding,
+                    physical_result=(
+                        "verified_failed" if verified is False else ""
+                    ),
+                )
+            )
+        if verified is False and not samples:
+            # The skills "succeeded" from the motion layer but the final visual
+            # verdict says the goal was not reached: record the observation-only
+            # failure so the policy can still be selected next round.
+            last_params = (
+                dict(self.runner.plan.steps[-1].params)
+                if self.runner.plan is not None and self.runner.plan.steps
+                else {}
+            )
+            samples.append(
+                build_failure_sample(
+                    skill=str(
+                        self.runner.plan.steps[-1].type
+                        if self.runner.plan is not None and self.runner.plan.steps
+                        else "unknown"
+                    ),
+                    reason="final visual verification failed",
+                    target_camera=str(last_params.get("camera", "") or ""),
+                    target_pixel=last_params.get("pixel"),
+                    alignment_gates=list(alignments),
+                    physical_result="verified_failed",
+                )
+            )
+        for sample in samples:
+            sample.setdefault("round", int(self.turn_count))
+            self.skill_memory.append(sample)
+        if len(self.skill_memory) > 200:
+            self.skill_memory = self.skill_memory[-200:]
+
+    def failure_memory_summary(self) -> dict[str, Any]:
+        """Failure-class counts for the recorded structured skill memory."""
+        return summarize_failure_samples(self.skill_memory)
+
+    # ---- System-1 runtime surface (XR-Harness-inspired) --------------------
+    def describe_robot(self) -> dict[str, Any]:
+        """RAP-style capability discovery of the active backend (System 0).
+
+        Returns the device tree (arm/hand/camera/sensor), their declared
+        capabilities (units/frames/constraints), and the capability index.
+        Agent code should consult this instead of assuming a robot model.
+        """
+        runner = getattr(self, "runner", None)
+        desc = getattr(runner, "descriptor", None)
+        if desc is not None:
+            return desc.as_dict()
+        from ..runtime import describe_backend
+
+        return describe_backend(self.sim).as_dict()
+
+    def robot_capabilities(self) -> list[str]:
+        """Flat list of declared capability names (e.g. ``arm.move_eef``)."""
+        runner = getattr(self, "runner", None)
+        desc = getattr(runner, "descriptor", None)
+        if desc is not None:
+            return [cap.name for cap in desc.capabilities()]
+        from ..runtime import describe_backend
+
+        return [cap.name for cap in describe_backend(self.sim).capabilities()]
+
+    def capability_audit(self) -> dict[str, Any]:
+        """RAP capability audit: what the backend declared vs what the
+        executor actually needs to execute a skill.
+
+        ``missing_required`` lists capabilities the executor depends on that
+        the device never declared -- surfaced instead of silently falling
+        back to simulator-only methods (the XR-Harness "no silent guess"
+        boundary).
+        """
+        declared = set(self.robot_capabilities())
+        required = {
+            "arm.state": "read",
+            "arm.tcp": "read",
+            "arm.move_eef": "write",
+            "hand.state": "read",
+            "hand.move_joints": "write",
+            "camera.rgb": "read",
+        }
+        return {
+            "robot_id": str(self.describe_robot().get("robot_id", "")),
+            "declared": sorted(declared),
+            "missing_required": {
+                name: kind for name, kind in required.items() if name not in declared
+            },
+            "supports_depth": "camera.depth" in declared,
+            "declared_count": len(declared),
+        }
+
+    def scene_memory_summary(self) -> dict[str, Any]:
+        """Summary of the structured scene-memory experience store."""
+        return self.scene_memory.summary()
+
+    def scene_monitor_summary(self) -> dict[str, Any]:
+        """Summary of the scene monitor's observed change events."""
+        return self.scene_monitor.summary()
+
+    # ---- runtime evidence (Watcher / Monitor / Scene Memory) ------------
+    def _scene_evidence(self, obs: Any) -> dict[str, Any]:
+        """Collect robot-observable scene evidence for the runtime modules.
+
+        Only exposes what the backend actually provides (no hard-coded
+        simulator assumptions): object positions from the declared ground-truth
+        / tracked interfaces, gripper closedness, and whether a held object is
+        currently known.  On a hardware backend without object state this is
+        mostly empty and the verifier returns ``UNKNOWN`` instead of guessing.
+        """
+        caps = getattr(self.sim, "capabilities", None)
+        has_gt = bool(getattr(caps, "has_object_ground_truth", True)) if caps is not None else True
+        positions: dict[str, list[float]] = {}
+        try:
+            targets = getattr(obs, "targets", {}) or {}
+            for name, vec in targets.items():
+                arr = np.asarray(vec, dtype=float).reshape(-1)
+                if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                    positions[str(name)] = [float(v) for v in arr[:3]]
+        except Exception:
+            positions = {}
+        try:
+            if has_gt and hasattr(self.sim, "tracked_object_position"):
+                tracked = self.sim.tracked_object_position()
+                if tracked is not None:
+                    positions["__held_object__"] = [
+                        float(v) for v in np.asarray(tracked, dtype=float).reshape(-1)[:3]
+                    ]
+        except Exception:
+            pass
+        held = None
+        try:
+            if has_gt and hasattr(self.sim, "held_object_offset"):
+                held = self.sim.held_object_offset() is not None
+        except Exception:
+            held = None
+        return {
+            "positions": positions,
+            "gripper": float(getattr(obs, "gripper", 0.0)),
+            "holding": held,
+        }
+
+    def _watch_step(self, step: Any, obs: Any, robot_obs: Any) -> dict[str, Any]:
+        """Watcher (SkillVerifier): verify the skill outcome from physical evidence.
+
+        Returns a JSON-able report that is recorded in ``feedback_history`` and
+        appended to the LLM feedback.  Never decides safety; the LLM still owns
+        the success/failure judgement and the release interlock owns permitting
+        a gripper open.
+        """
+        evidence = self._scene_evidence(obs)
+        step_type = str(getattr(step, "type", ""))
+        params = dict(getattr(step, "params", {}) or {})
+        try:
+            if step_type == "place":
+                target_xyz = params.get("target_xyz")
+                obj_xyz = evidence["positions"].get("__held_object__") or params.get("label_object_xyz")
+                target_size = None
+                sizes = getattr(obs, "target_sizes", {}) or {}
+                for name, size in sizes.items():
+                    if str(name) in str(params.get("label", "")) or str(name) in str(params.get("target", "")):
+                        target_size = size
+                        break
+                placement = self.skill_verifier.verify_place(
+                    object_xyz=obj_xyz,
+                    target_xyz=target_xyz,
+                    target_size_m=target_size,
+                    gripper=evidence["gripper"],
+                    was_moved_after_retreat=None,
+                )
+                report = {
+                    "skill": step_type,
+                    "verdict": "pass" if placement.success else "fail",
+                    "layer": 3,
+                    "evidence": "3-D support height + release",
+                    "placement": placement.as_dict(),
+                }
+            elif step_type == "pick":
+                lifted = None
+                tracked = evidence["positions"].get("__held_object__")
+                target_xyz = params.get("target_xyz")
+                if tracked is not None and target_xyz is not None:
+                    lifted = bool(float(tracked[2]) > float(target_xyz[2]) + 0.01)
+                report_obj = self.skill_verifier.verify_pick(
+                    gripper=evidence["gripper"],
+                    object_lifted=lifted,
+                    object_in_hand=evidence["holding"],
+                )
+                report = {
+                    "skill": step_type,
+                    "verdict": report_obj.verdict.value,
+                    "layer": report_obj.layer,
+                    "evidence": report_obj.evidence,
+                    "reasons": list(report_obj.reasons),
+                }
+            else:
+                report = {
+                    "skill": step_type,
+                    "verdict": "unknown",
+                    "layer": 1,
+                    "evidence": "no physical verifier for this skill type",
+                }
+        except Exception as exc:
+            report = {
+                "skill": step_type,
+                "verdict": "unknown",
+                "layer": 1,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        self.feedback_history.append({"watcher": report})
+        return report
+
+    def _monitor_scene(self, obs: Any, *, expected_holding: bool = False) -> list[dict[str, Any]]:
+        """Monitor (SceneMonitor): watch positions/gripper over time for slips/drops."""
+        evidence = self._scene_evidence(obs)
+        try:
+            events = self.scene_monitor.observe(
+                positions=evidence["positions"],
+                gripper=evidence["gripper"],
+                holding=evidence["holding"],
+                expected_holding=expected_holding,
+            )
+        except Exception as exc:
+            self.runner.log("warn", f"场景监控失败: {type(exc).__name__}: {exc}")
+            return []
+        payloads = [event.as_dict() for event in events]
+        if payloads:
+            # Strip simulator ground-truth identifiers before showing the
+            # events to the LLM: only the change kind and magnitude are
+            # observable evidence, never `cube_pos` etc.
+            safe = [
+                {
+                    "kind": p.get("kind", ""),
+                    "magnitude_m": p.get("magnitude_m"),
+                    "detail": (
+                        "held object" if str(p.get("label", "")) == "__held_object__"
+                        else "scene object"
+                    ),
+                }
+                for p in payloads
+            ]
+            self.feedback_history.append({"monitor": safe})
+            self.runner.log(
+                "warn",
+                "场景监控: " + "; ".join(f"{p['kind']}({p['detail']})" for p in safe),
+            )
+            return safe
+        return []
+
+    def _remember_scene(self, reflection: dict[str, Any], *, verified: Optional[bool]) -> None:
+        """Scene Memory: record this round as a structured, searchable experience."""
+        plan = self.runner.plan
+        steps = list(getattr(plan, "steps", []) or []) if plan is not None else []
+        first = steps[0] if steps else None
+        last = steps[-1] if steps else None
+        params0 = dict(getattr(first, "params", {}) or {}) if first is not None else {}
+        paramsl = dict(getattr(last, "params", {}) or {}) if last is not None else {}
+        outcome = "success" if verified is True else ("failed" if verified is False else "partial")
+        failure_samples = [
+            dict(item) for item in self.skill_memory
+            if int(item.get("round", -1)) == int(self.turn_count)
+        ]
+        failure_type = ""
+        if failure_samples:
+            failure_type = str(failure_samples[-1].get("failure_type", ""))
+        skill = str(getattr(last, "type", "") or "")
+        camera = str(paramsl.get("camera", "") or params0.get("camera", "") or "")
+        target = str(paramsl.get("label", "") or "")
+        obj = str(params0.get("label", "") or "")
+        try:
+            self.scene_memory.record(
+                task=self._instruction[:120],
+                object=obj,
+                target=target,
+                camera=camera,
+                target_pixel_width=self._pixel_width(obs_snapshot=None, params=paramsl),
+                outcome=outcome,
+                failure_type=failure_type,
+                recovery_camera=str(reflection.get("recovery_camera", "") or ""),
+                recovery_outcome=str(reflection.get("recovery_outcome", "") or ""),
+                device=str(getattr(self.sim, "manipulator", "")),
+                skill=skill,
+                vision_agrees_physics=verified,
+                notes=str(reflection.get("lesson", ""))[:300],
+            )
+        except Exception as exc:
+            self.runner.log("warn", f"场景记忆写入失败: {type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _pixel_width(obs_snapshot: Any, params: dict[str, Any]) -> Optional[float]:
+        """Optional target pixel width recorded with an experience entry."""
+        width = params.get("pixel_width")
+        if width is None:
+            return None
+        try:
+            return float(width)
+        except (TypeError, ValueError):
+            return None
+
+    def _scene_memory_guidance(self) -> dict[str, Any]:
+        """Guidance-only camera hint from past experiences (never coordinates)."""
+        try:
+            return self.scene_memory.recommend_camera(task=self._instruction[:120])
+        except Exception:
+            return {}
+
     def _failure_process(self) -> dict[str, Any]:
         """Collect the detailed execution process for every failed skill.
 
@@ -534,6 +1039,18 @@ class DemoController:
             "events": warning_events[-20:],
             "alignment_history": alignments,
             "phase_history": phase_history[-40:],
+            # Watcher / Monitor evidence collected this round (physical
+            # verification + scene-change events), for the LLM to see.
+            "watcher": [
+                dict(item["watcher"])
+                for item in self.feedback_history
+                if isinstance(item, dict) and isinstance(item.get("watcher"), dict)
+            ][-12:],
+            "monitor": [
+                list(item["monitor"])
+                for item in self.feedback_history
+                if isinstance(item, dict) and item.get("monitor")
+            ][-12:],
         }
 
     def _reflect_after_round(self) -> None:
@@ -609,10 +1126,22 @@ class DemoController:
             if lesson and lesson not in self.lessons:
                 self.lessons.append(lesson)
                 self.lessons = self.lessons[-int(self.max_lessons):]
+            # Structured skill memory: record one sample per failed skill so
+            # later rounds can select a recovery policy by failure class
+            # instead of replaying prose only.
+            self._record_failure_samples(alignments, verified=verified)
+            # Scene Memory: persist this round's (task, object, target,
+            # outcome, failure class, recovery) so later rounds can query
+            # which camera/approach tends to work.  Guidance only.
+            try:
+                self._remember_scene(reflection, verified=verified)
+            except Exception as exc:
+                self.runner.log("warn", f"场景记忆写入失败: {type(exc).__name__}: {exc}")
             review = {
                 "round": self.turn_count,
                 "outcome": reflection.get("outcome", "partial"),
                 "verified_success": verified,
+                "scene_memory": self.scene_memory_summary(),
                 "failed_reason": self.runner.failed_reason,
                 "skill_stats": stats,
                 "alignment_checks": len(alignments),
@@ -686,18 +1215,48 @@ class DemoController:
         reported_success: Optional[bool] = None if contact else bool(outcome.success)
         reason = self._real_step_reason(step, outcome)
         state_line = f"状态反馈: {self._real_state_summary(robot_obs)} · {step.type} "
+        # Surface the latest alignment-gate arbitration so the model knows why
+        # the gripper stayed closed (never silently absorbed).
+        recent_gates = [
+            item
+            for item in self.runner.alignment_history
+            if int(item.get("step_index", -1))
+            == int(getattr(self.runner, "_step_index", 0)) - 1
+        ]
+        if recent_gates:
+            last_gate = recent_gates[-1]
+            interlock = last_gate.get("interlock")
+            if isinstance(interlock, dict):
+                state_line += (
+                    f" · 对齐仲裁={'允许' if interlock.get('allow') else '拒绝'}"
+                    f"({'; '.join(str(v) for v in interlock.get('vetoes', [])) or '通过'})"
+                )
         if contact:
             state_line += "执行结束（接触结果以图像为准）"
         else:
             state_line += "完成" if outcome.success else "未完成"
             if reason:
                 state_line += f" ({reason})"
+        # Watcher (SkillVerifier): physical evidence, independent of the
+        # controller's "command finished" receipt.  Reported to the LLM as
+        # extra context; it never replaces the model's own judgement.
+        watcher = self._watch_step(step, obs, robot_obs)
+        state_line += f" · Watcher={watcher.get('verdict', 'unknown')}"
+        # Monitor (SceneMonitor): slip/drop/move changes since the last sample.
+        monitor_events = self._monitor_scene(
+            obs, expected_holding=bool(step.type == "place")
+        )
+        if monitor_events:
+            kinds = ", ".join(str(e.get("kind", "")) for e in monitor_events)
+            state_line += f" · Monitor=[{kinds}]"
         self.feedback_history.append(
             {
                 "step": {"type": step.type, "params": dict(step.params)},
                 "robot_execution_success": reported_success,
                 "hard_reason": reason,
                 "state": robot_obs.state_dict(),
+                "watcher": watcher,
+                "monitor": monitor_events,
             }
         )
         is_last = self.runner._step_index >= len(plan.steps)

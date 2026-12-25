@@ -235,6 +235,7 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
         max_replans=args.max_replans,
         llm_input_mode=args.llm_input_mode,
         visual_mode=args.visual_mode,
+        execution_mode=getattr(args, "execution_mode", None),
     )
     try:
         run = controller.start(args.instruction)
@@ -246,6 +247,7 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
             "env": args.env,
             "effective_camera_size": int(controller.camera_size),
             "llm_input_mode": "robot" if controller.real_mode_active else "legacy/oracle",
+            "execution_mode": getattr(controller.execution_mode, "value", str(controller.execution_mode)),
             "plan": run.plan.to_dict(),
             "events": list(run.events),
             "metrics": controller.runner.metrics(),
@@ -594,6 +596,13 @@ def build_parser() -> argparse.ArgumentParser:
     agent_run.add_argument("--gripper", default="robotiq")
     agent_run.add_argument("--mode", choices=["auto", "offline", "deepseek"], default="auto")
     agent_run.add_argument("--llm-input-mode", choices=["robot", "oracle"], default=None)
+    agent_run.add_argument(
+        "--execution-mode",
+        choices=["llm_ik", "expert", "hybrid"],
+        default=None,
+        help="System-1 motion mode: llm_ik (default, LLM proposes pose + IK), "
+        "expert (learned action expert) or hybrid",
+    )
     agent_run.add_argument(
         "--visual-mode",
         choices=["original", "astra"],

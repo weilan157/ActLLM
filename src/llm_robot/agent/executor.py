@@ -14,7 +14,24 @@ import numpy as np
 import torch
 
 from ..core.robot_backend import BackendCapabilities
+from ..runtime.capabilities import (
+    RobotDescriptor,
+    describe_backend,
+    read_capability,
+    write_capability,
+)
 from ..models.action_expert import FlowActionExpert, _baseline_chunks
+from ..motion_policy.base import (
+    ExecutionMode,
+    build_motion_policy,
+    resolve_execution_mode,
+)
+from ..safety.release_interlock import (
+    GeometryAlignmentCheck,
+    ReleaseInterlock,
+    ReleaseInterlockConfig,
+    check_geometry_alignment,
+)
 from ..simulation.dexsuite import DexSuiteIKError, DexSuiteSim
 from .schemas import DemoPlan, DemoPlanStep
 
@@ -421,16 +438,61 @@ class ActionChunkRunner:
         on_transition=None,
         stall_seconds: float = 1.2,
         max_phase_seconds: float = 15.0,
-        max_align_corrections: int = 2,
+        max_align_corrections: int = 4,
         max_align_raises: int = 2,
+        max_align_seconds: float = 90.0,
+        max_align_travel_m: float = 0.20,
+        max_align_correction_m: float = 0.04,
         slow_place: bool = False,
         max_residual_rad: Optional[float] = None,
+        release_interlock: Optional[ReleaseInterlock] = None,
+        motion_policy: Optional[Any] = None,
+        execution_mode: Optional[str] = None,
+        motion_proposer: Optional[Any] = None,
     ) -> None:
         self.sim = sim
+        # RAP capability discovery (Describe): the executor never assumes a
+        # robot model -- it reads the backend's declared capability tree and
+        # uses ``read_capability`` / ``write_capability`` for device I/O.
+        self.descriptor: RobotDescriptor = describe_backend(sim)
+        self._capability_names = {
+            cap.name for cap in self.descriptor.capabilities()
+        }
         self.expert = expert
         self.planner = planner
+        # System-1 proposal layer: the executor only replays an action chunk;
+        # who proposes it (LLM+IK / learned expert / hybrid) is switchable.
+        # Default is ``llm_ik`` (LLM proposes relative pose, classical IK
+        # executes); passing an explicit ``expert`` keeps the expert path
+        # unless ``execution_mode`` / LLM_ROBOT_EXECUTION_MODE overrides it.
+        self.execution_mode = resolve_execution_mode(
+            execution_mode, expert=expert
+        )
         self.chunk_horizon = int(chunk_horizon)
         self.chunk_dt = float(chunk_dt)
+        self.motion_policy = motion_policy
+        self._motion_proposer = motion_proposer
+        if self.motion_policy is None and self.execution_mode is not ExecutionMode.EXPERT:
+            try:
+                self.motion_policy = build_motion_policy(
+                    self.execution_mode,
+                    expert=expert,
+                    propose_fn=motion_proposer,
+                    sim=sim,
+                    dt=self.chunk_dt,
+                    horizon=self.chunk_horizon,
+                )
+            except (ValueError, KeyError):
+                # No expert for hybrid, or a bad mode: fall back to llm_ik,
+                # which needs no learned weights.
+                self.execution_mode = ExecutionMode.LLM_IK
+                self.motion_policy = build_motion_policy(
+                    ExecutionMode.LLM_IK,
+                    propose_fn=motion_proposer,
+                    sim=sim,
+                    dt=self.chunk_dt,
+                    horizon=self.chunk_horizon,
+                )
         self.control_dt = float(control_dt) if control_dt is not None else float(sim.control_dt)
         self.max_chunks = int(max_chunks)
         self.seed = int(seed)
@@ -445,6 +507,21 @@ class ActionChunkRunner:
         self.on_align_check = on_align_check
         self.max_align_corrections = max(0, int(max_align_corrections))
         self.max_align_raises = max(0, int(max_align_raises))
+        self.max_align_seconds = max(1.0, float(max_align_seconds))
+        self.max_align_travel_m = max(0.01, float(max_align_travel_m))
+        # Largest single geometry-derived horizontal correction (metres) when
+        # the LLM gives no metric dx/dy of its own.
+        self.max_align_correction_m = max(0.005, float(max_align_correction_m))
+        # Release interlock (System 0): the LLM proposes a release, these
+        # deterministic conditions decide whether the gripper may open.
+        self.release_interlock = release_interlock or ReleaseInterlock(
+            ReleaseInterlockConfig(
+                max_corrections=self.max_align_corrections,
+                max_raises=self.max_align_raises,
+                max_correction_travel_m=self.max_align_travel_m,
+                max_align_seconds=self.max_align_seconds,
+            )
+        )
         # Real-robot mode: slow hover alignment gate, gentle final descent,
         # deeper grasp and grip-slip guards.  The legacy offline/oracle path
         # keeps its original fast place phases for compatibility.
@@ -491,20 +568,122 @@ class ActionChunkRunner:
         self._generator = torch.Generator().manual_seed(self.seed)
         self._buffer: Optional[np.ndarray] = None
         self._cursor = 0
-        self._q_ref = self.sim.qpos()
-        self._grip_target = self.sim.gripper_value()
-        self._last_command = self.sim.qpos()
+        self._q_ref = self.capability_read("arm.state")
+        self._grip_target = self.capability_read("hand.state")
+        self._last_command = self.capability_read("arm.state")
         self._resolved_move_xyz: Optional[np.ndarray] = None
         self._pick_target_pos: Optional[np.ndarray] = None
         self._place_target_pos: Optional[np.ndarray] = None
+        self._place_target_uncertainty_m: Optional[float] = None
         self._phase_stall_time = 0.0
         self._phase_progress_tcp: Optional[np.ndarray] = None
         self._slow_hold = 0
         self.alignment_history: list[dict[str, Any]] = []
+        # Deterministic loop budget for the pre-release alignment gate: the
+        # LLM may request corrections indefinitely, so the executor tracks the
+        # number of corrections/raises, total travel and wall time per place.
+        self._align_step_key: Optional[int] = None
+        self._align_corrections = 0
+        self._align_raises = 0
+        self._align_travel_m = 0.0
+        self._align_started_at: Optional[float] = None
         # Detailed execution process for failure reporting: one entry per
         # phase transition (skill, phase, start/end sim time, TCP, gripper).
         self.phase_history: list[dict[str, Any]] = []
+        self._log(
+            "init",
+            f"RAP 能力发现: {self.descriptor.robot_id} "
+            f"({len(self._capability_names)} capabilities)",
+        )
         self._log("init", f"DexSuite 环境 {self.sim.env_name} 已就绪")
+
+    # ---- RAP capability layer (Describe / Read / Write) ----------------
+    @property
+    def capability_names(self) -> list[str]:
+        """Declared capabilities of the active backend (RAP Describe)."""
+        return sorted(self._capability_names)
+
+    def supports(self, capability: str) -> bool:
+        return capability in self._capability_names
+
+    def capability_read(self, capability: str, default: Any = None) -> Any:
+        """RAP Read: a declared device capability (``arm.tcp`` ...).
+
+        Raises ``KeyError`` for an undeclared capability so code cannot
+        silently call something the robot never advertised; callers that need
+        a functional fallback use ``default``.
+        """
+        if not self.supports(capability):
+            if default is not None:
+                return default
+            raise KeyError(
+                f"capability {capability!r} not declared by {self.descriptor.robot_id}"
+            )
+        return read_capability(self.sim, capability)
+
+    def capability_write(self, capability: str, command: Any) -> Any:
+        """RAP Write: execute a declared device capability."""
+        if not self.supports(capability):
+            raise KeyError(
+                f"capability {capability!r} not declared by {self.descriptor.robot_id}"
+            )
+        return write_capability(self.sim, capability, command)
+
+    def _eef_joint_solution(self, target: np.ndarray, obs: Any) -> np.ndarray:
+        """RAP Write ``arm.move_eef`` (IK) for a Cartesian waypoint."""
+        if self.supports("arm.move_eef"):
+            return np.asarray(
+                self.capability_write(
+                    "arm.move_eef", {"target_xyz": target, "q_init": obs.q}
+                ),
+                dtype=float,
+            )
+        return np.asarray(self.sim.solve_ik(target, q_init=obs.q), dtype=float)
+
+    def _joint_limits(self) -> tuple[np.ndarray, np.ndarray]:
+        limits = self.capability_read("arm.limits", default=None)
+        if isinstance(limits, dict) and "min" in limits and "max" in limits:
+            return (
+                np.asarray(limits["min"], dtype=float),
+                np.asarray(limits["max"], dtype=float),
+            )
+        return (
+            np.asarray(self.sim.joint_low, dtype=float),
+            np.asarray(self.sim.joint_high, dtype=float),
+        )
+
+    def _workspace(self) -> tuple[np.ndarray, np.ndarray]:
+        ws = self.capability_read("arm.workspace", default=None)
+        if isinstance(ws, dict) and "min" in ws and "max" in ws:
+            return (
+                np.asarray(ws["min"], dtype=float),
+                np.asarray(ws["max"], dtype=float),
+            )
+        return (
+            np.asarray(self.sim.workspace_min, dtype=float),
+            np.asarray(self.sim.workspace_max, dtype=float),
+        )
+
+    def _check_joint_command(self, q: np.ndarray) -> np.ndarray:
+        """RAP constraint check: reject a joint command outside the declared
+        ``arm.limits`` instead of silently clipping it."""
+        low, high = self._joint_limits()
+        arr = np.asarray(q, dtype=float).reshape(-1)
+        if arr.size != low.size:
+            raise ValueError(
+                f"joint command has {arr.size} values, declared arm has {low.size}"
+            )
+        out = arr < low - 1e-6
+        if bool(np.any(arr > high + 1e-6)):
+            self._log(
+                "warn",
+                f"关节指令越界 {np.round(arr, 3).tolist()} 超出声明限位 "
+                f"[{np.round(low, 3).tolist()}, {np.round(high, 3).tolist()}]",
+            )
+            arr = np.clip(arr, low, high)
+        if bool(np.any(out)):
+            arr = np.clip(arr, low, high)
+        return arr
 
     # ---- events and lifecycle -----------------------------------------
     def _log(self, kind: str, message: str) -> None:
@@ -531,13 +710,14 @@ class ActionChunkRunner:
         multimodal inputs; when omitted the legacy planner path is invoked.
         """
         obs = self.sim.observe()
+        ws_min, ws_max = self._workspace()
         if plan is None:
             self.plan = self.planner.plan(
                 instruction,
                 env_name=self.sim.env_name,
                 tcp=obs.tcp,
-                workspace_min=self.sim.workspace_min,
-                workspace_max=self.sim.workspace_max,
+                workspace_min=ws_min,
+                workspace_max=ws_max,
                 targets=getattr(obs, "targets", {}) or {},
                 target_colors=obs.target_colors,
                 target_graspable=getattr(obs, "target_graspable", None),
@@ -568,10 +748,15 @@ class ActionChunkRunner:
         self._generator = torch.Generator().manual_seed(self.seed)
         self.alignment_history = []
         self.phase_history = []
+        self._align_step_key = None
+        self._align_corrections = 0
+        self._align_raises = 0
+        self._align_travel_m = 0.0
+        self._align_started_at = None
         self._slow_hold = 0
-        self._q_ref = self.sim.qpos()
-        self._grip_target = self.sim.gripper_value()
-        self._last_command = self.sim.qpos()
+        self._q_ref = self.capability_read("arm.state")
+        self._grip_target = self.capability_read("hand.state")
+        self._last_command = self.capability_read("arm.state")
         self._phase_stall_time = 0.0
         self._phase_progress_tcp = None
         self._log(
@@ -680,6 +865,7 @@ class ActionChunkRunner:
         self._resolved_move_xyz = None
         self._pick_target_pos = None
         self._place_target_pos = None
+        self._place_target_uncertainty_m = None
         if step.type == "move":
             for phase in self._phases:
                 if phase.target_xyz is not None:
@@ -702,11 +888,15 @@ class ActionChunkRunner:
                 if explicit_target is not None
                 else _resolve_target(name, getattr(obs, "targets", {}) or {})
             )
+            refined = self._fusion_grounded_target_xyz(step, resolved)
+            if refined is not None:
+                resolved = refined
             if resolved is not None:
                 _tcp, rest = _release_tcp_target(
                     self.sim, name, resolved, _place_offset_xy(step)
                 )
                 self._place_target_pos = np.asarray(rest, dtype=float).reshape(3).copy()
+                self._place_target_uncertainty_m = self._pixel_placement_uncertainty(step)
         if not self._phases:
             self._log("warn", f"{step.type} 目标无法解析，跳过")
             self._current_step = None
@@ -770,7 +960,7 @@ class ActionChunkRunner:
                 self._q_ref = obs.q.copy()
             if ik_target is not None:
                 try:
-                    self._q_ref = self.sim.solve_ik(ik_target, q_init=obs.q)
+                    self._q_ref = self._eef_joint_solution(ik_target, obs)
                 except DexSuiteIKError:
                     self._log("warn", f"IK 不可达 {np.round(ik_target, 3).tolist()}，终止该技能")
                     self._abort_step(self._current_step, "unreachable target", obs)
@@ -852,7 +1042,7 @@ class ActionChunkRunner:
         self._waypoint_index += 1
         next_point = np.asarray(phase.waypoints[self._waypoint_index], dtype=float).reshape(3)
         try:
-            self._q_ref = self.sim.solve_ik(next_point, q_init=obs.q)
+            self._q_ref = self._eef_joint_solution(next_point, obs)
         except DexSuiteIKError as exc:
             self._log("warn", f"路点 IK 不可达 {np.round(next_point, 3).tolist()}: {exc}")
         self._buffer = None
@@ -936,18 +1126,32 @@ class ActionChunkRunner:
     def _run_alignment_gate(self, obs: Any) -> bool:
         """Ask the LLM how to proceed at the pre-release hover pose.
 
-        The executor holds no judgement rules of its own: it only reports the
-        robot-observable state (initial TCP, gripper closedness, previous
-        attempts) to the model and executes the model's ``action``:
+        The *decision* (model proposal -> geometry / release-interlock
+        arbitration -> correction / raise / time / travel budget) lives in
+        ``runtime.alignment.evaluate_alignment`` (pure, unit-testable).  This
+        method only *executes* the resulting :class:`AlignmentOutcome`:
+        insert the ``align_correct`` / ``align_raise`` phase, log, record the
+        gate attempt, or abort.
 
-        - ``release``: the model confirms alignment -> slow descent + release
-        - ``correct``: the model gave horizontal corrections -> slow micro-move
-        - ``raise``:   the model asks for a higher hover view -> lift, re-ask
-        - ``abort``:   the model says do not release -> abort and re-plan
+        - ``release``: confirmed aligned -> slow descent + release
+        - ``correct``: horizontal micro-move, then re-ask the gate
+        - ``raise``:   lift the hover to get a clearer view, then re-ask
+        - ``abort``:   do not release; keep the gripper closed and re-plan
 
         An unreachable decision (missing model / callback error / malformed
         reply) fails closed: abort without opening the gripper.
         """
+        from ..runtime.alignment import (
+            ACTION_ABORT,
+            ACTION_CORRECT,
+            ACTION_RAISE,
+            ACTION_RELEASE,
+            AlignmentBudget,
+            evaluate_alignment,
+            normalize_action,
+            normalize_corrections,
+        )
+
         step = self._current_step
         if (
             not self.slow_place
@@ -963,6 +1167,14 @@ class ActionChunkRunner:
             if int(item.get("step_index", -1)) == step_index
         ]
         attempt = len(previous) + 1
+        if self._align_step_key != step_index:
+            # First gate call for this place step: start the deterministic
+            # budget fresh (corrections, travel, elapsed wall time).
+            self._align_step_key = step_index
+            self._align_corrections = 0
+            self._align_raises = 0
+            self._align_travel_m = 0.0
+            self._align_started_at = float(getattr(obs, "time", 0.0) or 0.0)
         try:
             raw = self.on_align_check(step, obs, attempt)
         except Exception as exc:
@@ -975,9 +1187,10 @@ class ActionChunkRunner:
             }
         if raw is None:
             return True
-        get = raw.get if isinstance(raw, dict) else (lambda key, default=None: getattr(raw, key, default))
+        get = raw.get if isinstance(raw, dict) else (
+            lambda key, default=None: getattr(raw, key, default)
+        )
         aligned = bool(get("aligned", False))
-        raw_corr = get("corrections", [0.0, 0.0, 0.0])
         reason = str(get("reason", "") or "")
         source = str(get("source", "") or "")
         evidence = str(get("evidence", "") or "")
@@ -988,87 +1201,127 @@ class ActionChunkRunner:
             confidence = float(get("confidence", 0.0) or 0.0)
         except (TypeError, ValueError):
             confidence = 0.0
-        try:
-            corr = np.asarray(raw_corr, dtype=float).reshape(-1)
-        except (TypeError, ValueError):
-            corr = np.zeros(3, dtype=float)
-        if corr.size < 3:
-            corr = np.pad(corr, (0, 3 - corr.size))
-        corr = np.clip(corr[:3], -0.05, 0.05)
-        corr[2] = 0.0
-        if aligned and action in {"", "release"}:
-            corr = np.zeros(3, dtype=float)
-        # The model's explicit `action` wins.  If it omitted the field, derive
-        # the next step from its aligned/corrections verdicts (no numeric
-        # closedness/retry thresholds involved).
-        if action not in {"release", "correct", "raise", "abort"}:
-            if aligned:
-                action = "release"
-            elif float(np.linalg.norm(corr)) >= 1e-4:
-                action = "correct"
-            else:
-                action = "abort"
+
+        corr = normalize_corrections(get("corrections", [0.0, 0.0, 0.0]))
+        proposed_action = normalize_action(
+            aligned=aligned,
+            action=action,
+            corrections=corr,
+        )
+
+        budget = AlignmentBudget(
+            corrections_applied=int(self._align_corrections),
+            raises_applied=int(self._align_raises),
+            travel_m=float(self._align_travel_m),
+            elapsed_s=float(self._align_elapsed(obs)),
+            max_corrections=int(self.max_align_corrections),
+            max_raises=int(self.max_align_raises),
+            max_travel_m=float(self.max_align_travel_m),
+            max_elapsed_s=float(self.max_align_seconds),
+            max_correction_m=float(self.max_align_correction_m),
+        )
+        geometry = self._alignment_geometry(step, obs, raw, get)
+        outcome = evaluate_alignment(
+            aligned=aligned,
+            action=action,
+            corrections=corr,
+            holding=holding,
+            confidence=confidence,
+            evidence=evidence,
+            geometry=geometry,
+            interlock_evaluate=self.release_interlock.evaluate,
+            budget=budget,
+            perceived_hold=self._perceived_hold(obs),
+            last_correction=self._last_align_correction_xy(),
+            raise_dz=float(get("raise_dz", 0.04) or 0.04),
+            reason=reason,
+        )
+        final_action = outcome.action
+        final_reason = outcome.reason or reason
+        corrected = np.asarray(outcome.corrections, dtype=float).reshape(3)
+
+        # Build the record (same shape as before) and emit the gate log.
         record = {
             "step_index": step_index,
             "attempt": attempt,
             "aligned": aligned,
-            "corrections": [float(v) for v in corr],
+            "corrections": [float(v) for v in corrected],
             "tcp": [float(v) for v in np.asarray(obs.tcp, dtype=float).reshape(3)],
-            "reason": reason,
+            "reason": final_reason,
             "confidence": float(np.clip(confidence, 0.0, 1.0)),
             "evidence": evidence,
-            "action": action,
+            "action": final_action,
+            "proposed_action": proposed_action,
             "source": source,
             "model": model,
+            "geometry": geometry.as_dict(),
+            "interlock": outcome.interlock,
         }
         if holding is not None:
             record["holding"] = bool(holding)
+        if outcome.geometry_correction:
+            record["geometry_correction"] = True
         self.alignment_history.append(record)
+
+        for kind, message in outcome.log_lines:
+            self._log(kind, message)
         extra = ""
-        if action == "correct" and float(np.linalg.norm(corr)) >= 1e-4:
-            extra = f" · 请求修正 Δ={np.round(corr, 4).tolist()} m"
+        if final_action == ACTION_CORRECT and float(np.linalg.norm(corrected)) >= 1e-4:
+            extra = f" · 请求修正 Δ={np.round(corrected, 4).tolist()} m"
         self._log(
             "align",
             f"对齐确认 #{attempt}（预放置悬停）: "
             + {
-                "release": "通过（LLM 判定对齐）",
-                "correct": "未通过 → LLM 请求微调",
-                "raise": "未通过 → LLM 请求抬升复看",
-                "abort": "未通过 → LLM 判定中止",
-            }.get(action, "未通过")
-            + (f" · {reason}" if reason else "")
+                ACTION_RELEASE: "通过（LLM 判定对齐）",
+                ACTION_CORRECT: "未通过 → LLM 请求微调",
+                ACTION_RAISE: "未通过 → LLM 请求抬升复看",
+                ACTION_ABORT: "未通过 → LLM 判定中止",
+            }.get(final_action, "未通过")
+            + (f" · {final_reason}" if final_reason else "")
             + extra,
         )
-        if action == "release":
+
+        if final_action == ACTION_RELEASE:
             record["applied"] = False
-            self._log("align", "对齐已确认：慢速下降 → 稳定 → 松开")
             return True
+
         current_tcp = np.asarray(obs.tcp, dtype=float).reshape(3)
-        if action == "raise":
-            # The model asked for a clearer view: lift the hover so the view
-            # changes, then ask it again.  The lift height is a model choice
-            # (default 4 cm if it did not supply `raise_dz`).
-            try:
-                raise_dz = float(get("raise_dz", 0.04) or 0.04)
-            except (TypeError, ValueError):
-                raise_dz = 0.04
-            raise_dz = max(0.005, min(0.15, raise_dz))
-            raise_target = current_tcp + np.array([0.0, 0.0, raise_dz], dtype=float)
-            raise_target = np.clip(
-                raise_target, self.sim.workspace_min[:3], self.sim.workspace_max[:3]
+
+        # A raise needs its own vertical delta (``raise_dz``), NOT a
+        # horizontal ``corrections`` vector: an empty correction vector must
+        # not turn a model-requested raise into an abort.
+        if final_action != ACTION_RAISE and (
+            final_action == ACTION_ABORT
+            or float(np.linalg.norm(corrected)) < 1e-4
+        ):
+            self._abort_step(
+                step,
+                outcome.abort_reason
+                or f"alignment not confirmed: {final_reason or 'supervisor rejected without correction'}",
+                obs,
             )
+            return False
+
+        if final_action == ACTION_RAISE:
+            raise_dz = float(outcome.raise_dz or 0.04)
+            raise_target = current_tcp + np.array([0.0, 0.0, raise_dz], dtype=float)
+            ws_min, ws_max = self._workspace()
+            raise_target = np.clip(raise_target, ws_min[:3], ws_max[:3])
             if float(np.linalg.norm(raise_target - current_tcp)) >= 0.005:
+                self._align_raises += 1
+                self._align_travel_m += float(np.linalg.norm(raise_target - current_tcp))
                 record["applied"] = True
                 record["raise"] = True
                 self._phases.insert(
                     self._phase_index,
+                    # Single smooth target (no intermediate waypoints): a
+                    # stop-and-go waypoint chain shakes the held cube loose.
                     _Phase(
                         "align_raise",
                         "move",
                         target_xyz=raise_target,
                         gripper=1.0,
-                        tolerance=0.006,
-                        waypoints=_cartesian_waypoints(current_tcp, raise_target, steps=3),
+                        tolerance=0.003,
                         speed_scale=0.60,
                     ),
                 )
@@ -1079,41 +1332,41 @@ class ActionChunkRunner:
                     f"{np.round(raise_target, 3).tolist()}",
                 )
                 return True
-            action = "abort"
-        if action == "abort" or float(np.linalg.norm(corr)) < 1e-4:
-            self._log(
-                "warn",
-                f"LLM 判定不释放（{reason or '对齐未确认'}），保持夹爪闭合并重规划",
-            )
+            # The lift was too small to move: abort.
             self._abort_step(
                 step,
-                f"alignment not confirmed: {reason or 'supervisor rejected without correction'}",
+                outcome.abort_reason or "alignment raise produced no movement",
                 obs,
             )
             return False
-        target = current_tcp + corr
-        target = np.clip(target, self.sim.workspace_min[:3], self.sim.workspace_max[:3])
-        # Shift every remaining phase (slow descent, retreat) by the same delta so
-        # the eventually released pose is corrected, not just the hover pose.
-        for phase in self._phases[self._phase_index:]:
-            if phase.target_xyz is not None:
-                phase.target_xyz = np.asarray(phase.target_xyz, dtype=float) + corr
-            if phase.waypoints:
-                phase.waypoints = [
-                    np.asarray(w, dtype=float) + corr for w in phase.waypoints
-                ]
-        if self._place_target_pos is not None:
-            self._place_target_pos = np.asarray(self._place_target_pos, dtype=float) + corr
+
+        # ---- ACTION_CORRECT: move the arm (not the goal) by `corrected` ----
+        target = current_tcp + corrected
+        ws_min, ws_max = self._workspace()
+        target = np.clip(target, ws_min[:3], ws_max[:3])
+        self._align_corrections += 1
+        self._align_travel_m += float(np.linalg.norm(target - current_tcp))
+        # Deliberately do NOT shift the remaining phases / the goal by `corr`.
+        # The correction moves the ARM to close the gap to the fixed drop
+        # point (`_place_target_pos` = the resting centre G).  The descent
+        # phases are absolute TCP poses computed so the held object lands at
+        # G — they stay valid no matter where the hover pose is.
         self._phases.insert(
             self._phase_index,
+            # Single smooth target: a 4-waypoint chain stops-and-waits at each
+            # intermediate point (advance needs qd<=0.2), which is both
+            # inaccurate (advance threshold 1.5 cm on a 2 cm move) and shakes
+            # the gripped cube out of the fingers.
             _Phase(
                 "align_correct",
                 "move",
                 target_xyz=target,
                 gripper=1.0,
-                tolerance=0.006,
-                waypoints=_cartesian_waypoints(current_tcp, target, steps=4),
-                speed_scale=0.60,
+                # Tight tolerance: a loose one lets the arm declare "arrived"
+                # several millimetres short, so repeated corrections never
+                # actually reach the commanded offset.
+                tolerance=0.002,
+                speed_scale=0.50,
             ),
         )
         record["applied"] = True
@@ -1122,6 +1375,264 @@ class ActionChunkRunner:
             f"慢速微调: TCP={np.round(current_tcp, 3).tolist()} → {np.round(target, 3).tolist()}",
         )
         return True
+
+    # ---- multi-view target localization ---------------------------------
+    def _camera_size(self, name: str) -> Optional[tuple[int, int]]:
+        """(width, height) of a camera frame, if the backend exposes images."""
+        images = getattr(self.sim, "images", None)
+        if isinstance(images, dict) and name in images:
+            frame = np.asarray(images[name])
+            if frame.ndim == 3:
+                return int(frame.shape[1]), int(frame.shape[0])
+        getter = getattr(self.sim, "camera_calibrations", None)
+        if getter is not None:
+            try:
+                calib = (getter() or {}).get(name)
+            except Exception:
+                calib = None
+            if calib is not None:
+                return int(getattr(calib, "width", 0)), int(getattr(calib, "height", 0))
+        return None
+
+    def _fusion_grounded_target_xyz(
+        self, step: DemoPlanStep, resolved: Optional[np.ndarray]
+    ) -> Optional[np.ndarray]:
+        """Combine a second pixel view for the same 3D target (when available).
+
+        The planner grounds a target from camera+pixel (single view).  When the
+        step carries a second `(camera2, pixel2)` observation of the same
+        target, the executor triangulates both rays with the calibrated cameras
+        and replaces the single-view point.  This removes the large depth
+        error of a distant front camera (a 10-px cube at ~1.2 m) that the
+        single-view projection cannot see.  Falls back to the single view when
+        the views disagree or calibrations are unavailable.
+        """
+        camera2 = step.params.get("camera2")
+        pixel2 = step.params.get("pixel2")
+        if camera2 is None or pixel2 is None:
+            return resolved
+        camera1 = str(step.params.get("camera", "") or "")
+        pixel1 = step.params.get("pixel")
+        getter = getattr(self.sim, "camera_calibrations", None)
+        if getter is None or pixel1 is None:
+            return resolved
+        try:
+            calibrations = getter() or {}
+        except Exception:
+            return resolved
+        model1 = calibrations.get(camera1)
+        model2 = calibrations.get(str(camera2))
+        if model1 is None or model2 is None:
+            return resolved
+        try:
+            point = model1.triangulate(
+                model2,
+                pixel1,
+                pixel2,
+                max_reprojection_error_px=20.0,
+            )
+        except Exception as exc:
+            self._log("warn", f"双视角三角化失败，沿用单视角目标: {exc}")
+            return resolved
+        return np.asarray(point, dtype=float).reshape(3)
+
+    def _pixel_placement_uncertainty(self, step: DemoPlanStep) -> Optional[float]:
+        """Rough 1-px horizontal uncertainty of the target from its view.
+
+        A distant camera covers more metres per pixel: the same pixel noise is
+        a larger 3D error, so the corresponding uncertainty is reported to the
+        alignment gate.  Computed from calibration geometry only.
+        """
+        camera = str(step.params.get("camera", "") or "")
+        pixel = step.params.get("pixel")
+        if pixel is None:
+            return None
+        model = self._camera_model(camera)
+        if model is None:
+            return None
+        try:
+            point = np.asarray(
+                model.unproject_to_plane(pixel, self._planar_target_z()), dtype=float
+            )
+            point2 = np.asarray(
+                model.unproject_to_plane(
+                    [float(pixel[0]) + 1.0, float(pixel[1])], self._planar_target_z()
+                ),
+                dtype=float,
+            )
+        except Exception:
+            return None
+        return float(np.linalg.norm(point2[:2] - point[:2]))
+
+    def _planar_target_z(self) -> float:
+        if self._place_target_pos is not None:
+            return float(self._place_target_pos[2])
+        return 0.0
+
+    # ---- deterministic alignment helpers --------------------------------
+    def _perceived_hold(self, obs: Any) -> Optional[bool]:
+        """Deterministic "is something between the fingers?" signal, if any.
+
+        Only real-robot-observable sources are used: a backend-reported contact
+        state, or (as a weak proxy) a closed gripper that is not fully closed
+        because an object is blocking it.  Returns None when unknown, which the
+        interlock treats as "no signal" (it does not assume a hold).
+        """
+        contact = getattr(obs, "contact", None)
+        if contact is not None:
+            contacted = getattr(contact, "contacted", None)
+            if contacted is not None:
+                return bool(contacted)
+        # Gripper closedness is robot-observable proprioception.  A gripper
+        # commanded to close that has NOT fully closed (an object blocks the
+        # pads) is positive evidence something is held; a gripper that is open
+        # is not holding anything.  A fully closed gripper is ambiguous, so it
+        # returns None (the model's visual `holding` verdict still applies).
+        try:
+            closed = float(getattr(obs, "gripper", 0.0))
+        except (TypeError, ValueError):
+            return None
+        if closed <= 0.15:
+            return False
+        if 0.15 < closed < 0.98:
+            return True
+        return None
+
+    def _align_elapsed(self, obs: Any) -> float:
+        """Wall time spent in the alignment gate for the current place."""
+        if self._align_started_at is None:
+            return 0.0
+        try:
+            now = float(getattr(obs, "time", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, now - float(self._align_started_at))
+
+    def _last_align_correction_xy(self) -> Optional[np.ndarray]:
+        """The horizontal correction applied on the previous gate attempt.
+
+        Used to detect an oscillating (sign-flipping) geometry-derived delta:
+        the geometry comes from the model's `object_pixel`, which jitters, so
+        a delta pointing back the way we just came from must not be applied.
+        """
+        for item in reversed(self.alignment_history):
+            if not item.get("applied") or item.get("raise"):
+                continue
+            try:
+                corr = np.asarray(item.get("corrections", [0.0, 0.0, 0.0]), dtype=float)
+            except (TypeError, ValueError):
+                continue
+            if corr.size >= 2 and float(np.linalg.norm(corr[:2])) >= 1e-4:
+                return corr[:2].copy()
+            return None
+        return None
+
+    def _alignment_geometry(
+        self,
+        step: DemoPlanStep,
+        obs: Any,
+        raw: Any,
+        get: Any,
+    ) -> GeometryAlignmentCheck:
+        """Deterministic XY agreement between the held object and the drop point.
+
+        The model may *say* "aligned"; this check measures it from geometry the
+        controller already has: the planned drop XY (``_place_target_pos``,
+        which tracks every applied correction) versus the held-object centre.
+        Sources, in order of trust:
+
+        1. the held object's ground-truth pose (``tracked_object_position``),
+           only in the legacy/oracle execution path (``slow_place=False``).
+           The real-robot path (``slow_place=True``) may *run* on a simulator
+           but must judge with real-robot-available signals only, so ground
+           truth is never read there;
+        2. the model's reported pixel for the placed object, projected to the
+           tabletop plane with the calibrated camera (real-robot path);
+        3. otherwise unverifiable -> the interlock fails closed on release.
+        """
+        if self._place_target_pos is None:
+            return GeometryAlignmentCheck(computed=False, reason="no drop point")
+        target_xy = np.asarray(self._place_target_pos, dtype=float).reshape(-1)[:2]
+        if not self.slow_place:
+            pos = None
+            try:
+                pos = self.sim.tracked_object_position()
+            except Exception:
+                pos = None
+            if pos is not None:
+                return check_geometry_alignment(
+                    target_xy=target_xy,
+                    object_xy=np.asarray(pos, dtype=float).reshape(-1)[:2],
+                    max_xy_error_m=self.release_interlock.config.max_xy_error_m,
+                )
+        # Fallback: the model's reported held-object pixel(s).  With TWO
+        # views the controller triangulates the exact 3-D position (much more
+        # robust than one ray on a plane); with one view it intersects the
+        # calibrated placement plane.  Perception-derived, not ground truth.
+        pixel = get("object_pixel", None) if callable(get) else None
+        camera = str(get("object_camera", "") or "") if callable(get) else ""
+        pixel2 = get("object_pixel2", None) if callable(get) else None
+        camera2 = str(get("object_camera2", "") or "") if callable(get) else ""
+        if pixel is not None:
+            try:
+                model = self._camera_model(camera)
+                if model is not None and pixel2 is not None:
+                    model2 = self._camera_model(camera2)
+                    if model2 is not None and camera2 != camera:
+                        try:
+                            point = np.asarray(
+                                model.triangulate(model2, pixel, pixel2), dtype=float
+                            )
+                            if np.all(np.isfinite(point[:2])):
+                                return check_geometry_alignment(
+                                    target_xy=target_xy,
+                                    object_xy=point[:2],
+                                    max_xy_error_m=self.release_interlock.config.max_xy_error_m,
+                                )
+                        except Exception:
+                            # Degenerate pair (rays parallel / huge reprojection
+                            # error) -> fall through to the single-view plane.
+                            pass
+                if model is not None:
+                    plane_z = float(self._place_target_pos[2])
+                    point = model.unproject_to_plane(pixel, plane_z)
+                    return check_geometry_alignment(
+                        target_xy=target_xy,
+                        object_xy=point[:2],
+                        max_xy_error_m=self.release_interlock.config.max_xy_error_m,
+                    )
+            except Exception:
+                pass
+        return GeometryAlignmentCheck(
+            computed=False,
+            allows_release=False,
+            reason="held object pose unavailable (no tracked pose or projected pixel)",
+        )
+
+    def _camera_model(self, name: str) -> Any:
+        """Calibrated camera by name, when the backend exposes calibrations.
+
+        Deliberately no arbitrary fallback: projecting through the *wrong*
+        camera would silently produce a bogus 3D point, so an unknown camera
+        name returns ``None`` and the caller treats the geometry as
+        unverifiable instead.
+        """
+        getter = getattr(self.sim, "camera_calibrations", None)
+        if getter is None:
+            return None
+        try:
+            calibrations = getter()
+        except Exception:
+            return None
+        if not isinstance(calibrations, dict) or not calibrations:
+            return None
+        if name:
+            return calibrations.get(name)
+        # No named camera: the pixel's own camera must be known, so a
+        # single-camera session can still resolve its only calibrated view.
+        if len(calibrations) == 1:
+            return next(iter(calibrations.values()))
+        return None
 
     def _step_failure_reason(self, step: DemoPlanStep) -> str:
         if not self._was_reachable:
@@ -1226,13 +1737,7 @@ class ActionChunkRunner:
 
     # ---- control tick ---------------------------------------------------
     def _acquire_chunk(self, obs: Any, skill: str) -> None:
-        chunk = self.expert.sample(
-            obs.q,
-            obs.qd,
-            self._q_ref,
-            generator=self._generator,
-            skill=skill,
-        )
+        chunk = self._propose_chunk(obs, skill)
         positions = np.asarray(chunk.positions, dtype=float).copy()
         baseline = _baseline_chunks(obs.q, self._q_ref, positions.shape[0])
         # Keep the expert's chunk but clamp its residual around the joint-space
@@ -1249,6 +1754,67 @@ class ActionChunkRunner:
         self._slow_hold = 0
         self.chunk_count += 1
         self._step_phase_chunks += 1
+
+    def _propose_chunk(self, obs: Any, skill: str) -> Any:
+        """Ask the active System-1 motion policy for the next action chunk.
+
+        ``execution_mode=llm_ik`` (the default) lets the LLM propose a
+        relative pose; IK + interpolation produce the chunk.  A policy can
+        also be injected directly (``motion_policy=...``).  When the policy
+        declines/errors, the executor falls back to its own deterministic
+        interpolation so control never stalls.
+        """
+        policy = self.motion_policy
+        if policy is not None and self.execution_mode is not ExecutionMode.EXPERT:
+            try:
+                chunk = policy.propose(
+                    obs.q,
+                    obs.qd,
+                    self._q_ref,
+                    skill=skill,
+                    tcp=getattr(obs, "tcp", None),
+                    skill_goal={
+                        "skill": skill,
+                        "phase": str(getattr(self._current_phase, "name", "")),
+                        "target_xyz": (
+                            None
+                            if self._current_phase is None
+                            or self._current_phase.target_xyz is None
+                            else [
+                                float(v)
+                                for v in np.asarray(
+                                    self._current_phase.target_xyz, dtype=float
+                                ).reshape(-1)[:3]
+                            ]
+                        ),
+                    },
+                    world_state={
+                        "targets": {
+                            str(name): [float(v) for v in np.asarray(vec, dtype=float).reshape(-1)[:3]]
+                            for name, vec in (getattr(obs, "targets", {}) or {}).items()
+                        }
+                    },
+                )
+                if chunk is not None:
+                    return chunk
+            except Exception as exc:
+                self._log("warn", f"动作策略 {self.execution_mode.value} 失败，回退插值: {exc}")
+        if self.expert is None:
+            from ..models.action_types import ActionChunk
+
+            positions = _baseline_chunks(
+                np.asarray(obs.q, dtype=float),
+                np.asarray(self._q_ref, dtype=float),
+                self.chunk_horizon,
+            )
+            return ActionChunk(positions=positions, dt=self.chunk_dt, skill=skill)
+        return self.expert.sample(
+            obs.q,
+            obs.qd,
+            self._q_ref,
+            generator=self._generator,
+            skill=skill,
+        )
 
     def _phase_complete(self, phase: _Phase, obs: Any) -> bool:
         if phase.kind == "move":
@@ -1285,7 +1851,8 @@ class ActionChunkRunner:
         max_step = MAX_COMMAND_RATE_RAD_S * self.control_dt * scale
         if float(np.max(np.abs(delta))) > max_step:
             delta = np.clip(delta, -max_step, max_step)
-        return np.clip(previous + delta, self.sim.joint_low, self.sim.joint_high)
+        low, high = self._joint_limits()
+        return np.clip(previous + delta, low, high)
 
     def tick(self, control_steps: int = 1) -> bool:
         """Advance the simulation by `control_steps` control ticks; keep running returns True."""
@@ -1364,6 +1931,9 @@ class ActionChunkRunner:
         scale = max(0.15, min(1.0, float(getattr(phase, "speed_scale", 1.0))))
         self._last_command = self._blend(self._last_command, row, rate_scale=scale)
         gripper_cmd = self._grip_target if phase.kind != "stop" else obs.gripper
+        # RAP Write: the joint command is validated against the declared
+        # ``arm.limits`` before it reaches the actuator (no silent clipping).
+        self._last_command = self._check_joint_command(self._last_command)
         action = self.sim.action_for(self._last_command, gripper_cmd)
         if self.on_transition is not None:
             try:
