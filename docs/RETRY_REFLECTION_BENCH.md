@@ -1,4 +1,4 @@
-# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
+﻿# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
 
 > 2026-12-25。目标：重试次数可配置（默认 50）、失败后让 LLM 反思出
 > `refined_skill`，下一轮带着 skill memory 重试并成功；覆盖全部环境与机械臂，
@@ -126,14 +126,15 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 
 ## 5. 测试与限制
 
-- `tests/test_retry_runner.py`：5 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
-  外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset）。
+- `tests/test_retry_runner.py`：6 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
+  外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset、PROVEN 配方
+  冻结/失败不覆盖/更快成功才替换/不同指令不套用）。
 - `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
   保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **409 项**；最近带覆盖率运行 **407 passed, 2 failed, 40 warnings in 460.68s**
-  （2 failed 为 OpenGL 清理 flake，单独重跑均通过；全仓 79.93%，`agent/retry_runner.py`
-  87%、`agent/orchestrator.py` 85%）。新增 5 项重试单测全通过。
+- 全量收集 **410 项**；最近带覆盖率运行 **408 passed, 2 failed, 40 warnings in 391.35s**
+  （2 failed 为 OpenGL 清理 flake，单独重跑均通过；全仓 79.99%，`agent/retry_runner.py`
+  87%、`agent/orchestrator.py` 86%）。新增 6 项重试单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
   修复旧 `stack_place` 回归（真实多模态默认仍 `llm_ik`）。
 - 完整 11×16×真实 API×50 重试在本机不可行（单 attempt 约 1–2 分钟，176 组合即使 1 次
@@ -181,3 +182,50 @@ replan 后失败；成功轮学到的倾向不会自动带过去。
 （或重新 `uv run llm-robot demo`）才会加载新行为。`tests/test_session_retry.py` 用无网络
 fake controller 验证：失败→自动重试→成功、`reset(keep_memory=True)` 保留 1 条 skill、
 UI 重置后技能仍在、重试用尽后停止（2 项均通过）。
+
+## 7. 为什么“成功后越优化越差”以及收敛/速度优化（2026-12-25 追加）
+
+### 7.1 日志诊断：成功配方被后续失败规则覆盖
+
+用户 `stack` 日志（轮 1–12）里可见：
+
+- 第 3、5、6、12 轮最终 `task_success=True`，其中第 3 轮成功前还经历了 4 次 pick 失败；
+  第 12 轮成功时只用了 2 步 + 2 次对齐检查（`t=10.90s`），比第 3 轮（`t=14.50s`）快；
+- 但第 4、7、8–11 轮又失败，每轮反思继续产出新的 `place/pick/move` 规则；建议在
+  “最多一次 ±1–2cm 修正”“不要修正直接 re-pick”“换 overhead+front / 用高 hover”
+  之间来回变化，且 `skill_refinements` 只有最后 6 条、每轮都会被新规则覆盖/挤掉；
+- 规划 prompt 过去把这些规则写成 “from earlier failures”，而最近的失败轮会不断累积，
+  成功轮规则既没有被保护，也没有“哪套配方成功、成本多少”的记录。于是越重试、失败规则
+  越多，plan 越倾向执行上一轮失败后的临时建议，成功配方被冲掉 → 不收敛。
+
+### 7.2 修复：PROVEN 成功配方 + 速度成本 + 失败不覆盖
+
+在 `DemoController` 内新增（并跨 `reset(keep_memory=True)`、UI “重置环境”保留）：
+
+- `proven_skills`：当前指令下**已验证成功**的技能规则快照（`proven=True`）；
+  `proven_instruction` 把配方限定在同一指令；`proven_review` 只保留该成功轮的 review。
+- `best_success` / `_speed_cost()`：速度成本按字典序比较
+  `(steps, replans + alignment_corrections, simulation_time_s)`，越小越好。
+- `_maybe_promote_success_recipe(verified)`：
+  - `verified=True` 时，取**当前成功轮**产生的规则；若尚无配方或本次成本更小，则设为
+    PROVEN 并更新 `best_success`；若本次成功更慢（更多步骤/修正/仿真时间），**保留原配方**，
+    记录 `本次成功未更快...保留原 PROVEN 配方`；
+  - 任何失败轮（`verified!=True`）只记录探索笔记，**不覆盖** PROVEN 配方。
+- `_plan_memory()`：有 PROVEN 配方且指令一致时，规划只带 PROVEN 规则 + 一条
+  `best_recipe` 速度优化提示 + 成功轮 review；失败轮规则仍写入
+  `skill_refinements`/`skill_memory` 供学习和反思，但**不再进入 prompt**。
+  指令改变时自动不套用旧指令配方。
+- 规划 prompt 的规则标题改为 `Learned skill refinements (PROVEN = verified successful recipe ... reuse it first and try to finish faster; non-PROVEN notes are exploratory)`；
+  `format_skill_refinements` 给规则加 `[PROVEN]` 标签。
+
+预期 UI 日志：
+
+- 成功后：`[learn] PROVEN 最优配方已更新（N 条）：steps=..., replans+align_corrections=..., sim_time=...s；之后优先复用，只有更快的验证成功才替换，失败不会覆盖`；
+- 后续更慢的成功：`[learn] 本次成功未更快...保留原 PROVEN 配方`；
+- 失败/重试：`[learn] 本轮未通过：保留 PROVEN 最优配方，失败探索规则不会覆盖它`。
+
+这样，从日志里的第 3 轮成功开始，后续重试会复用该成功轮的 pick/place 配方；后续若再出现
+第 12 轮那样更快（更少步骤/修正）的成功，才替换 PROVEN；慢的成功不会把更快的配方换掉。
+这仍是启发式收敛：物理滑脱/随机性仍可能导致某次失败，但失败不会再改写最好配方。
+测试：`test_retry_runner.py` 新增 1 项覆盖“首次成功冻结→失败不覆盖→更慢成功不替换→更快成功
+替换→不同指令不套用”；同时验证规划历史不包含失败探索笔记。

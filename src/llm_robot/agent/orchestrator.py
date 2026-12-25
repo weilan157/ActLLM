@@ -153,6 +153,14 @@ class DemoController:
         # collected after every round (success or failure) and injected into
         # later plans/rounds.
         self.skill_refinements: list[dict[str, Any]] = []
+        # Converged "best proven recipe": the frozen set of skill rules from
+        # the fastest verified success for the current instruction.  Failure
+        # exploration must never overwrite it; planning prefers it over the
+        # noisy skill_refinements until a *faster* verified success replaces it.
+        self.proven_skills: list[dict[str, Any]] = []
+        self.proven_instruction = ""
+        self.proven_review: list[dict[str, str]] = []
+        self.best_success: dict[str, Any] = {}
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -370,7 +378,7 @@ class DemoController:
         obs = self.sim.observe(capture_images=True)
         robot_obs = self._robot_observation(obs, capture_images=False)
         calibrations = self.sim.camera_calibrations()
-        refinements = list(self.skill_refinements)
+        plan_history, refinements = self._plan_memory(history)
         # Scene Memory guidance: which camera worked before for a similar
         # task/object.  Passed as a hint only (guidance_only=True) — the LLM
         # still decides how to look; coordinates are never injected.
@@ -394,7 +402,7 @@ class DemoController:
             geometry=self.robot_geometry,
             workspace_min=self.sim.workspace_min,
             workspace_max=self.sim.workspace_max,
-            history=history,
+            history=plan_history,
             skill_refinements=refinements,
         )
 
@@ -641,6 +649,128 @@ class DemoController:
         if record["action"]:
             parts.append(f"改进: {record['action']}")
         self.runner.log("learn", " · ".join(parts))
+
+    def _speed_cost(self) -> tuple[int, int, float]:
+        """Lexicographic speed cost of the round that just completed.
+
+        Fewer steps is best; then fewer replans + alignment corrections; then
+        less simulator wall time.  Lower is faster / more converged.
+        """
+        metrics = self.runner.metrics()
+        steps = int(metrics.get("steps", 0) or 0)
+        alignments = list(getattr(self.runner, "alignment_history", []) or [])
+        corrections = sum(1 for item in alignments if not item.get("aligned"))
+        sim_time = round(float(metrics.get("simulation_time_s", 0.0) or 0.0), 2)
+        return (steps, int(self.replans) + int(corrections), sim_time)
+
+    def _best_recipe_guidance(self) -> dict[str, Any]:
+        if not self.proven_skills:
+            return {}
+        best = dict(self.best_success or {})
+        return {
+            "skill": "best_recipe",
+            "trigger": "a PROVEN verified recipe exists for this exact instruction",
+            "check": (
+                f"best so far: {best.get('steps', '?')} steps, "
+                f"{best.get('replans_plus_align', '?')} replans+align corrections, "
+                f"{best.get('simulation_time_s', '?')}s simulation time"
+            ),
+            "action": (
+                "Reuse the PROVEN rules directly and avoid exploratory deviations; "
+                "only vary when the same task can finish with fewer steps, fewer "
+                "replans/alignment corrections, or less simulation time. A faster "
+                "verified success becomes the new PROVEN recipe; a failure never "
+                "overwrites it."
+            ),
+            "proven": True,
+            "guidance_only": True,
+        }
+
+    def _plan_memory(
+        self, history: list[dict[str, str]]
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        """Pick planning memory: frozen proven recipe first, noisy notes otherwise."""
+        instruction = str(self._instruction or "")
+        if self.proven_skills and self.proven_instruction == instruction:
+            rules = [dict(item, proven=True) for item in self.proven_skills]
+            guidance = self._best_recipe_guidance()
+            if guidance:
+                rules.append(guidance)
+            # Only the successful review is shown, so older failure reflections
+            # cannot talk the model out of the proven recipe.
+            review = list(self.proven_review) if self.proven_review else list(history)
+            return review, rules
+        return list(history), list(self.skill_refinements)
+
+    def _maybe_promote_success_recipe(self, verified: Optional[bool]) -> None:
+        """Freeze a verified success as PROVEN; only a faster success replaces it."""
+        if verified is not True:
+            if self.proven_skills:
+                self.runner.log(
+                    "learn",
+                    "本轮未通过：保留 PROVEN 最优配方，失败探索规则不会覆盖它",
+                )
+            return
+        current_round = int(self.turn_count)
+        rules: list[dict[str, Any]] = []
+        for item in self.skill_refinements:
+            try:
+                round_id = int(item.get("round", -1))
+            except (TypeError, ValueError):
+                round_id = -1
+            if round_id != current_round:
+                continue
+            if not any(str(item.get(k, "")).strip() for k in ("trigger", "check", "action")):
+                continue
+            rules.append(dict(item))
+        if not rules:
+            if self.proven_skills:
+                self.runner.log(
+                    "learn", "本次成功没有新的技能规则；保留原 PROVEN 最优配方"
+                )
+            return
+        cost = self._speed_cost()
+        previous_cost = (
+            tuple(self.best_success.get("cost", ()))
+            if self.best_success
+            else ()
+        )
+        if previous_cost and not (cost < previous_cost):
+            self.runner.log(
+                "learn",
+                (
+                    f"本次成功未更快（steps={cost[0]}, "
+                    f"replans+align={cost[1]}, sim={cost[2]:.2f}s）；"
+                    f"保留原 PROVEN 配方（steps={self.best_success.get('steps')}, "
+                    f"replans+align={self.best_success.get('replans_plus_align')}, "
+                    f"sim={self.best_success.get('simulation_time_s')}s）"
+                ),
+            )
+            return
+        proven = [{**item, "proven": True, "best": True} for item in rules[-5:]]
+        self.proven_skills = proven
+        self.proven_instruction = str(self._instruction or "")
+        self.proven_review = (
+            [dict(item) for item in self.conversation[-2:]]
+            if len(self.conversation) >= 2
+            else []
+        )
+        self.best_success = {
+            "cost": list(cost),
+            "steps": int(cost[0]),
+            "replans_plus_align": int(cost[1]),
+            "simulation_time_s": float(cost[2]),
+            "round": current_round,
+            "rules": len(proven),
+        }
+        self.runner.log(
+            "learn",
+            (
+                f"PROVEN 最优配方已更新（{len(proven)} 条）：steps={cost[0]}, "
+                f"replans+align_corrections={cost[1]}, sim_time={cost[2]:.2f}s；"
+                "之后优先复用，只有更快的验证成功才替换，失败不会覆盖"
+            ),
+        )
 
     @staticmethod
     def _step_failed_for_llm(step: Any, outcome: Any) -> bool:
@@ -1201,6 +1331,9 @@ class DemoController:
                 }
             )
             self._trim_conversation()
+            # Freeze the fastest verified success as the PROVEN recipe; failures
+            # (including this failed reflection) must not overwrite it.
+            self._maybe_promote_success_recipe(verified)
             if lesson or next_time or refined:
                 parts = [f"经验沉淀: {lesson}" if lesson else ""]
                 if next_time:
@@ -1735,9 +1868,13 @@ class DemoController:
                 "skill_memory",
                 "round_history",
                 "conversation",
+                "proven_skills",
+                "proven_review",
+                "best_success",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
             saved["turn_count"] = int(self.turn_count)
+            saved["proven_instruction"] = str(self.proven_instruction)
         self.sim.reset(seed=self.seed if seed is None else seed)
         self.runner.plan = None
         self.runner.completed = False
@@ -1746,6 +1883,10 @@ class DemoController:
         self.feedback_history = []
         self.lessons = []
         self.skill_refinements = []
+        self.proven_skills = []
+        self.proven_instruction = ""
+        self.proven_review = []
+        self.best_success = {}
         self.round_history = []
         self._round_active = False
         self._reflection_done = True

@@ -364,7 +364,7 @@ def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) ->
         action = str(item.get("action", "")).strip()
         if not (trigger or check or action):
             continue
-        parts = [f"[{skill or '?'}]"]
+        parts = [f"[{skill or '?'}]" + (" [PROVEN]" if item.get("proven") else "")]
         if trigger:
             parts.append(f"when: {trigger}")
         if check:
@@ -407,7 +407,8 @@ def build_real_plan_messages(
     refinement_text = format_skill_refinements(skill_refinements)
     if refinement_text:
         trailing = (
-            "Learned skill refinements from earlier failures (apply them when relevant; do not repeat the same mistake):\n"
+            "Learned skill refinements (PROVEN = verified successful recipe for this instruction; "
+            "reuse it first and try to finish faster; non-PROVEN notes are exploratory):\n"
             + refinement_text
             + "\n\n"
             + trailing

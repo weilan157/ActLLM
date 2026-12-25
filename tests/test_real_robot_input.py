@@ -1519,6 +1519,12 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             for call in scripted.calls
         )
         assert any("refined_skill" in item.get("content", "") for item in controller.conversation)
+        # A verified success freezes a PROVEN recipe and records its speed cost.
+        assert controller.proven_skills
+        assert all(item.get("proven") is True for item in controller.proven_skills)
+        assert controller.proven_instruction == "pick the cube and place it at the goal"
+        assert controller.best_success.get("steps", 0) >= 1
+        assert controller.best_success.get("cost")
         # A retry reset must clear the scene/episode but preserve learned rules.
         saved_refinements = [dict(item) for item in controller.skill_refinements]
         saved_lessons = list(controller.lessons)

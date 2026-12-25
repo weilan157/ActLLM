@@ -1,4 +1,4 @@
-# ActLLM 测试分层与运行指南
+﻿# ActLLM 测试分层与运行指南
 
 对齐 `X-Square-Robot/xr-harness` 的测试策略而来（对照记录见
 [../docs/XR_HARNESS_TEST_ALIGNMENT.md](../docs/XR_HARNESS_TEST_ALIGNMENT.md)）。核心原则：
@@ -25,8 +25,8 @@ $env:PYTHONUTF8 = '1'
 | 真实 API（带密钥，缺密钥自动 skip） | `pytest -q tests/test_live_deepseek.py` | `DeepSeekClient.connectivity_check`；真实 DeepSeek `plan → feedback → verify` 三层调用 |
 | 真实入口 e2e（无密钥） | `pytest -q tests/test_cli_e2e.py` | 已安装 `llm-robot.exe`：`--help`、`dataset export/inspect/validate`、损坏数据非零退出、离线 `run` 后独立读报告 |
 | 真实仿真/UI e2e（较慢，~70 s） | `pytest -q tests/test_session_integration.py tests/test_ui_e2e.py tests/test_record_demo_e2e.py` | 干净子进程：worker 线程真实 DexSuite、真实 Qt 窗口按钮→执行→完成、真实 `record-demo` 写出并重读 LeRobot 数据集 |
-| 全量回归 | `pytest -q` | 409 个用例；最近覆盖率全量 **407 passed / 2 failed**（均为 Genesis/OpenGL 清理 flake；两个测试单独重跑通过，见下），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
-| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **79.93%**（12857 statements，2581 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
+| 全量回归 | `pytest -q` | 410 个用例；最近覆盖率全量 **408 passed / 2 failed**（均为 Genesis/OpenGL 清理 flake；两个测试单独重跑通过，见下），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
+| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **79.99%**（12921 statements，2581 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
 | 全环境真机 benchmark | `python benchmarks/real_robot_envs.py --tag final --camera-size 240` | 11 个 DexSuite 单臂环境、真实多模态 DeepSeek；结果含 plan/events/最终目标位置/`sim_task_success`，写 `artifacts/all_envs/<tag>/results.json` |
 | 视觉上下文压缩 A/B | `python benchmarks/visual_context_ab.py` | 真实 DeepSeek VLM QA（original vs Astra 重建）+ reach/pick_place 机器人 A/B；写 `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` |
 | 任务级重试 + 反思技能 | `python benchmarks/retry_matrix_bench.py --envs all --manipulators all --retries 50`（默认 50 次重试；`--compat-only` 只扫描组合兼容性） | 环境×机械臂矩阵；失败→反思→保留 skill memory 的 reset→同一任务重试；写 `artifacts/retry_matrix/.../results.json` |
@@ -37,19 +37,19 @@ $env:PYTHONUTF8 = '1'
 `snapshot`。可单独用 `pytest -m live_api` / `pytest -m "integration and not live_api"` 选择。
 未打标的历史测试（`test_core.py`、`test_deepseek_e2e.py`）保持原样作为完整回归基线。
 
-当前收集 409 项：`unit` **301**、`integration` **6**、`e2e` **4**（`record-demo`
+当前收集 410 项：`unit` **302**、`integration` **6**、`e2e` **4**（`record-demo`
 同时属于 integration/e2e）、`live_api` **3**、`performance` **1**、`snapshot` **2**，
 另有未打标 93 项（含原始 84 项回归）。
 
-**最近一次全量覆盖率运行**（`artifacts/logs/pytest-ui-retry-final2.log`）：
-**407 passed, 2 failed, 40 warnings in 460.68s**，总覆盖 **79.93%**（`agent/retry_runner.py`
-87%、`agent/orchestrator.py` 85%、`core/real_robot.py` 90%、`vision/video_compression.py` 91%、
+**最近一次全量覆盖率运行**（`artifacts/logs/pytest-convergence-final.log`）：
+**408 passed, 2 failed, 40 warnings in 391.35s**，总覆盖 **79.99%**（`agent/retry_runner.py`
+87%、`agent/orchestrator.py` 86%、`core/real_robot.py` 90%、`vision/video_compression.py` 91%、
 `vision/visual_context.py` 97%）。2 个失败均为 Genesis/OpenGL 的
 `glBindFramebuffer` 清理错误（不在断言/逻辑）：`test_failed_step_reports_detailed_process_and_skill_refinement`
 与 `test_llm_raise_then_release_decision_is_executed`；二者单独重跑分别 **1 passed**
 （21.60s / 25.54s），`test_real_robot_input.py` 整文件单独跑 **42 passed**（92.57s）。
-`tests/test_retry_runner.py` 5 项全通过；`tests/test_session_retry.py` 2 项全通过（UI 自动重试
-与“重置环境保留技能”）。桌面上同时运行另一个 UI 时，共享 `C:/quadrants_cache/qdcache`
+`tests/test_retry_runner.py` 6 项全通过（含 PROVEN 配方收敛/速度比较）；`tests/test_session_retry.py`
+2 项全通过（UI 自动重试与“重置环境保留技能”）。桌面上同时运行另一个 UI 时，共享 `C:/quadrants_cache/qdcache`
 会触发 PermissionError；本轮用 `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test` 隔离缓存。
 
 ## 文件说明

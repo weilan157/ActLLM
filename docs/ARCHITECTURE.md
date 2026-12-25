@@ -1,4 +1,4 @@
-# ActLLM 架构说明（模块化重构版）
+﻿# ActLLM 架构说明（模块化重构版）
 
 本文说明 2026-12 重构后的代码分层、线程模型、缓存策略、标准数据格式与兼容边界。
 旧导入路径全部保留为薄门面，现有脚本与 84 个原始测试不需要改动。
@@ -282,12 +282,12 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-当前共收集 **409** 个用例（2026-12-25 拉取最新后：此前 298 项 +
+当前共收集 **410** 个用例（2026-12-25 拉取最新后：此前 298 项 +
 System-1 runtime/safety/action policies/motion policy/depth/RAP 新增 104 项 +
-任务级重试/反思 5 项 + UI 重试/重置 2 项；原 84 项回归全部保留）。
-最近带覆盖率全量 **407 passed, 2 failed in 460.68s**；2 个失败均为 OpenGL 清理
-flake，单独重跑通过（见 [tests/README.md](../tests/README.md)）。总行覆盖 **79.93%**
-（12857 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 85%）。
+任务级重试/反思 6 项 + UI 重试/重置 2 项；原 84 项回归全部保留）。
+最近带覆盖率全量 **408 passed, 2 failed in 391.35s**；2 个失败均为 OpenGL 清理
+flake，单独重跑通过（见 [tests/README.md](../tests/README.md)）。总行覆盖 **79.99%**
+（12921 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 86%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；
