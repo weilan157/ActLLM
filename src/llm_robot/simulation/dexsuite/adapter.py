@@ -8,6 +8,7 @@ of the upstream library.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -38,6 +39,9 @@ class DexSuiteObservation:
     time: float
     env_name: str = ""
     images: dict[str, np.ndarray] = field(default_factory=dict)
+    # Per-camera metric depth maps (metres, float32 HxW); empty when the
+    # backend does not render depth or depth capture was not requested.
+    depth_images: dict[str, np.ndarray] = field(default_factory=dict)
     targets: dict[str, np.ndarray] = field(default_factory=dict)
     target_colors: dict[str, str] = field(default_factory=dict)
     # target name -> True when the target is a real movable rigid body (graspable)
@@ -68,7 +72,7 @@ class DexSuiteSim:
         has_support_surface=True,
         has_held_object_offset=True,
         has_tactile=False,
-        has_depth=False,
+        has_depth=True,
         has_grasp_state=True,
         has_task_success=True,
         notes="DexSuite simulator: full ground-truth object state for validation",
@@ -152,6 +156,18 @@ class DexSuiteSim:
         self._task_success = False
         self._tcp_local = np.zeros(3, dtype=float)
         self.images: dict[str, np.ndarray] = {}
+        # Per-camera metric depth maps (metres, float32 HxW) rendered alongside
+        # the RGB frames.  Empty until capture_images(depth=True) or a depth
+        # renderer is available.
+        self.depth_images: dict[str, np.ndarray] = {}
+        # When True, capture_images() also renders depth maps (costs an extra
+        # camera pass per capture).  Toggled at runtime / by env var.
+        # Depth capture is ON by default (the environment outputs a metric
+        # depth map per camera alongside RGB); set LLM_ROBOT_DEPTH_ENABLED=0 to
+        # disable it for speed.
+        self.depth_enabled = os.environ.get(
+            "LLM_ROBOT_DEPTH_ENABLED", "1"
+        ).strip().lower() in {"1", "true", "yes", "on"}
         self.reset(seed=self._seed)
 
     # ---- setup helpers -------------------------------------------------
@@ -481,10 +497,18 @@ class DexSuiteSim:
         self._tcp_local = self._compute_tcp_local(raw)
         return self._convert(raw)
 
-    def capture_images(self) -> dict[str, np.ndarray]:
-        """Render all configured cameras on demand and cache NumPy frames."""
+    def capture_images(self, *, with_depth: Optional[bool] = None) -> dict[str, np.ndarray]:
+        """Render all configured cameras on demand and cache NumPy frames.
+
+        When ``with_depth`` (or ``self.capture_depth``) is true, the matching
+        metric depth maps (metres, float32 HxW) are rendered too and exposed as
+        ``self.depth_images``.  A camera that cannot render depth is simply
+        omitted (RGB is unaffected).
+        """
         raw = self._render_all()
         images: dict[str, np.ndarray] = {}
+        depth: dict[str, np.ndarray] = {}
+        want_depth = self.depth_enabled if with_depth is None else bool(with_depth)
         for name, entry in raw.items():
             rgb = entry.get("rgb") if isinstance(entry, dict) else entry
             arr = _to_numpy(rgb)
@@ -494,7 +518,46 @@ class DexSuiteSim:
                 arr = np.clip(arr, 0, 255).astype(np.uint8)
             images[str(name)] = arr
         self.images = images
+        if want_depth:
+            depth = self._render_depth()
+        self.depth_images = depth
         return images
+
+    def _render_depth(self) -> dict[str, np.ndarray]:
+        """Render one metric depth map per camera (metres, float32 HxW)."""
+        camera_sys = getattr(self.env, "camera_sys", None)
+        raw_cams = getattr(camera_sys, "_cams", None)
+        if not raw_cams:
+            return {}
+        depth: dict[str, np.ndarray] = {}
+        for name in getattr(self, "camera_names", ()):
+            entry = raw_cams.get(name)
+            cam = entry[0] if isinstance(entry, (tuple, list)) else entry
+            if cam is None or not hasattr(cam, "render"):
+                continue
+            try:
+                out = cam.render(rgb=False, depth=True)
+            except Exception:
+                continue
+            depth_array = None
+            if isinstance(out, tuple) and len(out) >= 2:
+                depth_array = out[1]
+            elif isinstance(out, dict):
+                depth_array = out.get("depth")
+            if depth_array is None:
+                continue
+            arr = _to_numpy(depth_array)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            if arr.ndim != 2:
+                continue
+            depth[str(name)] = np.ascontiguousarray(arr.astype(np.float32))
+        return depth
+
+    def render_depth(self) -> dict[str, np.ndarray]:
+        """Render (and cache) depth maps only, without re-rendering RGB."""
+        self.depth_images = self._render_depth()
+        return self.depth_images
 
     def camera_calibrations(self) -> dict[str, Any]:
         """Return pinhole K and OpenCV-style world-to-camera [R|t] for each RGB camera.
@@ -615,15 +678,20 @@ class DexSuiteSim:
             time=self._time,
             env_name=self.env_name,
             images=dict(self.images),
+            depth_images=dict(self.depth_images),
             targets=targets,
             target_colors=target_colors,
             target_graspable=target_graspable,
             target_sizes=target_sizes,
         )
 
-    def observe(self, capture_images: bool = False) -> DexSuiteObservation:
-        if capture_images:
-            self.capture_images()
+    def observe(
+        self, capture_images: bool = False, capture_depth: Optional[bool] = None
+    ) -> DexSuiteObservation:
+        if capture_images or capture_depth:
+            self.capture_images(with_depth=capture_depth)
+        elif capture_depth is None and self.depth_enabled and not self.depth_images:
+            self.capture_images(with_depth=True)
         return self._convert(self._raw_obs)
 
     def qpos(self) -> np.ndarray:

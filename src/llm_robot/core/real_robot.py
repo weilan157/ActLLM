@@ -241,6 +241,10 @@ class RobotObservation:
     time: float = 0.0
     workspace_min: Optional[np.ndarray] = None
     workspace_max: Optional[np.ndarray] = None
+    # Optional per-camera metric depth maps (metres, float HxW).  A real depth
+    # camera reports HxW float; the simulator renders the same shape.  When
+    # absent the planner falls back to planar unprojection.
+    depth_images: Optional[Mapping[str, np.ndarray]] = None
 
     def __post_init__(self) -> None:
         q_raw = np.asarray(self.q, dtype=float).reshape(-1)
@@ -269,6 +273,16 @@ class RobotObservation:
             images[str(name)] = np.ascontiguousarray(arr)
         if not images:
             raise RealRobotObservationError("RobotObservation needs at least one RGB camera image")
+        depth: dict[str, np.ndarray] = {}
+        for name, frame in dict(self.depth_images or {}).items():
+            arr = np.asarray(frame, dtype=float)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            if arr.ndim != 2:
+                raise RealRobotObservationError(
+                    f"camera {name!r} depth map must be HxW, got shape {arr.shape}"
+                )
+            depth[str(name)] = np.ascontiguousarray(arr.astype(np.float32))
         quat: Optional[np.ndarray] = None
         if self.tcp_quat is not None:
             quat = _as_vec(self.tcp_quat, 4, "tcp_quat")
@@ -284,6 +298,7 @@ class RobotObservation:
             if np.any(hi < lo):
                 raise RealRobotObservationError("workspace_max must not be below workspace_min")
         object.__setattr__(self, "images", images)
+        object.__setattr__(self, "depth_images", depth or None)
         object.__setattr__(self, "q", q)
         object.__setattr__(self, "qd", qd)
         object.__setattr__(self, "tcp", tcp)
@@ -306,6 +321,16 @@ class RobotObservation:
                 for name, frame in self.images.items()
             },
         }
+        if self.depth_images:
+            state["depth_cameras"] = {
+                name: {
+                    "height": int(frame.shape[0]),
+                    "width": int(frame.shape[1]),
+                    "min_m": float(np.nanmin(frame)) if np.isfinite(frame).any() else None,
+                    "max_m": float(np.nanmax(frame)) if np.isfinite(frame).any() else None,
+                }
+                for name, frame in self.depth_images.items()
+            }
         if self.tcp_quat is not None:
             state["tcp_quat_xyzw"] = [float(v) for v in self.tcp_quat]
         if self.workspace_min is not None and self.workspace_max is not None:
