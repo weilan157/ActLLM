@@ -74,6 +74,8 @@ class DemoController:
         llm_client_factory: Optional[Any] = None,
         visual_mode: Optional[str] = None,
         visual_compression_threshold: Optional[float] = None,
+        backend: Optional[Any] = None,
+        max_residual_rad: Optional[float] = None,
     ) -> None:
         self.manipulator = str(manipulator)
         self.gripper = str(gripper)
@@ -125,6 +127,10 @@ class DemoController:
         # Cross-round execution memory: real-observation lessons injected into
         # the multi-turn conversation for later rounds (cleared on reset).
         self.lessons: list[str] = []
+        # LLM-distilled reusable skill rules (trigger -> check -> action):
+        # collected after every round (success or failure) and injected into
+        # later plans/rounds.
+        self.skill_refinements: list[dict[str, Any]] = []
         self.round_history: list[dict[str, Any]] = []
         self.max_lessons = 6
         self._round_active = False
@@ -138,18 +144,35 @@ class DemoController:
         # the object away instead of burning every replan on it.
         self._consecutive_failures = 0
         self._last_targets: dict[str, list[float]] = {}
-        self.sim = DexSuiteSim(
-            env_name=env_name,
-            manipulator=self.manipulator,
-            gripper=self.gripper,
-            seed=self.seed,
-            camera_size=self.camera_size,
-        )
+        # Backend seam: injection of a RobotBackend replaces the DexSuite
+        # simulator entirely (e.g. a ROS 2 hardware adapter or the dummy
+        # hardware-shaped backend used by tests).  The default remains DexSuite.
+        if backend is not None:
+            self.sim = backend
+        else:
+            self.sim = DexSuiteSim(
+                env_name=env_name,
+                manipulator=self.manipulator,
+                gripper=self.gripper,
+                seed=self.seed,
+                camera_size=self.camera_size,
+            )
+        arm_dof = int(getattr(self.sim, "arm_dof", 0) or 0)
         self.expert = expert if expert is not None else None
-        if self.expert is not None and int(getattr(self.expert.config, "joint_dim", -1)) != int(self.sim.arm_dof):
+        if self.expert is not None and int(getattr(self.expert.config, "joint_dim", -1)) != arm_dof:
             self.expert = None
         if self.expert is None:
-            self.expert = load_or_build_demo_expert(self.sim, model_path)
+            if hasattr(self.sim, "capabilities") and not getattr(
+                self.sim.capabilities, "world_state_source", ""
+            ) == "simulator_ground_truth":
+                # Hardware-shaped backend: no DexSuite dynamics to synthesize
+                # training data from, so build a small neutral expert from the
+                # known arm size rather than importing simulation synthesis.
+                from ..models.action_expert import ExpertConfig
+
+                self.expert = FlowActionExpert(ExpertConfig(joint_dim=max(1, arm_dof)))
+            else:
+                self.expert = load_or_build_demo_expert(self.sim, model_path)
         self.planner = DexSuitePlanner(
             llm_settings=llm_settings,
             use_deepseek=use_deepseek,
@@ -179,6 +202,7 @@ class DemoController:
             max_align_corrections=self.max_align_corrections,
             max_align_raises=self.max_align_raises,
             slow_place=bool(self.real_mode_active),
+            max_residual_rad=max_residual_rad,
         )
         self.run: Optional[DemoRun] = None
 
@@ -279,6 +303,7 @@ class DemoController:
             workspace_min=self.sim.workspace_min,
             workspace_max=self.sim.workspace_max,
             history=history,
+            skill_refinements=list(self.skill_refinements),
         )
 
     def _align_check_real(self, step: Any, obs: Any, attempt: int = 1) -> Optional[Any]:
@@ -298,8 +323,11 @@ class DemoController:
             trace=self._real_plan_trace(),
             history=list(self.conversation),
             attempt=int(attempt),
-            max_attempts=self.max_align_corrections + 1,
-            previous_attempts=[dict(item) for item in self.runner.alignment_history[-4:]],
+            # No hardcoded attempt cap: the LLM decides when to stop
+            # correcting/raising and abort.  We still pass the prior attempts
+            # so it can see what was already tried.
+            max_attempts=0,
+            previous_attempts=[dict(item) for item in self.runner.alignment_history[-8:]],
         )
         payload = decision.to_dict() if hasattr(decision, "to_dict") else dict(decision)
         self.feedback_history.append(
@@ -380,6 +408,134 @@ class DemoController:
             lines.append(f"alignment gate #{index}: {status}" + (f" ({reason})" if reason else ""))
         return lines
 
+    def _record_skill_refinement(
+        self, decision: Any, *, source: str = "step"
+    ) -> None:
+        """Store an LLM-distilled skill rule (trigger -> check -> action).
+
+        Rules come from two places: per-step feedback/verify responses
+        (``source="step"``) and the mandatory end-of-round reflection
+        (``source="reflection"``).  The same skill is updated rather than
+        duplicated so one round leaves one authoritative rule per skill.
+        ``decision`` may be a ``FeedbackDecision`` or the ``refined_skill``
+        dict itself.
+        """
+        refinement = (
+            decision
+            if isinstance(decision, dict)
+            else getattr(decision, "skill_refinement", None)
+        )
+        if not isinstance(refinement, dict) or not any(
+            str(v).strip() for v in refinement.values()
+        ):
+            return
+        record = {
+            "round": int(self.turn_count),
+            "step_index": int(self.runner._step_index),
+            "source": source,
+            **{k: str(refinement.get(k, "")).strip() for k in ("skill", "trigger", "check", "action")},
+        }
+        skill = record["skill"]
+        if skill:
+            existing = [
+                item
+                for item in self.skill_refinements
+                if str(item.get("skill", "")) == skill
+                and int(item.get("round", -1)) == int(self.turn_count)
+            ]
+            if existing:
+                # Same skill refined again within this round: keep the latest
+                # (e.g. reflection supersedes the step-level guess).
+                self.skill_refinements = [
+                    item for item in self.skill_refinements if item not in existing
+                ]
+        self.skill_refinements.append(record)
+        self.skill_refinements = self.skill_refinements[-int(self.max_lessons):]
+        parts = [f"精炼技能[{record['skill'] or '?'}]"]
+        if record["trigger"]:
+            parts.append(f"触发: {record['trigger']}")
+        if record["check"]:
+            parts.append(f"检查: {record['check']}")
+        if record["action"]:
+            parts.append(f"改进: {record['action']}")
+        self.runner.log("learn", " · ".join(parts))
+
+    @staticmethod
+    def _step_failed_for_llm(step: Any, outcome: Any) -> bool:
+        """True when this step's execution should be reported to the LLM as a
+        failure with its detailed process."""
+        if bool(getattr(outcome, "success", False)):
+            return False
+        reason = str(getattr(outcome, "reason", "") or "").lower()
+        if reason:
+            return True
+        # A contact skill can end without a motion fault yet still be judged a
+        # failure by the vision supervisor later.
+        return str(getattr(step, "type", "")) in {"pick", "place", "push"}
+
+    def _failure_process(self) -> dict[str, Any]:
+        """Collect the detailed execution process for every failed skill.
+
+        Only robot-observable data is included (phases, times, TCP/gripper
+        values, alignment verdicts, slip/blocked warnings, step reasons); never
+        simulator target coordinates or task-success flags.
+        """
+        alignments = [dict(item) for item in self.runner.alignment_history]
+        phase_history = [
+            dict(item)
+            for item in getattr(self.runner, "phase_history", [])
+        ]
+        warning_events = [
+            dict(event)
+            for event in self.runner.events
+            if str(event.get("kind", "")) in {"warn", "error", "align", "replan"}
+        ]
+        failures: list[dict[str, Any]] = []
+        for step_number, outcome in enumerate(self.runner.step_outcomes):
+            step_type = str(getattr(outcome, "type", ""))
+            success = bool(getattr(outcome, "success", False))
+            reason = str(getattr(outcome, "reason", "") or "")
+            params = dict(getattr(outcome, "params", {}) or {})
+            # Contact skills (pick/place/push) can finish "successfully" from
+            # the motion layer while the physical effect is judged later by the
+            # vision supervisor; they become failures only via an explicit
+            # abort/slip reason or a failed visual confirmation.
+            if success:
+                continue
+            phases = [
+                item
+                for item in phase_history
+                if int(item.get("step_index", -1)) == step_number
+            ]
+            gates = [
+                item
+                for item in alignments
+                if int(item.get("step_index", -1)) == step_number
+            ]
+            warnings = [
+                str(event.get("message", ""))
+                for event in warning_events
+                if step_type and step_type in str(event.get("message", ""))
+            ]
+            failures.append(
+                {
+                    "step_index": step_number,
+                    "step": {"type": step_type, "params": params},
+                    "outcome_reason": reason,
+                    "duration_s": round(float(getattr(outcome, "duration_s", 0.0) or 0.0), 3),
+                    "chunks_used": int(getattr(outcome, "chunks_used", 0) or 0),
+                    "phases": phases,
+                    "alignment_gates": gates,
+                    "warnings": warnings,
+                }
+            )
+        return {
+            "failures": failures,
+            "events": warning_events[-20:],
+            "alignment_history": alignments,
+            "phase_history": phase_history[-40:],
+        }
+
     def _reflect_after_round(self) -> None:
         """Post-round reflection -> compact cross-round memory in the conversation."""
         if self._reflection_done or not self.real_mode_active:
@@ -426,9 +582,17 @@ class DemoController:
                 history=list(self.conversation),
                 summary=summary,
                 alignment_history=alignments,
+                failure_process=self._failure_process() or None,
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
+            refined = reflection.get("refined_skill") or {}
+            if isinstance(refined, dict) and any(
+                str(v).strip() for v in refined.values()
+            ):
+                # End-of-round reflection is the authoritative per-round rule;
+                # replace any same-skill step-level guess recorded earlier.
+                self._record_skill_refinement(refined, source="reflection")
             self.round_history.append(
                 {
                     "round": self.turn_count,
@@ -456,6 +620,7 @@ class DemoController:
                 "lesson": lesson,
                 "next_time": next_time,
                 "skill_tips": reflection.get("skill_tips", {}),
+                "refined_skill": refined if isinstance(refined, dict) else {},
             }
             self.conversation.append(
                 {
@@ -469,14 +634,24 @@ class DemoController:
                     "role": "assistant",
                     "content": "Lesson for future rounds: "
                     + (lesson or "no new lesson")
-                    + (f" Next time: {next_time}" if next_time else ""),
+                    + (f" Next time: {next_time}" if next_time else "")
+                    + (
+                        " Refined skill rule: "
+                        + json.dumps(refined, ensure_ascii=False)
+                        if isinstance(refined, dict) and refined
+                        else ""
+                    ),
                 }
             )
             self._trim_conversation()
-            if lesson or next_time:
+            if lesson or next_time or refined:
                 parts = [f"经验沉淀: {lesson}" if lesson else ""]
                 if next_time:
                     parts.append(f"下次改进: {next_time}")
+                if isinstance(refined, dict) and refined.get("action"):
+                    parts.append(
+                        f"精炼技能[{refined.get('skill') or '?'}]: {refined.get('action')}"
+                    )
                 self.runner.log("learn", " · ".join(part for part in parts if part))
         except Exception as exc:
             self.runner.log("warn", f"经验反思失败: {type(exc).__name__}: {exc}")
@@ -485,6 +660,8 @@ class DemoController:
         self,
         observation: RobotObservation,
         calibrations: dict[str, CameraCalibration],
+        *,
+        failure_process: Optional[dict[str, Any]] = None,
     ) -> Any:
         return self.planner.verify_completion_real(
             self._instruction,
@@ -495,6 +672,7 @@ class DemoController:
             workspace_max=self.sim.workspace_max,
             trace=self._real_plan_trace(),
             history=list(self.conversation),
+            failure_process=failure_process,
         )
 
     def _on_step_finish_real(self, step: Any, outcome: Any, obs: Any) -> Optional[list[Any]]:
@@ -530,9 +708,21 @@ class DemoController:
                 state_line + (" · 规划器给出 stop" + (f"（{note}）" if note else "")),
             )
             return None
+        # Every failed step sends its DETAILED execution process to the LLM.
+        # A failed intermediate step always carries it; the final visual
+        # verification also receives the accumulated process when any skill
+        # aborted, so the model can explain why the goal was not reached.
+        current_process = self._failure_process() or {}
+        failure_process = None
+        if self._step_failed_for_llm(step, outcome) or (
+            bool(is_last) and current_process.get("failures")
+        ):
+            failure_process = current_process or None
         final_check = bool(is_last)
         if final_check:
-            decision = self._final_verify_real(robot_obs, calibrations)
+            decision = self._final_verify_real(
+                robot_obs, calibrations, failure_process=failure_process
+            )
         else:
             remaining = list(plan.steps[self.runner._step_index:])
             decision = self.planner.decide_from_feedback_real(
@@ -548,6 +738,7 @@ class DemoController:
                 trace=self._real_plan_trace(),
                 remaining_steps=remaining,
                 history=list(self.conversation),
+                failure_process=failure_process,
             )
         if final_check:
             self.runner.verified_success = bool(decision.success)
@@ -556,6 +747,7 @@ class DemoController:
             if "step" in item and "supervisor_decision" not in item:
                 item["supervisor_decision"] = decision.to_dict()
                 break
+        self._record_skill_refinement(decision)
         self.conversation.append({"role": "user", "content": f"State feedback: {state_line}"})
         self.conversation.append(
             {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
@@ -604,8 +796,14 @@ class DemoController:
 
     def _state_snapshot(self, obs: Any) -> dict[str, Any]:
         """NumPy-friendly observation summary fed back to the planner."""
+        caps = getattr(self.sim, "capabilities", None)
+        has_gt = bool(getattr(caps, "has_object_ground_truth", True)) if caps is not None else True
         try:
-            held = self.sim.held_object_offset() is not None
+            held = (
+                self.sim.held_object_offset() is not None
+                if hasattr(self.sim, "held_object_offset") and has_gt
+                else False
+            )
         except Exception:
             held = False
         return {
@@ -614,7 +812,7 @@ class DemoController:
             "gripper": round(float(obs.gripper), 3),
             "targets": {
                 name: [round(float(x), 4) for x in np.asarray(vec, dtype=float).reshape(-1)[:3]]
-                for name, vec in (obs.targets or {}).items()
+                for name, vec in (getattr(obs, "targets", {}) or {}).items()
             },
             "target_graspable": dict(getattr(obs, "target_graspable", {}) or {}),
             "target_sizes": {
@@ -623,9 +821,13 @@ class DemoController:
             },
             "objects": [
                 [round(float(x), 4) for x in pos[:3]]
-                for pos in self.sim.movable_object_positions()
+                for pos in (
+                    self.sim.movable_object_positions()
+                    if hasattr(self.sim, "movable_object_positions") and has_gt
+                    else []
+                )
             ],
-            "task_success": bool(self.sim.task_success),
+            "task_success": bool(getattr(self.sim, "task_success", False)),
             "held": held,
         }
 
@@ -753,7 +955,7 @@ class DemoController:
                 tcp=obs.tcp,
                 workspace_min=self.sim.workspace_min,
                 workspace_max=self.sim.workspace_max,
-                targets=obs.targets,
+                targets=getattr(obs, "targets", {}) or {},
                 target_colors=getattr(obs, "target_colors", None),
                 target_graspable=getattr(obs, "target_graspable", None),
                 objects=snapshot["objects"],
@@ -839,7 +1041,7 @@ class DemoController:
             tcp=obs.tcp,
             workspace_min=self.sim.workspace_min,
             workspace_max=self.sim.workspace_max,
-            targets=obs.targets,
+            targets=getattr(obs, "targets", {}) or {},
             target_colors=getattr(obs, "target_colors", None),
             target_graspable=getattr(obs, "target_graspable", None),
             target_sizes=getattr(obs, "target_sizes", None),
@@ -875,6 +1077,7 @@ class DemoController:
         self.replans = 0
         self.feedback_history = []
         self.lessons = []
+        self.skill_refinements = []
         self.round_history = []
         self._round_active = False
         self._reflection_done = True
@@ -907,5 +1110,5 @@ class DemoController:
             "gripper": float(obs.gripper),
             "time": float(obs.time),
             "task_success": bool(self.sim.task_success),
-            "targets": {name: np.asarray(value, dtype=float).reshape(-1)[:3].tolist() for name, value in obs.targets.items() if np.asarray(value).size >= 3},
+            "targets": {name: np.asarray(value, dtype=float).reshape(-1)[:3].tolist() for name, value in (getattr(obs, "targets", {}) or {}).items() if np.asarray(value).size >= 3},
         }

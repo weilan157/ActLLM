@@ -272,37 +272,57 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   wrist/front/overhead + TCP/gripper）→ 未对齐则水平慢速微调 → 复看 → 确认后
   `pre_descend`（到 1.2cm 上方）→ `descend`（0.35× 慢速、多路点）→ `settle` 0.35s →
   `open` 0.35s → `release_settle` 0.45s → `retreat`。
-- 对齐门输出 `{aligned, corrections:{dx,dy,dz}, reason, confidence, evidence}`。
-  **只做水平对齐**：`dz` 强制 0（悬停间隙是设计值，垂直由慢降负责），避免 VLM 把正常
-  悬停当成“要往下压”。修正限幅 ±0.05m，默认最多 2 次
-  （`LLM_ROBOT_MAX_ALIGN_CORRECTIONS=2`）；仍不确认或目标被遮挡时，自动把悬停抬高
-  4cm 复看（`LLM_ROBOT_MAX_ALIGN_RAISES=2`）。若最终仍未确认或夹爪已全闭（closedness
-  ≥0.90，物体滑脱）→ **abort 且不打开夹爪**，由反馈/最终校验用新图重规划。
-- 对齐未通过且模型给零修正时，`check_alignment_real` 自动再问一次并明确要求数字修正；
-  API/解析失败一律 fail-closed（不释放）。
+- **决策全部由 LLM 完成**：执行器不再用任何 closedness 阈值或重试次数上限做判断，只把
+  观测（TCP、gripper closedness、历史对齐记录）交给模型并原样执行它返回的
+  `action`（`release` / `correct` / `raise` / `abort`）、`holding`、`corrections`、
+  `raise_dz`。
+  - `release`：模型确认对齐 → 慢速下降 + 松开；`correct`：按 `corrections`（±0.05m 物理
+    限幅，仅水平 dz=0）慢速微调后再问；`raise`：按 `raise_dz`（默认 4cm）抬升悬停复看；
+    `abort`：保持夹爪闭合、不释放、回到重规划。
+  - 没有 `LLM_ROBOT_MAX_ALIGN_CORRECTIONS/RAISES` 试探上限（这两个环境变量仅保留兼容，
+    不再参与判断）；是否继续微调/抬升/中止由 LLM 自行决定（prompt 给出历史 attempts 让
+    它避免来回反向修正）。
+  - 模型返回 `holding=false`（图像显示夹爪空手）时 `abort`，执行器不会开爪；API/解析失败
+    仍 fail-closed（不释放），但这不是规则判断而是安全兜底。
+- 对齐门输出 `{aligned, action, holding, corrections:{dx,dy,dz}, raise_dz, reason,
+  confidence, evidence}`；`parse_real_align_response` 解析并忽略 `aligned=true` 却
+  `action=abort` 的矛盾（改为不释放）。
+- 对齐未通过且模型既无 action 也无修正时，`check_alignment_real` 自动再问一次要求它
+  明确给出一个 action；不会替模型编造动作。
 - `AlignmentDecision`/`parse_real_align_response`、`check_alignment_real`、
   `REAL_ALIGN_SUFFIX`/`build_real_align_messages` 为新增契约。
 - 真实模式抓取深度用 `REAL_GRASP_DEPTH_OFFSET=-0.012`（比 legacy -0.010 深 2mm），
-  以降低慢速对齐时滑脱；**legacy/offline/oracle 仍用原快速 place 阶段与 -0.010**，
-  `_phase_plan(..., slow_place=True)` 才启用慢对齐与守卫，旧回归不改变行为。
+  **legacy/offline/oracle 仍用原快速 place 阶段与 -0.010**，
+  `_phase_plan(..., slow_place=True)` 才启用慢对齐，旧回归不改变行为。
 
-### 7.2 每一步确认与空抓守卫
+### 7.2 每一步确认（LLM 判定）
 
 - 每个技能结束仍由 `decide_from_feedback_real` / `verify_completion_real` 用新图确认；
-  trace 现在附带每条对齐门记录（attempt、是否 aligned、修正量、tcp、是否 applied、
+  trace 附带每条对齐门记录（action、是否 aligned、修正量、tcp、是否 applied、
   `object STILL HELD, NOT released`）。若对齐门 abort，prompt 明确禁止开爪/重抓，
   只能给新的 place（offset/pixel）或保持夹持的相对移动。
-- 真实模式守卫：place 前夹爪 closedness≥0.90 → 跳过释放并重规划；对齐门/慢降中
-  closedness≥0.90 → 判滑脱，**保持闭合不释放**，反馈重规划。
+- 真实模式下 pick/place/push 的运动层结果**不被当作成功/失败**（`reported_success=
+  None`），是否夹住/滑脱/放好由 LLM 从图像+状态判断；执行器对 closedness 接近 1.0 只记
+  `[warn]` 观测事件，不硬编码判滑脱。
 - 仍无成真值：`sim.task_success` 不进 LLM；最终视觉 verdict 仍是 VLM 判断，不是传感器真值。
 
-### 7.3 多轮经验记忆
+### 7.3 多轮经验记忆（每轮必反思 + 提炼 skill）
 
-- 每轮结束 `DexSuitePlanner.reflect_real` 基于新图 + 执行 trace + 对齐记录 + 每技能
-  视觉确认统计，返回 `{outcome, lesson, next_time, skill_tips}`；写入
-  `controller.lessons` / `round_history`，并作为 `Session review of the previous round...`
-  + `Lesson...` 消息追加到多轮 `conversation`。下一轮 plan/feedback/verify/align 的
-  history 自动携带这些经验；界面日志显示 `[learn] 经验沉淀: ...`。
+- **每次规划任务结束（成功、失败、stop、abort 都算）** 必定调用一次
+  `DexSuitePlanner.reflect_real`：基于最新图像 + 执行 trace + 对齐门记录 + 每技能视觉确认
+  统计 + （失败时的）DETAILED EXECUTION PROCESS，返回
+  `{outcome, lesson, next_time, skill_tips, refined_skill}`。`refined_skill` 是
+  `{skill, trigger, check, action}` 形式的可复用规则，提示词明确要求**每一轮都必须产出**
+  （成功轮次也要提炼“下次照做”的经验）。
+- 失败时先由步骤反馈/最终校验把完整过程（每技能结论与原因、每个 phase 的起止时间/TCP/
+  夹爪、对齐门每次判定与修正、滑脱/闭锁告警）交给 LLM（`DETAILED EXECUTION PROCESS`），
+  feedback/verify 响应也可带步骤级 `skill_refinement`。
+- 提炼结果写入 `controller.skill_refinements`（跨轮保留，上限 `max_lessons`）、
+  `round_history` 与 `lessons`，并以 `Session review of the previous round...`
+  + `Lesson...`（含 `Refined skill rule`）追加到多轮 `conversation`；
+  `build_real_plan_messages(..., skill_refinements=...)` 把已有规则渲染进下一次规划的
+  `Learned skill refinements` 段，实现**下次改进**。界面日志显示
+  `[learn] 精炼技能[...]` / `[learn] 经验沉淀: ...`。
 - 统计来自 `_supervisor_stats`（按技能记录视觉确认次数），不读取仿真 `task_success`。
 
 ### 7.4 真实多模态复测（2026-12-25）

@@ -61,7 +61,7 @@ Rules:
 7. The latest state (q, qd, gripper, TCP, time) and all current images are given each turn; base decisions on the latest observation, not on stale assumptions.
 8. Lifting: first pick the object, then use move with the raised target marker's two-view pixels (or a relative dz) while the gripper stays closed. Do not open/release a lifted object.
 9. Multi-object/stacking: plan only the NEXT pick + place pair in this response (e.g. first 'pick blue -> place on red', or 'pick apple -> place in bowl'). Do NOT chain a later pair whose pixel target will move when the first object is moved/staked: after this pair finishes you receive fresh images and the final verifier gives you the next pair. To stack, pick the upper cube and place it at the target cube's pixel (its top centre); the executor releases at supported height. For a bowl/rack/mat, choose the container's interior centre pixel from the view where the whole container is visible.
-10. A fully closed gripper (~1.00) whose fingers meet empty air in the wrist image is an EMPTY grasp, not success. A solid object usually stalls the gripper below ~0.9. Never claim a pick succeeded just because the arm descended and closed; inspect the wrist image and gripper value. If it looks empty, retry a different pixel/approach.
+10. Judge whether the object is actually held from the images + raw gripper closedness together — there is no fixed closedness threshold that decides success. An empty gripper whose fingers meet air (and an object visible on the table, not between the pads) is an EMPTY grasp, not success. Never claim a pick succeeded just because the arm descended and closed; if the images look empty, retry a different pixel/approach.
 11. For wide objects such as a frying pan, aim at a visible rim/handle where the parallel fingers can actually close, not the geometric centre if that is empty space. For a push, the gripper pushes with a closed hand and the object must remain on the tabletop.
 12. Session review messages from earlier rounds (logged as [learn]) are real-observation lessons about what worked and what to change. Read them and adjust pick/place order, camera choice, offset, or verification strategy in later rounds instead of repeating the same failing recipe."""
 
@@ -71,18 +71,20 @@ You are now judging the MOST RECENT SKILL only and deciding what to do next.
 You receive fresh camera images and robot state after that skill. There is no simulator success flag for grasping/placing: the robot can only report whether a motion/tool command finished (and any hard execution fault such as an unreachable target). For pick/place, judge from the images whether the object is actually held/placed; do not trust a "completed" command alone.
 
 Decide whether the just-finished skill achieved its intended physical effect:
-- pick: the named object is securely held by the closed gripper (check wrist/front images and gripper state). A fully closed gripper (~1.00) with nothing between the fingers is an EMPTY grasp = failure; a held solid object usually stalls the gripper below ~0.9. Never accept a pick just because the arm moved down and closed.
+- pick: the named object is securely held by the closed gripper (check wrist/front images and gripper state). Decide from the images whether the object is actually between the fingers; there is no fixed closedness cutoff. An empty gripper with nothing between the fingers is an EMPTY grasp = failure. Never accept a pick just because the arm moved down and closed.
 - place: the held object was released at the intended target (or requested horizontal offset), is resting stably, and the gripper is clear.
 - move/home: the TCP/joints reached the commanded pose (use the measured TCP/q and any hard fault report).
 - push: the object has actually moved to the goal region while remaining on the tabletop, and the gripper is clear; a static object or a lifted object is failure.
 - grip/wait/stop: the requested gripper/wait/stop state was reached.
 
 Reply with a single JSON object:
-- If this skill succeeded: {"success": true, "reason": "<short visual/state reason>", "steps": []}. The controller will then execute any remaining planned steps listed below; do NOT repeat them.
-- If this skill failed: {"success": false, "reason": "<what is wrong, based on the images/state>", "steps": [<at most 3 corrective skills>]}. These corrective steps run before the remaining planned steps.
+- If this skill succeeded: {"success": true, "reason": "<short visual/state reason>", "steps": [], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<condition to recognise next time>", "check": "<what to inspect>", "action": "<what worked, in one sentence>"}}. The controller will then execute any remaining planned steps listed below; do NOT repeat them. A success is also learning: record what worked so the next plan repeats it.
+- If this skill failed: {"success": false, "reason": "<what is wrong, based on the images/state>", "steps": [<at most 3 corrective skills>], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<failure signature>", "check": "<what to inspect>", "action": "<one-sentence change>"}}.
+When the recent skill failed, the user message also contains a DETAILED EXECUTION PROCESS section (per-skill outcomes, every executed phase with durations/TCP/gripper, alignment-gate verdicts, observed events). Use that whole process, not just the last line, to pick the corrective steps AND fill skill_refinement: distil the failure into one reusable trigger/check/action rule so the same mistake is not repeated. If the same skill already failed twice, do not repeat it; change the approach or stop. Every feedback reply (success or failure) should carry one distilled skill_refinement rule; the end-of-round reflection will confirm or replace it.
 Corrective steps use the same schema as planning. Pick/place corrections must use camera+pixel from the CURRENT images. For small position corrections prefer a relative move (dx/dy/dz in metres). If the object was pushed away, dropped, or the same step already failed twice, do not repeat the identical skill; retry only if the images show a viable correction, otherwise reply success=false with steps=[] and explain.
 A place is judged from the final images: the held object should rest at the intended target (or at the requested horizontal offset beside it). A low object resting on the table is expected; a marker/pad is not a graspable object.
 If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Either send a corrective place (offset/pixel) or a small relative move while holding, so it can be aligned and released.
+Judge from the CURRENT IMAGES (wrist/front/overhead) whether the object is still held: you must see it between the finger pads. If the images show the object on the table and an empty gripper, it DROPPED — do NOT repeat the same place; issue a fresh pick for the dropped object first, then a re-grounded place. The raw closedness/state is given only as context; you own the judgement.
 Do not decide whether the whole user instruction is complete here; a separate final verification handles that after the plan ends.
 For a push, judge the OBJECT CENTRE against the goal marker centre on the front/overhead view: a cube beside or only partly overlapping the marker is NOT a completed push; propose a corrective push. For multi-object/stacking tasks, if the current pair succeeded but more objects remain, reply success=true here; the final verifier will ask for the next pair with fresh images."""
 
@@ -91,9 +93,9 @@ REAL_VERIFY_SUFFIX = """
 You are now doing the FINAL verification of the finished task, using the latest camera images and robot state. There is no simulator task-success flag and no object coordinate list. Judge from what is actually visible in the images and from the robot state. Use the executed steps below only as context, not as proof.
 
 Reply with a single JSON object:
-- {"aligned": true, "reason": "<short reason>", "steps": []} when the goal in the instruction is visibly satisfied.
-- {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>]} when it is not; use an empty list when this robot cannot fulfil the instruction.
-Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why.
+- {"aligned": true, "reason": "<short reason>", "steps": [], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<condition to recognise next time>", "check": "<what to inspect>", "action": "<what worked, in one sentence>"}} when the goal in the instruction is visibly satisfied.
+- {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<failure signature>", "check": "<what to inspect>", "action": "<one-sentence change>"}} when it is not; use an empty list when this robot cannot fulfil the instruction.
+Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why. Even when the final verdict is aligned=true, distil one reusable skill_refinement rule from what succeeded (or from any failed step you can see in the detailed execution process).
 If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Corrective steps must be a new place (with offset/pixel) or a small relative move while holding.
 For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible."""
 
@@ -109,13 +111,20 @@ What "aligned" means:
 - Container / mat / tray / bowl: the held object is over the intended landing area and clear of the rim so it will fall inside, not bounce off an edge.
 
 Reply with ONLY this JSON object:
-{"aligned": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>"}
+{"aligned": true|false, "action": "release"|"correct"|"raise"|"abort", "holding": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "raise_dz": <m>, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>"}
+
+The controller executes your decision verbatim and has NO rules of its own here: it does not compare closedness to any threshold and does not cap the number of attempts. YOU decide every step:
+- "action": "release" means you confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies your dx/dy slowly at low speed and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
+- "holding": your visual judgement whether the object is still between the fingers right now. If the wrist/front views show an empty gripper (fingers meeting air, object on the table), answer holding=false with action="abort" — the controller will NOT release.
+- `raise_dz` is only used for action="raise"; choose the smallest lift that gives a clearer view (0.02–0.10 m).
+- No attempt cap exists: you can correct/raise as many times as you judge useful, but stop (action="abort") if the images show no progress or the object slipped.
 
 Rules:
 1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Clamp to ±0.05 m per axis. Use 0,0 for x/y (and dz=0) when aligned.
 2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; any vertical request is ignored because the slow descent handles height. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies it slowly and calls you again at the new hover pose). Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
+2b. If the target top/edges are occluded by the held object, the gripper, or the arm: do NOT answer zero corrections and do NOT say "cannot measure". Use action="raise" (or a small HORIZONTAL view-change move, e.g. dx or dy of 0.02–0.04 m) so the robot moves to a pose where the target becomes visible, then re-check.
 3. Do not rubber-stamp: if the target or edge is occluded/uncertain, return aligned=false with confidence below 0.6 and explain what is missing. It is better to request a correction than to release misaligned.
-4. When aligned, return aligned=true with zero corrections (or small residual values below 2 mm). The slow descent and release run only after that.
+4. When aligned, return aligned=true, action="release", zero corrections. The slow descent and release run only after that.
 """
 
 
@@ -124,8 +133,14 @@ REAL_REFLECT_SUFFIX = """
 You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
 
 Return ONLY this JSON object:
-{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}}
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}}
 
+EVERY round must be reflected on and MUST produce one refined_skill rule (a reusable trigger -> check -> action) so the next plan improves. It is REQUIRED even when the round succeeded:
+- If the round SUCCEEDED, distil what made it work (e.g. "wrist view centred the cube; the 5 cm offset gave flush edges; the hover alignment passed on the first check") into a rule to repeat and keep.
+- If the round FAILED, you are given the DETAILED execution process of every failure below: per-skill outcomes and reasons, every phase that ran (carry, alignment gate, align_correct, align_raise, pre_descend, descend, settle, open, release_settle, retreat, close, lift...) with TCP/gripper values and durations, the alignment-gate verdicts, and any observed warnings. Read the ENTIRE process and the images, find the root cause, and COMPACT it into one refined_skill entry: a reusable trigger -> check -> action rule the planner can apply next time instead of repeating the same failing skill verbatim.
+- Do NOT restate the raw log; distil it into the single most useful actionable change (e.g. "after carry, the held cube was occluded at hover and the raised view did not reveal the target -> next time inspect from the overhead view before placing", or "the wrist image showed the cube slipping out while aligning -> next time re-pick before placing").
+- If the same skill failed more than once in the round, state explicitly that repeating it is useless and what must change first.
+- skill_tips must stay short (<120 chars per key).
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state."""
 
 
@@ -188,6 +203,95 @@ def _normalize_history(history: Optional[Sequence[dict[str, Any]]]) -> list[dict
     return out
 
 
+def format_failure_process(process: Optional[Sequence[dict[str, Any]]] | dict[str, Any]) -> str:
+    """Render a detailed execution-process record into compact prompt lines.
+
+    The record is produced by the controller/executor on failure and contains
+    only robot-observable data: per-skill outcomes, per-phase timing/TCP/gripper
+    traces, alignment-gate verdicts and observed warning events.  No simulator
+    ground-truth target positions are included.
+    """
+    if not process:
+        return ""
+    items: list[dict[str, Any]]
+    if isinstance(process, dict):
+        raw_items = process.get("failures") or process.get("items") or []
+        items = [item for item in raw_items if isinstance(item, dict)]
+        events = [item for item in (process.get("events") or []) if isinstance(item, dict)]
+    else:
+        items = [item for item in process if isinstance(item, dict)]
+        events = []
+    lines: list[str] = []
+    for index, item in enumerate(items, 1):
+        lines.append(f"## Failure #{index}")
+        if item.get("step") is not None:
+            lines.append("- step: " + json.dumps(item.get("step"), ensure_ascii=False))
+        if item.get("outcome_reason"):
+            lines.append(f"- outcome: {item.get('outcome_reason')}")
+        if item.get("hard_reason"):
+            lines.append(f"- fault: {item.get('hard_reason')}")
+        phases = [p for p in (item.get("phases") or []) if isinstance(p, dict)]
+        if phases:
+            lines.append("- phases executed (name | duration | TCP start->end | gripper start->end | outcome):")
+            for phase in phases:
+                dur = ""
+                if phase.get("t_end") is not None and phase.get("t_start") is not None:
+                    try:
+                        dur = f"{float(phase['t_end']) - float(phase['t_start']):.2f}s"
+                    except (TypeError, ValueError):
+                        dur = ""
+                lines.append(
+                    "  - "
+                    + f"{phase.get('phase', '?')} | {dur or 'n/a'} | "
+                    + f"{phase.get('tcp_start')} -> {phase.get('tcp_end')} | "
+                    + f"{phase.get('gripper_start')} -> {phase.get('gripper_end')} | "
+                    + f"{phase.get('status', '')}"
+                    + (f" | {phase.get('note')}" if phase.get("note") else "")
+                )
+        gates = [g for g in (item.get("alignment_gates") or []) if isinstance(g, dict)]
+        if gates:
+            lines.append("- alignment gates (attempt | aligned | corrections | applied | reason):")
+            for gate in gates:
+                lines.append(
+                    "  - #"
+                    + f"{gate.get('attempt', '?')} | aligned={gate.get('aligned')} | "
+                    + f"corr={gate.get('corrections')} | applied={gate.get('applied')}"
+                    + (f" | raise={gate.get('raise')}" if gate.get("raise") else "")
+                    + (f" | {gate.get('reason')}" if gate.get("reason") else "")
+                )
+        warnings = item.get("warnings") or []
+        for warning in warnings:
+            lines.append(f"- warning: {warning}")
+    if events:
+        lines.append("- controller events around the failure:")
+        for event in events[-12:]:
+            lines.append(f"  - t={event.get('t')} [{event.get('kind')}] {event.get('message')}")
+    return "\n".join(lines)
+
+
+def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) -> str:
+    """Render stored LLM-distilled skill rules (trigger -> check -> action)."""
+    lines: list[str] = []
+    for item in (refinements or [])[-6:]:
+        if not isinstance(item, dict):
+            continue
+        skill = str(item.get("skill", "")).strip()
+        trigger = str(item.get("trigger", "")).strip()
+        check = str(item.get("check", "")).strip()
+        action = str(item.get("action", "")).strip()
+        if not (trigger or check or action):
+            continue
+        parts = [f"[{skill or '?'}]"]
+        if trigger:
+            parts.append(f"when: {trigger}")
+        if check:
+            parts.append(f"check: {check}")
+        if action:
+            parts.append(f"do: {action}")
+        lines.append("- " + " | ".join(parts))
+    return "\n".join(lines)
+
+
 def _user_parts(
     observation: RobotObservation,
     *,
@@ -210,11 +314,21 @@ def build_real_plan_messages(
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
     history: Optional[Sequence[dict[str, Any]]] = None,
+    skill_refinements: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
     messages.extend(_normalize_history(history))
+    trailing = f"Instruction: {instruction}"
+    refinement_text = format_skill_refinements(skill_refinements)
+    if refinement_text:
+        trailing = (
+            "Learned skill refinements from earlier failures (apply them when relevant; do not repeat the same mistake):\n"
+            + refinement_text
+            + "\n\n"
+            + trailing
+        )
     messages.append(
         {
             "role": "user",
@@ -224,7 +338,7 @@ def build_real_plan_messages(
                     "The attached images are the current camera views. Use them for all "
                     "object/target locations; do not assume any hidden coordinates."
                 ),
-                trailing_text=f"Instruction: {instruction}",
+                trailing_text=trailing,
             ),
         }
     )
@@ -243,6 +357,7 @@ def build_real_feedback_messages(
     trace: Optional[Sequence[str]] = None,
     remaining_steps: Optional[Sequence[Any]] = None,
     history: Optional[Sequence[dict[str, Any]]] = None,
+    failure_process: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Build fresh-image feedback messages; no oracle success/targets are included."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -270,6 +385,10 @@ def build_real_feedback_messages(
     if trace:
         lines.append("Executed skills so far:")
         lines.extend(f"- {item}" for item in trace)
+    failure_text = format_failure_process(failure_process)
+    if failure_text:
+        lines.append("DETAILED EXECUTION PROCESS of the failed skill(s) (use the whole process to find the root cause):")
+        lines.append(failure_text)
     remaining = [
         {"type": getattr(item, "type", ""), "params": dict(getattr(item, "params", {}) or {})}
         for item in (remaining_steps or [])
@@ -305,6 +424,7 @@ def build_real_verify_messages(
     workspace_max: np.ndarray,
     trace: Optional[Sequence[str]] = None,
     history: Optional[Sequence[dict[str, Any]]] = None,
+    failure_process: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Build final verification messages from fresh images + real state only."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -314,6 +434,10 @@ def build_real_verify_messages(
     messages.extend(_normalize_history(history))
     lines = ["Executed skills (context only; not proof of success):"]
     lines.extend(f"- {item}" for item in (trace or []))
+    failure_text = format_failure_process(failure_process)
+    if failure_text:
+        lines.append("DETAILED EXECUTION PROCESS of the failed skill(s) in this round:")
+        lines.append(failure_text)
     lines.append("")
     lines.append("Inspect the CURRENT images and robot state, then verify the instruction.")
     lines.append(f"Instruction: {instruction}")
@@ -340,10 +464,16 @@ def build_real_align_messages(
     trace: Optional[Sequence[str]] = None,
     history: Optional[Sequence[dict[str, Any]]] = None,
     attempt: int = 1,
-    max_attempts: int = 3,
+    max_attempts: int = 0,
     previous_attempts: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
-    """Build the pre-release visual alignment-gate messages (current hover views)."""
+    """Build the pre-release visual alignment-gate messages (current hover views).
+
+    ``max_attempts`` is kept for signature compatibility only; the controller
+    imposes no numeric attempt limit — the LLM decides to release, correct,
+    raise or abort.  ``previous_attempts`` is the full record of what was
+    already tried so the model can avoid oscillating corrections.
+    """
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_ALIGN_SUFFIX}
@@ -360,17 +490,19 @@ def build_real_align_messages(
             ensure_ascii=False,
         )
     )
-    lines.append(f"Alignment attempt: {int(attempt)} of {int(max_attempts)}.")
+    lines.append(f"Alignment attempt: {int(attempt)} (you decide the next action; no attempt cap).")
     if previous_attempts:
-        lines.append("Previous alignment decisions (corrections already applied):")
-        for item in previous_attempts[-4:]:
+        lines.append("Previous alignment decisions (corrections already applied — do not blindly repeat an opposite correction):")
+        for item in previous_attempts[-8:]:
             lines.append(
                 "- "
                 + json.dumps(
                     {
+                        "action": item.get("action", ""),
                         "aligned": item.get("aligned"),
                         "corrections_applied": item.get("corrections"),
                         "applied": item.get("applied"),
+                        "raise": item.get("raise", False),
                         "reason": item.get("reason", ""),
                     },
                     ensure_ascii=False,
@@ -381,8 +513,8 @@ def build_real_align_messages(
         lines.extend(f"- {item}" for item in trace)
     lines.append("")
     lines.append(
-        "Inspect the CURRENT wrist/front/overhead views at this hover pose. Decide whether the held "
-        "object is horizontally aligned (centre/edges) for the requested stacking/beside/container placement. "
+        "Inspect the CURRENT wrist/front/overhead views at this hover pose and decide the next action "
+        "(release / correct / raise / abort) plus whether the object is still held. "
         "A visible vertical gap is expected at this hover; do not ask to lower it. Return the JSON now."
     )
     lines.append(f"Instruction: {instruction}")
@@ -393,7 +525,7 @@ def build_real_align_messages(
                 obs,
                 leading_text=(
                     "The attached images are the CURRENT views at the pre-release hover pose. "
-                    "The gripper is still closed and holding the object."
+                    "The gripper is still closed. Check the images to judge whether the object is still held."
                 ),
                 trailing_text="\n".join(lines),
             ),
@@ -412,6 +544,7 @@ def build_real_reflect_messages(
     history: Optional[Sequence[dict[str, Any]]] = None,
     summary: str = "",
     alignment_history: Optional[Sequence[dict[str, Any]]] = None,
+    failure_process: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -425,6 +558,10 @@ def build_real_reflect_messages(
     if trace:
         lines.append("Executed skill trace:")
         lines.extend(f"- {item}" for item in trace)
+    failure_text = format_failure_process(failure_process)
+    if failure_text:
+        lines.append("DETAILED FAILURE EXECUTION PROCESS (per-skill outcomes, phases, alignment gates, observed warnings):")
+        lines.append(failure_text)
     if alignment_history:
         lines.append("Alignment-gate records (attempt, aligned, correction applied, reason):")
         for item in alignment_history[-8:]:

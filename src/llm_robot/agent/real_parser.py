@@ -442,6 +442,21 @@ def parse_real_plan_response(
     )
 
 
+def _normalize_skill_refinement(raw: Any) -> dict[str, str]:
+    """Normalize an optional LLM skill-refinement record into fixed keys."""
+    if not isinstance(raw, Mapping):
+        return {}
+    skill = str(raw.get("skill", "")).strip().lower()
+    if skill not in {"pick", "place", "push", "move", "grip", "home", "wait", "stop"}:
+        skill = ""
+    trigger = str(raw.get("trigger", "")).strip()[:200]
+    check = str(raw.get("check", "")).strip()[:200]
+    action = str(raw.get("action", "")).strip()[:300]
+    if not (skill or trigger or check or action):
+        return {}
+    return {"skill": skill, "trigger": trigger, "check": check, "action": action}
+
+
 def parse_real_feedback_response(
     raw: str,
     *,
@@ -473,6 +488,7 @@ def parse_real_feedback_response(
         steps=steps,
         source=source,
         latency_ms=latency_ms,
+        skill_refinement=_normalize_skill_refinement(payload.get("skill_refinement")),
     )
 
 
@@ -512,6 +528,7 @@ def parse_real_verify_response(
         source=source,
         latency_ms=latency_ms,
         model=model,
+        skill_refinement=_normalize_skill_refinement(payload.get("skill_refinement")),
     )
 
 
@@ -524,8 +541,11 @@ def parse_real_align_response(
 ) -> AlignmentDecision:
     """Parse the visual pre-release alignment-gate verdict.
 
-    A malformed or contradictory reply fails closed (aligned=False): the
-    executor must never open the gripper without a confirmed alignment.
+    A malformed or contradictory reply fails closed (aligned=False, no
+    release): the executor must never open the gripper without a confirmed
+    alignment.  The LLM owns the decision: it may return an explicit
+    ``action`` ("release" | "correct" | "raise" | "abort") and an optional
+    ``holding`` verdict.
     """
     payload = _extract_json_object(raw)
     aligned = bool(payload.get("aligned", False))
@@ -563,12 +583,34 @@ def parse_real_align_response(
         confidence = float(np.clip(float(raw_conf), 0.0, 1.0))
     except (TypeError, ValueError):
         confidence = 0.0
+    action = str(payload.get("action", "")).strip().lower()
+    if action not in {"release", "correct", "raise", "abort"}:
+        action = ""
+    holding_raw = payload.get("holding")
+    holding: Optional[bool]
+    if isinstance(holding_raw, bool):
+        holding = holding_raw
+    elif isinstance(holding_raw, str) and holding_raw.strip().lower() in {
+        "true",
+        "false",
+    }:
+        holding = holding_raw.strip().lower() == "true"
+    else:
+        holding = None
+    if aligned:
+        # A confirmed alignment may only lead to release (or an explicit
+        # model-requested retry); never trust aligned=True + abort mismatch.
+        if action in {"abort", "raise"}:
+            aligned = False
+            action = action
     return AlignmentDecision(
         aligned=aligned,
         corrections=corr,
         reason=str(payload.get("reason", ""))[:500],
         confidence=confidence,
         evidence=str(payload.get("evidence", ""))[:500],
+        action=action,
+        holding=holding,
         source=source,
         latency_ms=latency_ms,
         model=model,
@@ -599,6 +641,7 @@ def parse_real_reflection_response(
         "lesson": str(payload.get("lesson", "")).strip()[:500],
         "next_time": str(payload.get("next_time", "")).strip()[:500],
         "skill_tips": tips,
+        "refined_skill": _normalize_skill_refinement(payload.get("refined_skill")),
         "source": source,
         "latency_ms": latency_ms,
         "model": model,

@@ -13,6 +13,7 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from ..core.robot_backend import BackendCapabilities
 from ..models.action_expert import FlowActionExpert, _baseline_chunks
 from ..simulation.dexsuite import DexSuiteIKError, DexSuiteSim
 from .schemas import DemoPlan, DemoPlanStep
@@ -106,8 +107,30 @@ def _cartesian_waypoints(start: np.ndarray, end: np.ndarray, steps: int = 4) -> 
     return points
 
 
+def _backend_capabilities(sim: Any) -> BackendCapabilities:
+    """Capabilities of a backend; defaults to simulator ground truth.
+
+    A backend that exposes ``capabilities`` opts into an explicit contract
+    (e.g. a real-robot adapter reports no ``support_surface_z``).  Legacy
+    DexSuite objects without the attribute keep the old simulator behaviour.
+    """
+    caps = getattr(sim, "capabilities", None)
+    if isinstance(caps, BackendCapabilities):
+        return caps
+    return BackendCapabilities(
+        world_state_source="simulator_ground_truth",
+        has_object_ground_truth=True,
+        has_support_surface=hasattr(sim, "support_surface_z"),
+        has_held_object_offset=hasattr(sim, "held_object_offset"),
+        has_tactile=False,
+        has_depth=False,
+        has_grasp_state=hasattr(sim, "tracked_object_position"),
+        has_task_success=True,
+    )
+
+
 def _release_tcp_target(
-    sim: DexSuiteSim,
+    sim: Any,
     name: str,
     target: np.ndarray,
     offset_xy: Optional[np.ndarray] = None,
@@ -119,21 +142,31 @@ def _release_tcp_target(
     plus half the held block's height. The block is therefore released right at
     contact instead of being dropped from the air. Only the horizontal part of
     `offset_xy` moves the drop point; a vertical offset is ignored.
+
+    Backends that report ``has_support_surface=False`` (real robot / calibrated
+    plane) fall back to the calibrated table height `table_z` (default 0.0),
+    and those without a held-object offset assume TCP and object centre
+    coincide.
     """
+    caps = _backend_capabilities(sim)
     target = np.asarray(target, dtype=float).reshape(3)
-    offset = sim.held_object_offset()
+    offset = None
+    if caps.has_held_object_offset:
+        offset = sim.held_object_offset()
     if offset is None:
         offset = np.array([0.0, 0.0, 0.0], dtype=float)
     held_height: Optional[float] = None
-    if hasattr(sim, "held_object_height"):
+    if caps.has_support_surface and hasattr(sim, "held_object_height"):
         held_height = sim.held_object_height()
     half = 0.025 if held_height is None else max(0.004, float(held_height) / 2.0)
     xy = target[:2].copy()
     if offset_xy is not None:
         xy = xy + np.asarray(offset_xy, dtype=float).reshape(-1)[:2]
     support_z = 0.0
-    if hasattr(sim, "support_surface_z"):
+    if caps.has_support_surface:
         support_z = float(sim.support_surface_z(xy))
+    else:
+        support_z = float(getattr(sim, "table_z", 0.0))
     # 2 mm clearance: the fingers open just above contact so the block settles
     # instead of being squashed into the support.
     rest = np.array([float(xy[0]), float(xy[1]), support_z + half + 0.002], dtype=float)
@@ -208,7 +241,9 @@ def _phase_plan(
             # information is allowed in the real-robot path.
             aabb = (
                 sim.target_entity_aabb(name)
-                if explicit is None and hasattr(sim, "target_entity_aabb")
+                if explicit is None
+                and _backend_capabilities(sim).has_object_ground_truth
+                and hasattr(sim, "target_entity_aabb")
                 else None
             )
             if aabb is not None:
@@ -389,6 +424,7 @@ class ActionChunkRunner:
         max_align_corrections: int = 2,
         max_align_raises: int = 2,
         slow_place: bool = False,
+        max_residual_rad: Optional[float] = None,
     ) -> None:
         self.sim = sim
         self.expert = expert
@@ -413,6 +449,14 @@ class ActionChunkRunner:
         # deeper grasp and grip-slip guards.  The legacy offline/oracle path
         # keeps its original fast place phases for compatibility.
         self.slow_place = bool(slow_place)
+        # Residual clamp around the interpolation baseline.  Defaults to the
+        # conservative demo value; a trained arm policy can raise it (or set
+        # it large to trust the expert's chunk) once the policy is evaluated.
+        self.max_residual_rad = (
+            float(MAX_RESIDUAL_RAD)
+            if max_residual_rad is None
+            else max(0.0, float(max_residual_rad))
+        )
         # Optional data-recording seam: called before every simulated transition
         # with (pre_step_obs, transition_dict).  Kept dependency-free so the
         # executor does not need to know about datasets/LeRobot.
@@ -457,6 +501,9 @@ class ActionChunkRunner:
         self._phase_progress_tcp: Optional[np.ndarray] = None
         self._slow_hold = 0
         self.alignment_history: list[dict[str, Any]] = []
+        # Detailed execution process for failure reporting: one entry per
+        # phase transition (skill, phase, start/end sim time, TCP, gripper).
+        self.phase_history: list[dict[str, Any]] = []
         self._log("init", f"DexSuite 环境 {self.sim.env_name} 已就绪")
 
     # ---- events and lifecycle -----------------------------------------
@@ -491,7 +538,7 @@ class ActionChunkRunner:
                 tcp=obs.tcp,
                 workspace_min=self.sim.workspace_min,
                 workspace_max=self.sim.workspace_max,
-                targets=obs.targets,
+                targets=getattr(obs, "targets", {}) or {},
                 target_colors=obs.target_colors,
                 target_graspable=getattr(obs, "target_graspable", None),
                 target_sizes=getattr(obs, "target_sizes", None),
@@ -520,6 +567,7 @@ class ActionChunkRunner:
         self._waypoint_complete = False
         self._generator = torch.Generator().manual_seed(self.seed)
         self.alignment_history = []
+        self.phase_history = []
         self._slow_hold = 0
         self._q_ref = self.sim.qpos()
         self._grip_target = self.sim.gripper_value()
@@ -538,33 +586,16 @@ class ActionChunkRunner:
     # ---- phase management ----------------------------------------------
     def _begin_step(self, step: DemoPlanStep, obs: Any) -> bool:
         self._current_step = step
-        if (
-            self.slow_place
-            and step.type == "place"
-            and float(getattr(obs, "gripper", 0.0)) >= 0.90
-        ):
-            # Real gripper state says the fingers are fully closed with no
-            # object between them.  Never carry/descend/release an empty hand;
-            # let the visual feedback loop re-pick from fresh images.
+        # No hardcoded "gripper closedness" gate here: the executor does not
+        # decide whether an object is held.  It only reports the observed
+        # closedness; the LLM judges the grasp from the images and decides
+        # whether to continue/abort/re-pick.
+        if self.slow_place and step.type == "place":
             self._log(
                 "warn",
-                f"place 前夹爪已全闭（closedness={float(obs.gripper):.2f}）：未夹住物体，跳过释放并重规划",
+                f"place 前观测到夹爪 closedness={float(obs.gripper):.2f}；"
+                "是否仍夹持物体交由 LLM 从图像判断",
             )
-            self._current_step = None
-            self._phases = []
-            self._step_index += 1
-            self._notify_step_finish(
-                step,
-                _SkillOutcome(
-                    type=step.type,
-                    params=step.params,
-                    success=False,
-                    duration_s=0.0,
-                    reason="gripper fully closed before place: object not held",
-                ),
-                obs,
-            )
-            return False
         # A pick on a fixed marker (e.g. the `reach` target sphere) can never
         # succeed physically: reject it before moving and let the feedback loop
         # re-plan.
@@ -594,14 +625,19 @@ class ActionChunkRunner:
             target_vec = (
                 np.asarray(explicit_target, dtype=float).reshape(-1)[:3]
                 if explicit_target is not None
-                else _resolve_target(name, obs.targets)
+                else _resolve_target(name, getattr(obs, "targets", {}) or {})
             )
-            tracked = self.sim.tracked_object_position()
+            tracked = (
+                self.sim.tracked_object_position()
+                if _backend_capabilities(self.sim).has_grasp_state
+                else None
+            )
             if (
                 explicit_target is None
                 and
                 target_vec is not None
                 and tracked is not None
+                and _backend_capabilities(self.sim).has_held_object_offset
                 and self.sim.held_object_offset() is not None
                 and float(
                     np.linalg.norm(
@@ -630,7 +666,7 @@ class ActionChunkRunner:
         self._phases = _phase_plan(
             step,
             self.sim,
-            obs.targets,
+            getattr(obs, "targets", {}) or {},
             getattr(obs, "tcp", None),
             slow_place=self.slow_place,
             grasp_depth_offset=(
@@ -654,7 +690,7 @@ class ActionChunkRunner:
             resolved = (
                 np.asarray(explicit_target, dtype=float).reshape(-1)[:3]
                 if explicit_target is not None
-                else _resolve_target(step.params.get("target", ""), obs.targets)
+                else _resolve_target(step.params.get("target", ""), getattr(obs, "targets", {}) or {})
             )
             if resolved is not None:
                 self._pick_target_pos = np.asarray(resolved, dtype=float).reshape(3).copy()
@@ -664,7 +700,7 @@ class ActionChunkRunner:
             resolved = (
                 np.asarray(explicit_target, dtype=float).reshape(-1)[:3]
                 if explicit_target is not None
-                else _resolve_target(name, obs.targets)
+                else _resolve_target(name, getattr(obs, "targets", {}) or {})
             )
             if resolved is not None:
                 _tcp, rest = _release_tcp_target(
@@ -695,6 +731,23 @@ class ActionChunkRunner:
             return False
         phase = self._phases[self._phase_index]
         self._current_phase = phase
+        self.phase_history.append(
+            {
+                "skill": getattr(self._current_step, "type", ""),
+                "step_index": int(self._step_index),
+                "phase": str(getattr(phase, "name", "")),
+                "kind": str(getattr(phase, "kind", "")),
+                "t_start": round(float(self.sim_time), 3),
+                "t_end": None,
+                "tcp_start": [
+                    round(float(v), 4)
+                    for v in np.asarray(obs.tcp, dtype=float).reshape(-1)[:3]
+                ],
+                "gripper_start": round(float(getattr(obs, "gripper", 0.0)), 3),
+                "speed_scale": round(float(getattr(phase, "speed_scale", 1.0) or 1.0), 3),
+                "status": "started",
+            }
+        )
         self._phase_time = 0.0
         self._phase_stall_time = 0.0
         self._phase_progress_tcp = np.asarray(obs.tcp, dtype=float).reshape(3).copy()
@@ -726,22 +779,17 @@ class ActionChunkRunner:
             self._q_ref = obs.q.copy()
         if (
             self.slow_place
-            and
-            phase.name == "settle"
+            and phase.name == "settle"
             and self._current_step is not None
             and self._current_step.type == "place"
-            and float(getattr(obs, "gripper", 0.0)) >= 0.90
         ):
+            # Report the closedness reading only; the LLM decides whether the
+            # object slipped (from images + state) and what to do next.
             self._log(
                 "warn",
-                f"下降过程中物体滑脱（closedness={float(obs.gripper):.2f}），保持闭合、不释放并重规划",
+                f"下降前观测到夹爪 closedness={float(obs.gripper):.2f}；"
+                "是否滑脱/是否中止交由 LLM 判断",
             )
-            self._abort_step(
-                self._current_step,
-                "object slipped during slow descent (gripper fully closed)",
-                obs,
-            )
-            return False
         if phase.kind == "stop":
             self._q_ref = obs.q.copy()
             self._grip_target = obs.gripper
@@ -838,6 +886,18 @@ class ActionChunkRunner:
             if self._phase_index < len(self._phases)
             else None
         )
+        if self.phase_history:
+            last = self.phase_history[-1]
+            if last.get("t_end") is None and last.get("phase") == str(
+                getattr(finished, "name", "")
+            ):
+                last["t_end"] = round(float(self.sim_time), 3)
+                last["tcp_end"] = [
+                    round(float(v), 4)
+                    for v in np.asarray(obs.tcp, dtype=float).reshape(-1)[:3]
+                ]
+                last["gripper_end"] = round(float(getattr(obs, "gripper", 0.0)), 3)
+                last["status"] = "completed"
         self._phase_index += 1
         self._current_phase = None
         self._buffer = None
@@ -874,13 +934,19 @@ class ActionChunkRunner:
             )
 
     def _run_alignment_gate(self, obs: Any) -> bool:
-        """Confirm alignment at the hover pose before any slow descent/release.
+        """Ask the LLM how to proceed at the pre-release hover pose.
 
-        Returns True when the gate passes (or no gate is configured) and the
-        descent may continue.  A non-aligned verdict applies at most
-        ``max_align_corrections`` slow micro-moves; if still not aligned, the
-        place is aborted WITHOUT opening the gripper so the outer feedback loop
-        can re-plan from the fresh image while still holding the object.
+        The executor holds no judgement rules of its own: it only reports the
+        robot-observable state (initial TCP, gripper closedness, previous
+        attempts) to the model and executes the model's ``action``:
+
+        - ``release``: the model confirms alignment -> slow descent + release
+        - ``correct``: the model gave horizontal corrections -> slow micro-move
+        - ``raise``:   the model asks for a higher hover view -> lift, re-ask
+        - ``abort``:   the model says do not release -> abort and re-plan
+
+        An unreachable decision (missing model / callback error / malformed
+        reply) fails closed: abort without opening the gripper.
         """
         step = self._current_step
         if (
@@ -890,17 +956,6 @@ class ActionChunkRunner:
             or self.on_align_check is None
         ):
             return True
-        if float(getattr(obs, "gripper", 0.0)) >= 0.90:
-            self._log(
-                "warn",
-                f"对齐门检测到夹爪全闭（closedness={float(obs.gripper):.2f}）：物体已滑脱，不释放并重规划",
-            )
-            self._abort_step(
-                step,
-                "gripper fully closed at alignment gate: object not held",
-                obs,
-            )
-            return False
         step_index = int(self._step_index)
         previous = [
             dict(item)
@@ -912,6 +967,7 @@ class ActionChunkRunner:
             raw = self.on_align_check(step, obs, attempt)
         except Exception as exc:
             raw = {
+                "action": "abort",
                 "aligned": False,
                 "corrections": [0.0, 0.0, 0.0],
                 "reason": f"alignment callback error: {type(exc).__name__}: {exc}",
@@ -919,28 +975,19 @@ class ActionChunkRunner:
             }
         if raw is None:
             return True
-        if isinstance(raw, dict):
-            aligned = bool(raw.get("aligned", False))
-            raw_corr = raw.get("corrections", [0.0, 0.0, 0.0])
-            reason = str(raw.get("reason", ""))
-            source = str(raw.get("source", ""))
-            evidence = str(raw.get("evidence", ""))
-            model = str(raw.get("model", ""))
-            try:
-                confidence = float(raw.get("confidence", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                confidence = 0.0
-        else:
-            aligned = bool(getattr(raw, "aligned", False))
-            raw_corr = getattr(raw, "corrections", [0.0, 0.0, 0.0])
-            reason = str(getattr(raw, "reason", ""))
-            source = str(getattr(raw, "source", ""))
-            evidence = str(getattr(raw, "evidence", ""))
-            model = str(getattr(raw, "model", ""))
-            try:
-                confidence = float(getattr(raw, "confidence", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                confidence = 0.0
+        get = raw.get if isinstance(raw, dict) else (lambda key, default=None: getattr(raw, key, default))
+        aligned = bool(get("aligned", False))
+        raw_corr = get("corrections", [0.0, 0.0, 0.0])
+        reason = str(get("reason", "") or "")
+        source = str(get("source", "") or "")
+        evidence = str(get("evidence", "") or "")
+        action = str(get("action", "") or "").strip().lower()
+        holding = get("holding", None)
+        model = str(get("model", "") or "")
+        try:
+            confidence = float(get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
         try:
             corr = np.asarray(raw_corr, dtype=float).reshape(-1)
         except (TypeError, ValueError):
@@ -949,8 +996,18 @@ class ActionChunkRunner:
             corr = np.pad(corr, (0, 3 - corr.size))
         corr = np.clip(corr[:3], -0.05, 0.05)
         corr[2] = 0.0
-        if aligned:
+        if aligned and action in {"", "release"}:
             corr = np.zeros(3, dtype=float)
+        # The model's explicit `action` wins.  If it omitted the field, derive
+        # the next step from its aligned/corrections verdicts (no numeric
+        # closedness/retry thresholds involved).
+        if action not in {"release", "correct", "raise", "abort"}:
+            if aligned:
+                action = "release"
+            elif float(np.linalg.norm(corr)) >= 1e-4:
+                action = "correct"
+            else:
+                action = "abort"
         record = {
             "step_index": step_index,
             "attempt": attempt,
@@ -960,37 +1017,43 @@ class ActionChunkRunner:
             "reason": reason,
             "confidence": float(np.clip(confidence, 0.0, 1.0)),
             "evidence": evidence,
+            "action": action,
             "source": source,
             "model": model,
         }
+        if holding is not None:
+            record["holding"] = bool(holding)
         self.alignment_history.append(record)
         extra = ""
-        if not aligned and float(np.linalg.norm(corr)) >= 1e-4:
+        if action == "correct" and float(np.linalg.norm(corr)) >= 1e-4:
             extra = f" · 请求修正 Δ={np.round(corr, 4).tolist()} m"
         self._log(
             "align",
             f"对齐确认 #{attempt}（预放置悬停）: "
-            + ("通过" if aligned else "未通过")
+            + {
+                "release": "通过（LLM 判定对齐）",
+                "correct": "未通过 → LLM 请求微调",
+                "raise": "未通过 → LLM 请求抬升复看",
+                "abort": "未通过 → LLM 判定中止",
+            }.get(action, "未通过")
             + (f" · {reason}" if reason else "")
             + extra,
         )
-        corrections_used = sum(
-            1 for item in previous if item.get("applied") and not item.get("raise")
-        )
-        raises_used = sum(1 for item in previous if item.get("raise"))
-        if aligned:
+        if action == "release":
             record["applied"] = False
             self._log("align", "对齐已确认：慢速下降 → 稳定 → 松开")
             return True
         current_tcp = np.asarray(obs.tcp, dtype=float).reshape(3)
-        need_raise = float(np.linalg.norm(corr)) < 1e-4 or (
-            corrections_used >= self.max_align_corrections
-        )
-        if need_raise and raises_used < self.max_align_raises:
-            # Occluded/low-hover case: the held cube or fingers hide the target
-            # top face. Lift the hover by 4 cm so the target's edges become
-            # visible, then ask the alignment supervisor again.
-            raise_target = current_tcp + np.array([0.0, 0.0, 0.04], dtype=float)
+        if action == "raise":
+            # The model asked for a clearer view: lift the hover so the view
+            # changes, then ask it again.  The lift height is a model choice
+            # (default 4 cm if it did not supply `raise_dz`).
+            try:
+                raise_dz = float(get("raise_dz", 0.04) or 0.04)
+            except (TypeError, ValueError):
+                raise_dz = 0.04
+            raise_dz = max(0.005, min(0.15, raise_dz))
+            raise_target = current_tcp + np.array([0.0, 0.0, raise_dz], dtype=float)
             raise_target = np.clip(
                 raise_target, self.sim.workspace_min[:3], self.sim.workspace_max[:3]
             )
@@ -1011,14 +1074,16 @@ class ActionChunkRunner:
                 )
                 self._log(
                     "align",
-                    f"对齐视野不足，抬升悬停 4cm 复看: TCP={np.round(current_tcp, 3).tolist()} → "
+                    f"LLM 请求抬升悬停 {raise_dz * 100:.0f}cm 复看: "
+                    f"TCP={np.round(current_tcp, 3).tolist()} → "
                     f"{np.round(raise_target, 3).tolist()}",
                 )
                 return True
-        if need_raise:
+            action = "abort"
+        if action == "abort" or float(np.linalg.norm(corr)) < 1e-4:
             self._log(
                 "warn",
-                f"对齐未确认（{reason or '无可用修正'}），保持夹爪闭合、不释放并重规划",
+                f"LLM 判定不释放（{reason or '对齐未确认'}），保持夹爪闭合并重规划",
             )
             self._abort_step(
                 step,
@@ -1026,7 +1091,6 @@ class ActionChunkRunner:
                 obs,
             )
             return False
-
         target = current_tcp + corr
         target = np.clip(target, self.sim.workspace_min[:3], self.sim.workspace_max[:3])
         # Shift every remaining phase (slow descent, retreat) by the same delta so
@@ -1083,10 +1147,21 @@ class ActionChunkRunner:
         if step.type == "pick":
             # Verified from state: the target object must have moved up with the
             # closed gripper, not just "we sent a pick command".
+            caps = _backend_capabilities(self.sim)
+            if not (caps.has_grasp_state or caps.has_held_object_offset):
+                # Real-robot backend without ground truth: fall back to the
+                # gripper state (closed) and the TCP lift check.
+                if self._pick_target_pos is None:
+                    return False
+                return (
+                    float(getattr(obs, "gripper", 0.0)) >= 0.35
+                    and float(np.asarray(obs.tcp, dtype=float)[2])
+                    > float(self._pick_target_pos[2]) + 0.01
+                )
             if self._pick_target_pos is None:
                 return False
-            pos = self.sim.tracked_object_position()
-            if pos is None:
+            pos = self.sim.tracked_object_position() if caps.has_grasp_state else None
+            if pos is None and hasattr(self.sim, "last_grasped_position"):
                 pos = self.sim.last_grasped_position()
             if pos is None:
                 return False
@@ -1095,13 +1170,22 @@ class ActionChunkRunner:
             target = self._place_target_pos
             if target is None:
                 name = str(step.params.get("target", ""))
-                resolved = _resolve_target(name, obs.targets)
+                resolved = _resolve_target(name, getattr(obs, "targets", {}) or {})
                 if resolved is None:
                     return False
                 _tcp, target = _release_tcp_target(
                     self.sim, name, resolved, _place_offset_xy(step)
                 )
-            pos = self.sim.last_grasped_position()
+            if not _backend_capabilities(self.sim).has_object_ground_truth:
+                # No object ground truth: the TCP is where the held object was
+                # released, so judge the reach of the release point.
+                pos = np.asarray(obs.tcp, dtype=float)
+            else:
+                pos = (
+                    self.sim.last_grasped_position()
+                    if hasattr(self.sim, "last_grasped_position")
+                    else None
+                )
             if pos is None:
                 return False
             delta = np.asarray(pos, dtype=float).reshape(3) - np.asarray(target, dtype=float).reshape(3)
@@ -1113,6 +1197,8 @@ class ActionChunkRunner:
                 goal = np.asarray(step.params["goal_xyz"], dtype=float).reshape(3)
             except (KeyError, TypeError, ValueError):
                 return False
+            if not _backend_capabilities(self.sim).has_object_ground_truth:
+                return float(np.linalg.norm(np.asarray(obs.tcp, dtype=float) - goal)) <= 0.04
             positions = self.sim.movable_object_positions()
             if not positions:
                 return False
@@ -1151,7 +1237,9 @@ class ActionChunkRunner:
         baseline = _baseline_chunks(obs.q, self._q_ref, positions.shape[0])
         # Keep the expert's chunk but clamp its residual around the joint-space
         # interpolation so under-trained heads cannot pull the arm off target.
-        residual = np.clip(positions - baseline, -MAX_RESIDUAL_RAD, MAX_RESIDUAL_RAD)
+        residual = np.clip(
+            positions - baseline, -self.max_residual_rad, self.max_residual_rad
+        )
         chunk_playback = baseline + residual
         # Settle exactly on the IK target at the end of each chunk so the
         # closed loop converges instead of orbiting the goal.

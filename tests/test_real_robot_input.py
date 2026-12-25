@@ -33,6 +33,8 @@ from llm_robot.agent.real_prompts import (
     build_real_plan_messages,
     build_real_reflect_messages,
     build_real_verify_messages,
+    format_failure_process,
+    format_skill_refinements,
 )
 from llm_robot.config import LLMSettings
 from llm_robot.core.real_robot import (
@@ -402,7 +404,9 @@ class TestRealPrompts:
         )
         align_text = _joined_text(align)
         assert "ALIGNMENT GATE" in align_text
-        assert "attempt: 2 of 3" in align_text
+        # LLM owns the decision: no numeric attempt cap is advertised.
+        assert "no attempt cap" in align_text.lower()
+        assert "release" in align_text and "abort" in align_text
         assert "gap" in align_text
         assert "task_success" not in align_text and "cube_pos" not in align_text
         assert len([p for p in _user_parts(align) if p.get("type") == "image_url"]) == 3
@@ -1139,5 +1143,451 @@ def test_real_mode_controller_with_scripted_vision_client() -> None:
         final_decisions = [h["decision"] for h in controller.feedback_history if "decision" in h]
         assert final_decisions and final_decisions[-1]["success"] is True
         assert all("new target" not in event["message"] for event in run.events)
+    finally:
+        controller.close()
+
+
+def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
+    """A failed place (alignment gate never confirms) must send the DETAILED
+    process to the LLM and store the LLM's skill refinement."""
+    from llm_robot.agent.orchestrator import DemoController
+
+    scripted = ScriptedClient(
+        alignment={
+            "aligned": False,
+            "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+            "reason": "green cube fully occluded by the held cube",
+            "confidence": 0.4,
+            "evidence": "overhead blocked by arm; no horizontal error visible",
+        },
+        # Pick must be confirmed so the plan proceeds to the place step,
+        # whose alignment gate is what fails in this scenario.
+        feedback={"success": True, "reason": "cube is held in the images", "steps": []},
+        verify={
+            "aligned": False,
+            "reason": "green cube was never released",
+            "steps": [],
+            "skill_refinement": {
+                "skill": "place",
+                "trigger": "occlusion aborts the alignment gate",
+                "check": "all views blocked at hover",
+                "action": "do not repeat the same place; change the view first",
+            },
+        },
+    )
+    controller = DemoController(
+        "pick_place",
+        llm_settings=_settings(),
+        use_deepseek=True,
+        camera_size=240,
+        seed=0,
+        max_replans=0,
+        llm_client_factory=lambda settings: scripted,
+    )
+    try:
+        run = controller.start("pick the cube and place it at the goal")
+        ticks = 0
+        while controller.tick(1) and ticks < 4000:
+            ticks += 1
+        # The alignment gate aborted the place without releasing; the failure
+        # path delivered the detailed phase/gate process to the feedback call.
+        assert controller.runner.aborted or controller.runner.failed_reason
+        feedback_calls = [
+            call for call in scripted.calls if "MOST RECENT SKILL" in _joined_text(call)
+        ]
+        verify_calls = [
+            call for call in scripted.calls if "FINAL verification" in _joined_text(call)
+        ]
+        reflection_calls = [
+            call for call in scripted.calls if "ROUND REFLECTION" in _joined_text(call)
+        ]
+        assert verify_calls or reflection_calls
+        detail = "\n".join(
+            _joined_text(call) for call in feedback_calls + verify_calls + reflection_calls
+        )
+        assert (
+            "DETAILED EXECUTION PROCESS" in detail
+            or "DETAILED FAILURE EXECUTION PROCESS" in detail
+        )
+        # Alignment-gate verdicts (the occluded reason) are in the process.
+        assert "green cube fully occluded" in detail
+        # Phases executed before the abort are part of the report.
+        assert "carry" in detail
+        # No simulator-only success flag or ground-truth object list leaks
+        # into the prompts (the planned target_xyz is planner context, not GT).
+        assert "task_success" not in detail
+        assert "cube_pos" not in detail
+        # The LLM's distilled rule was recorded and exposed for future rounds.
+        assert controller.skill_refinements
+        assert controller.skill_refinements[-1]["skill"] == "place"
+        assert "occlusion" in controller.skill_refinements[-1]["trigger"].lower()
+        assert any(
+            "refined_skill" in item.get("content", "")
+            for item in controller.conversation
+        )
+    finally:
+        controller.close()
+
+
+
+def _failure_process_sample() -> dict:
+    return {
+        "failures": [
+            {
+                "step_index": 1,
+                "step": {
+                    "type": "place",
+                    "params": {"label": "green cube", "camera": "wrist", "pixel": [110, 140]},
+                },
+                "outcome_reason": "object slipped during slow descent (gripper fully closed)",
+                "duration_s": 6.2,
+                "chunks_used": 30,
+                "phases": [
+                    {
+                        "skill": "place",
+                        "step_index": 1,
+                        "phase": "carry",
+                        "kind": "move",
+                        "t_start": 3.0,
+                        "t_end": 5.0,
+                        "tcp_start": [0.6, 0.1, 0.2],
+                        "tcp_end": [0.67, 0.12, 0.09],
+                        "gripper_start": 0.57,
+                        "gripper_end": 0.57,
+                        "status": "completed",
+                    },
+                    {
+                        "skill": "place",
+                        "step_index": 1,
+                        "phase": "settle",
+                        "kind": "wait",
+                        "t_start": 5.0,
+                        "t_end": 5.6,
+                        "tcp_start": [0.67, 0.12, 0.09],
+                        "tcp_end": [0.67, 0.12, 0.09],
+                        "gripper_start": 0.57,
+                        "gripper_end": 0.90,
+                        "status": "completed",
+                    },
+                ],
+                "alignment_gates": [
+                    {
+                        "step_index": 1,
+                        "attempt": 1,
+                        "aligned": False,
+                        "corrections": [0.0, 0.0, 0.0],
+                        "applied": True,
+                        "raise": True,
+                        "reason": "target occluded by held cube",
+                    }
+                ],
+                "warnings": ["下降过程中物体滑脱（closedness=0.90），保持闭合、不释放并重规划"],
+            }
+        ],
+        "events": [
+            {"t": 5.6, "kind": "warn", "message": "下降过程中物体滑脱（closedness=0.90）"},
+        ],
+    }
+
+
+def test_failure_process_is_rendered_with_phases_and_gates() -> None:
+    text = format_failure_process(_failure_process_sample())
+    assert "DETAILED EXECUTION PROCESS" not in text  # helper returns the body
+    assert "## Failure #1" in text
+    assert "place" in text and "object slipped" in text
+    assert "carry" in text and "settle" in text
+    assert "0.57 -> 0.9" in text
+    assert "aligned=False" in text and "target occluded" in text
+    assert "closedness=0.90" in text
+    # Never leak hidden state keys through the formatter.
+    assert "target_xyz" not in text and "task_success" not in text
+    assert format_failure_process(None) == "" and format_failure_process({}) == ""
+
+
+def test_skill_refinement_is_rendered_for_future_plans() -> None:
+    text = format_skill_refinements(
+        [
+            {
+                "skill": "place",
+                "trigger": "target occluded at hover",
+                "check": "held cube masks the target top face",
+                "action": "shift the view horizontally before aligning",
+            }
+        ]
+    )
+    assert "[place]" in text and "when:" in text and "do:" in text
+    assert format_skill_refinements([]) == ""
+
+
+def test_feedback_and_reflect_prompts_include_detailed_failure_process() -> None:
+    step = type(
+        "Step",
+        (),
+        {"type": "place", "params": {"label": "green cube", "camera": "wrist", "pixel": [110, 140]}},
+    )()
+    process = _failure_process_sample()
+    feedback = build_real_feedback_messages(
+        "place the green cube",
+        observation=_observation(),
+        workspace_min=np.array([-1.0, -1.0, 0.0]),
+        workspace_max=np.array([1.0, 1.0, 2.0]),
+        last_step=step,
+        last_success=None,
+        trace=["place -> aborted"],
+        failure_process=process,
+    )
+    ftext = _joined_text(feedback)
+    assert "DETAILED EXECUTION PROCESS" in ftext
+    assert "object slipped during slow descent" in ftext
+    assert "carry" in ftext and "settle" in ftext
+    assert "target occluded by held cube" in ftext
+    assert "skill_refinement" in feedback[0]["content"]
+    assert "task_success" not in ftext and "cube_pos" not in ftext
+
+    reflect = build_real_reflect_messages(
+        "place the green cube",
+        observation=_observation(),
+        workspace_min=np.array([-1.0, -1.0, 0.0]),
+        workspace_max=np.array([1.0, 1.0, 2.0]),
+        summary="Round 1: failed",
+        failure_process=process,
+    )
+    rtext = _joined_text(reflect)
+    assert "DETAILED FAILURE EXECUTION PROCESS" in rtext
+    assert "## Failure #1" in rtext
+    assert "refined_skill" in reflect[0]["content"]
+    assert "task_success" not in rtext
+
+
+def test_parsers_accept_skill_refinement_and_refined_skill() -> None:
+    feedback = parse_real_feedback_response(
+        json.dumps(
+            {
+                "success": False,
+                "reason": "slipped during descent",
+                "steps": [],
+                "skill_refinement": {
+                    "skill": "place",
+                    "trigger": "closedness jumps to 0.90",
+                    "check": "wrist view shows empty gripper",
+                    "action": "re-pick before placing again",
+                },
+            }
+        ),
+        calibrations=_calibrations(),
+        geometry=_geometry(),
+        workspace_min=np.array([-1.0, -1.0, 0.0]),
+        workspace_max=np.array([1.0, 1.0, 2.0]),
+    )
+    assert feedback.skill_refinement["skill"] == "place"
+    assert feedback.skill_refinement["action"] == "re-pick before placing again"
+    assert feedback.to_dict()["skill_refinement"]["trigger"]
+
+    reflection = parse_real_reflection_response(
+        json.dumps(
+            {
+                "outcome": "failure",
+                "lesson": "occlusion at hover needs a view change",
+                "next_time": "shift horizontally before alignment",
+                "refined_skill": {
+                    "skill": "place",
+                    "trigger": "target occluded at hover",
+                    "check": "worst edges hidden",
+                    "action": "move 3 cm sideways then re-align",
+                },
+            }
+        )
+    )
+    assert reflection["refined_skill"]["skill"] == "place"
+    assert reflection["refined_skill"]["action"] == "move 3 cm sideways then re-align"
+
+
+def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
+    """Each instruction round (success included) must reflect and distil a
+    refined_skill; the next round's plan prompt must carry that rule."""
+    from llm_robot.agent.orchestrator import DemoController
+
+    scripted = ScriptedClient(
+        reflection={
+            "outcome": "success",
+            "lesson": "front view located cube; keep offset one cube width",
+            "next_time": "same offset next time",
+            "skill_tips": {"place": "hover alignment passed first try"},
+            "refined_skill": {
+                "skill": "place",
+                "trigger": "cube on table",
+                "check": "wrist view shows cube centred",
+                "action": "approach from wrist view and keep 0.05m offset",
+            },
+        },
+    )
+    controller = DemoController(
+        "pick_place",
+        llm_settings=_settings(),
+        use_deepseek=True,
+        camera_size=240,
+        seed=0,
+        llm_client_factory=lambda settings: scripted,
+    )
+    try:
+        for round_index in range(2):
+            controller.start("pick the cube and place it at the goal")
+            ticks = 0
+            while controller.tick(1) and ticks < 4000:
+                ticks += 1
+            assert controller.runner.metrics()["success"] is True
+            reflection_calls = [
+                call for call in scripted.calls if "ROUND REFLECTION" in _joined_text(call)
+            ]
+            assert len(reflection_calls) == round_index + 1
+            # The reflection prompt itself now requires a refined_skill on
+            # every round, success included.
+            assert "MUST produce one refined_skill" in reflection_calls[-1][0]["content"]
+            assert controller.skill_refinements
+            assert controller.skill_refinements[-1]["skill"] == "place"
+            assert "0.05m offset" in controller.skill_refinements[-1]["action"]
+        # Round 2's plan prompt carries the rule distilled after round 1.
+        assert any(
+            "Learned skill refinements" in _joined_text(call)
+            and "0.05m offset" in _joined_text(call)
+            for call in scripted.calls
+        )
+        assert any("refined_skill" in item.get("content", "") for item in controller.conversation)
+    finally:
+        controller.close()
+
+
+def test_alignment_decision_fields_are_llm_owned() -> None:
+    """The LLM returns the explicit action/holding decision; the controller
+    executes it without any hardcoded closedness or attempt limits."""
+    raised = parse_real_align_response(
+        json.dumps(
+            {
+                "aligned": False,
+                "action": "raise",
+                "holding": True,
+                "raise_dz": 0.05,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "reason": "target occluded at hover",
+            }
+        )
+    )
+    assert raised.action == "raise" and raised.holding is True
+    assert raised.to_dict()["action"] == "raise"
+    assert raised.to_dict()["holding"] is True
+
+    aborted = parse_real_align_response(
+        json.dumps(
+            {
+                "aligned": False,
+                "action": "abort",
+                "holding": False,
+                "reason": "wrist view shows empty fingers",
+            }
+        )
+    )
+    assert aborted.action == "abort" and aborted.holding is False
+
+    # aligned=True but the model explicitly says abort -> never release.
+    guard = parse_real_align_response(
+        json.dumps({"aligned": True, "action": "abort", "holding": False})
+    )
+    assert guard.aligned is False and guard.action == "abort"
+
+    # Unknown action is ignored; the executor derives it from aligned/corr.
+    unknown = parse_real_align_response(json.dumps({"aligned": False, "action": "shrug"}))
+    assert unknown.action == ""
+
+
+def test_llm_raise_then_release_decision_is_executed() -> None:
+    """A model-requested raise is honoured and the subsequent release proceeds."""
+    from llm_robot.agent.orchestrator import DemoController
+
+    scripted = ScriptedClient(
+        alignment=[
+            {
+                "aligned": False,
+                "action": "raise",
+                "raise_dz": 0.05,
+                "holding": True,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "reason": "target occluded, raise for a clearer view",
+                "confidence": 0.5,
+                "evidence": "occluded",
+            },
+            {
+                "aligned": True,
+                "action": "release",
+                "holding": True,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "reason": "aligned after raise",
+                "confidence": 0.9,
+                "evidence": "edges aligned",
+            },
+        ]
+    )
+    controller = DemoController(
+        "pick_place",
+        llm_settings=_settings(),
+        use_deepseek=True,
+        camera_size=240,
+        seed=0,
+        llm_client_factory=lambda settings: scripted,
+    )
+    try:
+        controller.start("pick the cube and place it at the goal")
+        ticks = 0
+        while controller.tick(1) and ticks < 4000:
+            ticks += 1
+        assert [h.get("action") for h in controller.runner.alignment_history] == [
+            "raise",
+            "release",
+        ]
+        assert controller.runner.alignment_history[0].get("raise") is True
+        assert controller.runner.metrics()["success"] is True
+    finally:
+        controller.close()
+
+
+def test_llm_abort_decision_keeps_gripper_closed_and_replans() -> None:
+    """If the model says holding=false / abort, the executor never releases."""
+    from llm_robot.agent.orchestrator import DemoController
+
+    scripted = ScriptedClient(
+        alignment={
+            "aligned": False,
+            "action": "abort",
+            "holding": False,
+            "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+            "reason": "gripper empty, cube on the table",
+            "confidence": 0.9,
+            "evidence": "wrist view empty",
+        },
+        feedback={"success": True, "reason": "cube held in images", "steps": []},
+        verify={"aligned": False, "reason": "cube not placed", "steps": []},
+    )
+    controller = DemoController(
+        "pick_place",
+        llm_settings=_settings(),
+        use_deepseek=True,
+        camera_size=240,
+        seed=0,
+        max_replans=0,
+        llm_client_factory=lambda settings: scripted,
+    )
+    try:
+        controller.start("pick the cube and place it at the goal")
+        ticks = 0
+        while controller.tick(1) and ticks < 4000:
+            ticks += 1
+        assert [h.get("action") for h in controller.runner.alignment_history] == ["abort"]
+        assert controller.runner.alignment_history[0].get("holding") is False
+        # Nothing was released: the place step was aborted before "open".
+        assert controller.runner.metrics().get("success") is False
+        assert any(
+            "不释放" in event["message"] or "abort" in event["message"].lower()
+            for event in controller.runner.events
+            if event.get("kind") in {"align", "warn"}
+        )
     finally:
         controller.close()

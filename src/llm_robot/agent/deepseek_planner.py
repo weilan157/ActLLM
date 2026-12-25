@@ -129,6 +129,7 @@ class DexSuitePlanner:
         workspace_min: np.ndarray,
         workspace_max: np.ndarray,
         history: Optional[list[dict[str, Any]]] = None,
+        skill_refinements: Optional[list[dict[str, Any]]] = None,
     ) -> DemoPlan:
         """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
         if not self._deepseek_ready:
@@ -146,6 +147,7 @@ class DexSuitePlanner:
                 workspace_min=workspace_min,
                 workspace_max=workspace_max,
                 history=history,
+                skill_refinements=skill_refinements,
             )
             # Deterministic validation can reject a grounded plan (e.g. a
             # single-view move, a pixel outside the workspace or a two-view
@@ -204,6 +206,7 @@ class DexSuitePlanner:
         trace: Optional[list[str]] = None,
         remaining_steps: Optional[list[DemoPlanStep]] = None,
         history: Optional[list[dict[str, Any]]] = None,
+        failure_process: Optional[Any] = None,
     ) -> FeedbackDecision:
         """Judge a step from fresh images/real state; never calls the oracle rule fallback."""
         if not self._deepseek_ready:
@@ -228,6 +231,7 @@ class DexSuitePlanner:
                 trace=trace,
                 remaining_steps=remaining_steps,
                 history=history,
+                failure_process=failure_process,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             decision = parse_real_feedback_response(
@@ -264,6 +268,7 @@ class DexSuitePlanner:
         workspace_max: np.ndarray,
         trace: Optional[list[str]] = None,
         history: Optional[list[dict[str, Any]]] = None,
+        failure_process: Optional[Any] = None,
     ) -> FeedbackDecision:
         """Final visual verification; on failure returns a conservative non-success."""
         if not self._deepseek_ready:
@@ -284,6 +289,7 @@ class DexSuitePlanner:
                 workspace_max=workspace_max,
                 trace=trace,
                 history=history,
+                failure_process=failure_process,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             decision = parse_real_verify_response(
@@ -322,14 +328,16 @@ class DexSuitePlanner:
         trace: Optional[list[str]] = None,
         history: Optional[list[dict[str, Any]]] = None,
         attempt: int = 1,
-        max_attempts: int = 3,
+        max_attempts: int = 0,
         previous_attempts: Optional[list[dict[str, Any]]] = None,
     ) -> AlignmentDecision:
-        """Visual pre-release alignment gate.
+        """Visual pre-release alignment gate (LLM decides the next action).
 
-        On any error/ambiguity this fails closed (aligned=False) so the
-        executor will not open the gripper.  A correction is a small relative
-        TCP move (metres, robot base frame), applied slowly by the executor.
+        On any error/ambiguity this fails closed (abort, no release) so the
+        executor will never open the gripper without a model decision.  The
+        model returns aligned / action / holding / corrections; a correction
+        is a small relative TCP move (metres, robot base frame), applied
+        slowly by the executor.
         """
         if not self._deepseek_ready:
             return AlignmentDecision(
@@ -360,14 +368,20 @@ class DexSuitePlanner:
                 source="deepseek",
                 model=str(settings.model),
             )
-            if not decision.aligned and float(np.linalg.norm(decision.corrections)) < 1e-4:
-                # Reject a non-aligned verdict that withholds the very correction
-                # it just asked for: retry once with an explicit repair request.
+            # If the model neither confirmed alignment nor said what to do
+            # (empty action / zero corrections / no holding verdict), ask it
+            # once to make its decision explicit.  We never invent an action.
+            if (
+                not decision.aligned
+                and not decision.action
+                and float(np.linalg.norm(decision.corrections)) < 1e-4
+            ):
                 repair = (
-                    "You returned aligned=false with zero corrections. If the held object is visible "
-                    "and a small relative TCP move (dx/dy/dz in robot-frame metres, each within ±0.05 m) "
-                    "can align it, return aligned=false with that NONZERO correction now. Keep zero "
-                    "corrections only if alignment is impossible/occluded, and state why."
+                    "You returned aligned=false with no action and zero corrections. "
+                    "Choose one explicit next action for the controller: "
+                    "\"release\" (only if aligned), \"correct\" (with nonzero dx/dy), "
+                    "\"raise\" (with raise_dz) or \"abort\" (do not release). Also state "
+                    "\"holding\": true|false from the images. Return the JSON now."
                 )
                 repair_messages = messages + [
                     {"role": "assistant", "content": raw},
@@ -408,6 +422,7 @@ class DexSuitePlanner:
         history: Optional[list[dict[str, Any]]] = None,
         summary: str = "",
         alignment_history: Optional[list[dict[str, Any]]] = None,
+        failure_process: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
@@ -425,6 +440,7 @@ class DexSuitePlanner:
                 history=history,
                 summary=summary,
                 alignment_history=alignment_history,
+                failure_process=failure_process,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             reflection = parse_real_reflection_response(

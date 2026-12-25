@@ -2,7 +2,9 @@
 
 面向"DeepSeek 规划 + 连续高频控制"的工程化实现：**System-2（DeepSeek）只做技能级规划**，**System-1（动作专家）生成连续动作块**，**执行运行时以 100 Hz 插值执行并异步预取**。仿真环境可选 **DexSuite**。
 
-> **2026-12 模块化重构**：代码已按 `ui / agent / models / simulation / datasets` 分层，UI 通过后台 `AgentSession` 消费快照，不再在主线程建场、规划、步进或渲染；新增 LeRobot v3.0 对齐的 Parquet 数据集与录制 CLI。原有 `demo/*`、`actions/*` 等导入路径保留为兼容门面，旧脚本与测试无需修改。完整设计、性能数据与迁移表见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> **2026-12 模块化重构**：代码已按 `ui / agent / models / simulation / datasets / perception` 分层，UI 通过后台 `AgentSession` 消费快照，不再在主线程建场、规划、步进或渲染；新增 LeRobot v3.0 对齐的 Parquet 数据集、多模态 side-car 与录制 CLI。原有 `demo/*`、`actions/*` 等导入路径保留为兼容门面，旧脚本与测试无需修改。完整设计、性能数据与迁移表见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+>
+> **评审改进（2026-12-25）**：① `core/robot_backend.py` 定义 `RobotBackend` / `BackendCapabilities` / `ContactState`，执行器用能力位而非直接探测 DexSuite 方法：无仿真真值的后端（`DummyRealRobotBackend`、未来 ROS 2 适配器）自动走校准平面高度与 gripper 状态判据；`DemoController(backend=...)` 与 `AgentSession(backend_factory=...)` 可替换仿真后端，`DexSuiteSim.capabilities` 显式声明其真值能力；② `models/trajectory_expert.py` 把现有专家显式命名为 `JointTrajectoryResidualExpert` 并区分 deterministic/flow 两路，`models/policy_registry.py` 管理 arm/hand 策略角色，`models/hand_policy.py` 为灵巧手提供独立观测/动作契约与捏持基线策略；③ `perception/` 新增相机深度反投影与不确定性、点云融合、SE(3) `ObjectState`、场景图；④ `datasets/lerobot/multimodal.py` 提供相机帧 PNG + 触觉/接触/物体姿态数组 + 指令/成功/失败原因的 side-car 录制（`record_demo_episode(..., include_images=True)`），标准 Parquet 仍过 `validate_dataset`；⑤ `benchmarks/experiments.py` 提供可复现实验账本（机器人/环境/数据集/checkpoint/seed/任务/轨迹/指标/失败分析）与 Success Rate / 延迟 / chunk 连续性 / 每任务成功率的 variant 对照表；⑥ `ActionChunkRunner(max_residual_rad=...)` 可配置残差上限，不再硬编码为演示级保守值。
 
 ## 模块化结构与性能要点
 
@@ -10,10 +12,11 @@
 |---|---|---|
 | UI | `ui/` | 仅 PySide6 窗口 / 轮询 `SessionSnapshot` / QPixmap；不含 torch、DexSuite 或 HTTP |
 | Agent | `agent/` | 规划提示词/解析/规则/DeepSeek 监督、`ActionChunkRunner`、`DemoController`、专家缓存、后台 `AgentSession` |
-| 模型 | `models/` | `FlowActionExpert`、动作 tokenizer、DeepSeek 客户端（不依赖仿真/UI） |
+| 模型 | `models/` | `FlowActionExpert`（`JointTrajectoryResidualExpert` 显式命名 + 策略注册表）、`HandPolicy` 契约/捏持基线策略、动作 tokenizer、DeepSeek 客户端（不依赖仿真/UI） |
+| 感知 | `perception/` | 相机模型 + 深度反投影/不确定性、点云融合、SE(3) 物体状态、空间场景图（纯 NumPy） |
 | 仿真 | `simulation/` | 平面臂、合成数据生成、DexSuite bootstrap（torch/URDF 兼容）与 adapter |
 | 数据 | `datasets/lerobot/` | LeRobot v3.0 目录/元数据/Parquet 写入读取、统计校验、合成与真实 Demo 录制 |
-| 评测 | `benchmarks/` | 标准测试集、RDE 适配；`tests/` 为回归与边界守卫 |
+| 评测 | `benchmarks/` | 标准测试集、RDE 适配、可复现实验账本与 variant 对照；`tests/` 为回归与边界守卫 |
 
 - **界面卡顿**：窗口构造/显示从基线 **21.76 s → 0.031 s**；加载、DeepSeek 规划/反馈、IK/相机/物理全部在后台 `AgentSession` 线程；点击执行期间 Qt 事件循环最大间隔约 **18 ms**（基线会冻结 0.5–1.7 s 甚至更久）。加载期间窗口可拖动、重绘和关闭。
 - **加载**：切回已加载环境 **0.02 s**（基线 6.2–8.0 s，控制器 LRU 默认保留 2 个场景）；首次 IK 在后台预热（基线首次执行卡 2.3–7.0 s，预热后首个 move 约 0.4 s）；动作专家缓存 load ≈ 9 ms。窗口只使用静态机器人目录，不再为建下拉框导入 dexsuite。**首次冷场景就绪仍需约 20–25 s**，受上游 Genesis 建场/import 限制；UI 不再被其冻结。
@@ -22,7 +25,7 @@
 - **RoboDojo / XR Harness 基准对齐**：严格对照 42 任务、5 维度、252-episode XR 排程与官方 6,300-episode 排程，新增可执行的 `llm-robot robodojo protocol / audit / score` 与 20 项协议测试。当前 **0/42 任务可运行、0/252 episode 已执行、无 SR/Score 可报**（15 项检查：3 met / 3 partial / 9 missing）；逐项差距与补课路线见 [docs/ROBODOJO_ALIGNMENT.md](docs/ROBODOJO_ALIGNMENT.md)。测试总数 **298**。
 - **真机对齐 LLM 输入（多模态）**：DeepSeek 可用时默认 `LLM_ROBOT_INPUT_MODE=robot`，LLM 只收到 RGB 相机图像（`front`/`overhead`/`wrist`）+ 关节 `q`/`qd` + gripper + TCP + workspace 与执行反馈；`pick`/`place` 输出 `camera+pixel`，由标定矩阵反投影成机器人坐标执行。不再把仿真 targets/objects/颜色/抓取性/尺寸/`task_success` 喂给模型；真实 DeepSeek `pick_place` 烟测 **2 步成功、sim task_success=True、verified=True**（约 13 s 含 API 与仿真）。legacy oracle 路径保留为 `LLM_ROBOT_INPUT_MODE=oracle`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md)。
 - **全环境实测与 skills 优化**：11 个 DexSuite 单臂环境真实多模态实测，基线 **2/11** 成功 → 最终代码在 **7/11** 环境至少成功一次（reach、pick_place、push、lift、stack、mug、fruit）；新增两点三角化 `move`、`push` 4 阶段技能、多物体每轮只规划下一对 pick+place、非 thinking 规划 + 校验失败自动修复、workspace 边界 2cm 夹紧与空抓/容器视角提示。`pan`、`drill_to_point`、`tool_hang`、`make_coffee` 仍未解决（姿态/插接/宽物体抓取等技能缺口），详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §6。
-- **对齐门 / 逐步监督 / 多轮经验记忆**：`place` 在下放前于预放置悬停位用新图做 VLM 对齐确认，未对齐则**水平慢速微调**（±5cm、默认最多 2 次）；遮挡时自动抬升悬停 4cm 复看（最多 2 次）；确认后只对最后约 1.2cm 做慢速下降，稳定后再开爪。未确认或夹爪全闭（closedness ≥0.90，物体滑脱）时**保持夹持、不释放**并重规划；每轮结束 `reflect_real` 把真实观察教训写入多轮会话（UI 显示 `[learn]`），下一轮规划/反馈/校验自动携带。`pick_place` 对齐烟测 `task_success=True`（8 步、3 次重规划）；stack 两轮仍有遮挡/滑脱，未稳定成功。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §7。
+- **对齐门 / 逐步监督 / 多轮经验记忆（决策全部由 LLM 完成）**：`place` 在下放前于预放置悬停位用新图做 VLM 对齐确认；执行器不再用任何 closedness 阈值或重试次数上限做判断，只把 TCP/gripper/历史对齐记录交给 LLM 并原样执行它返回的 `action`（`release`/`correct`/`raise`/`abort`）、`holding`、`corrections`、`raise_dz`——未对齐则按模型给的 ±5cm 水平慢速微调、或按 `raise_dz` 抬升悬停复看、或 `abort` 保持夹持不释放重规划；确认后只对最后约 1.2cm 做慢速下降，稳定后再开爪。模型判 `holding=false`（图像显示空手）则 abort 不开爪；API/解析失败 fail-closed。**每次规划任务结束（成功、失败、stop、abort）都必做一次 `reflect_real`**，失败时先把完整执行过程（每技能结论/phase 时间线、TCP/夹爪、对齐门、观测告警）交给 LLM，再提炼 `refined_skill`（trigger→check→action）写入 `skill_refinements`，下一轮 `plan_real` 用 `Learned skill refinements` 携带；界面日志 `[learn] 精炼技能[...]`。详见 [docs/REAL_ROBOT_INPUT.md](docs/REAL_ROBOT_INPUT.md) §7。
 - **视觉 Token 压缩 A/B（Astra）**：复现 [LMMs-Lab 对 GPT-6.3 Astra 视频压缩的推断算法](https://www.lmms-lab.com/posts/openai-visual-token-compression/)（`astra`：相邻帧贪心配对、32px 块 RGB-SSIM 阈值、保留两角、`T(m)=floor(1.2m)`），并接进 real-robot 多模态输入：`LLM_ROBOT_VISUAL_MODE=original|astra`（默认 `original`）。受控真实 VLM 问答 **original 4/4 vs Astra 3/4**（对齐网格的浅灰块被完全丢掉）；真实 `reach` 两模式均 `task_success=True`；文章模型视觉 token 省 43–63%，但 **DeepSeek API 实际 prompt tokens 不降**（无块级 token 缓存），重建 PSNR 41–44 dB。详见 [docs/VIDEO_COMPRESSION.md](docs/VIDEO_COMPRESSION.md) §6 与 [qa_difference.png](artifacts/visual_context_ab/qa_difference.png)。
 - 原有 7 个 CLI 子命令与默认值、旧 checkpoint、`demo.*` 私有符号与 84 个原始测试全部兼容；新增 `dataset` / `record-demo` / `robodojo` / `video-compress` / `agent-run`（DexSuite agent 无头入口，UI 同一路径）。`tests/test_architecture.py` 用子进程 import 与 AST 锁定分层边界。
 
@@ -190,16 +193,18 @@ uv run python -c "from llm_robot.demo.controller import DemoController; c=DemoCo
 
 ```
 src/llm_robot/
-  core/                      常量与 Protocol 契约（无重依赖）
-  models/                    FlowActionExpert / tokenizer / DeepSeekClient
+  core/                      常量、Protocol 契约、RobotBackend / BackendCapabilities / ContactState
+  models/                    FlowActionExpert（JointTrajectoryResidualExpert）/ policy_registry / hand_policy / tokenizer / DeepSeekClient
+  perception/                CameraModel / CameraManager（深度反投影+不确定性）/ depth_fusion / ObjectState / SceneGraph
   agent/                     Planner / Supervisor / Executor / Orchestrator / AgentSession / expert_cache
   simulation/                planar_arm / synthesis / dexsuite（bootstrap + adapter）
   ui/                        app / window / ime / robot_cache / qt_utils
   vision/                    video_compression（original 全帧基线 vs Astra 成对块 SSIM 视觉 token 压缩）
-  datasets/lerobot/          LeRobot v3.0 Parquet 写入读取、统计校验、export / record
+  datasets/lerobot/          LeRobot v3.0 Parquet 写入读取、统计校验、export / record、multimodal side-car（图像/触觉/元数据）
   execution/runtime.py       平面 100 Hz runtime（仍用于标准集 / RDE）
   planning/planner.py        平面 stage-1 planner（兼容保留）
   benchmarks/suite.py        测试集执行与报告
+  benchmarks/experiments.py  可复现实验账本 + variant 对照（SR / 延迟 / chunk 连续性 / 失败分析）
   benchmarks/rde.py          Robot Daily Exam (RDE) 官方数据集适配
   reporting.py               终端结果表格
   config.py                 环境变量 / .env 读取（key、base_url、模型、节拍参数）
