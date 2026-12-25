@@ -159,6 +159,7 @@ class DemoController:
         self.playbook: dict[str, Any] = {}
         self.max_outcome_history = 8
         self.transfer_source = ""
+        self.common_skills: list[dict[str, Any]] = []
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -379,6 +380,7 @@ class DemoController:
             "source": f"{getattr(self.sim, 'env_name', '')}/{self.manipulator}+{self.gripper}",
             "instruction": str(getattr(self, "_instruction", "") or ""),
             "playbook": copy.deepcopy(self.playbook),
+            "common_skills": copy.deepcopy(self.common_skills),
             "skill_refinements": copy.deepcopy(self.skill_refinements),
             "lessons": list(self.lessons),
         }
@@ -399,6 +401,13 @@ class DemoController:
                 for item in rules
                 if isinstance(item, Mapping)
             ][-int(self.max_lessons):]
+        common = memory.get("common_skills") or []
+        if isinstance(common, (list, tuple)):
+            self.common_skills = [
+                copy.deepcopy(dict(item))
+                for item in common
+                if isinstance(item, Mapping)
+            ][-5:]
         lessons = memory.get("lessons") or []
         if isinstance(lessons, (list, tuple)):
             self.lessons = [str(item) for item in lessons][-int(self.max_lessons):]
@@ -407,6 +416,7 @@ class DemoController:
         )
         return {
             "playbook": len(self.playbook),
+            "common_skills": len(self.common_skills),
             "skill_refinements": len(self.skill_refinements),
             "lessons": len(self.lessons),
         }
@@ -457,6 +467,7 @@ class DemoController:
             skill_refinements=refinements,
             playbook=dict(self.playbook) if self.playbook else None,
             outcome_ledger=outcome_ledger,
+            common_skills=list(self.common_skills),
         )
 
     def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1233,11 +1244,21 @@ class DemoController:
                 external_note=external_note,
                 playbook=dict(self.playbook) if self.playbook else None,
                 outcome_ledger=self._outcome_ledger(),
+                common_skills=list(self.common_skills),
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
             refined = reflection.get("refined_skill") or {}
             playbook = reflection.get("playbook") if isinstance(reflection.get("playbook"), dict) else {}
+            common_skills = (
+                reflection.get("common_skills")
+                if isinstance(reflection.get("common_skills"), list)
+                else []
+            )
+            if common_skills:
+                self.common_skills = [
+                    dict(item) for item in common_skills if isinstance(item, dict)
+                ][-5:]
             if playbook:
                 self.playbook = dict(playbook)
             if isinstance(refined, dict) and any(
@@ -1260,6 +1281,7 @@ class DemoController:
                     "replans": round_replans,
                     "simulation_time_s": round_sim_time,
                     "playbook": dict(playbook) if playbook else {},
+                    "common_skills": copy.deepcopy(self.common_skills),
                     "external_completion_check": bool(forced_failure),
                     "reflection": reflection,
                 }
@@ -1296,6 +1318,7 @@ class DemoController:
                 "skill_tips": reflection.get("skill_tips", {}),
                 "refined_skill": refined if isinstance(refined, dict) else {},
                 "playbook": dict(playbook) if playbook else {},
+                "common_skills": copy.deepcopy(self.common_skills),
             }
             self.conversation.append(
                 {
@@ -1320,6 +1343,12 @@ class DemoController:
                         " LLM playbook: " + json.dumps(playbook, ensure_ascii=False)
                         if playbook
                         else ""
+                    )
+                    + (
+                        " Common skills: "
+                        + json.dumps(self.common_skills, ensure_ascii=False)
+                        if self.common_skills
+                        else ""
                     ),
                 }
             )
@@ -1336,6 +1365,17 @@ class DemoController:
                 if playbook.get("reason"):
                     parts.append(f"依据: {str(playbook['reason'])[:160]}")
                 self.runner.log("learn", " · ".join(parts))
+            if self.common_skills:
+                common_parts = []
+                for item in self.common_skills[-5:]:
+                    common_parts.append(
+                        f"[{item.get('skill') or '?'}] {str(item.get('action', ''))[:140]}"
+                    )
+                self.runner.log(
+                    "learn",
+                    f"公共可迁移技能（{len(self.common_skills)} 条）: "
+                    + " | ".join(common_parts),
+                )
             if lesson or next_time or refined:
                 parts = [f"经验沉淀: {lesson}" if lesson else ""]
                 if next_time:
@@ -1871,6 +1911,7 @@ class DemoController:
                 "round_history",
                 "conversation",
                 "playbook",
+                "common_skills",
                 "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
@@ -1884,6 +1925,7 @@ class DemoController:
         self.lessons = []
         self.skill_refinements = []
         self.playbook = {}
+        self.common_skills = []
         self.transfer_source = ""
         self.round_history = []
         self._round_active = False

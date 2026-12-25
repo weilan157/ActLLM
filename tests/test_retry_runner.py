@@ -295,6 +295,15 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
                     "speed_goal": "fewer than 2 replans and 1 alignment correction",
                     "reason": "2 prior rounds succeeded with wrist+front pick; the faster trial used 1 correction",
                 },
+                "common_skills": [
+                    {
+                        "skill": "pick",
+                        "trigger": "cube visible in wrist and front views",
+                        "check": "cube between pads and closedness mid-range",
+                        "action": "re-read current cube centre, pick, verify held before carrying",
+                        "why_general": "image- and proprioception-based, no absolute coordinates",
+                    }
+                ],
             }
         )
     )
@@ -306,6 +315,9 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     assert pb["active_skills"][0]["skill"] == "pick"
     assert pb["speed_goal"].startswith("fewer than 2 replans")
     assert "faster trial" in pb["reason"]
+    common = reflection["common_skills"]
+    assert len(common) == 1 and common[0]["skill"] == "pick"
+    assert "no absolute coordinates" in common[0]["why_general"]
 
     malformed = parse_real_reflection_response(
         _json.dumps({"outcome": "partial", "playbook": {"decision": "force_my_recipe"}})
@@ -371,11 +383,13 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
         }
     ]
     controller.lessons = ["hover high; do not nudge repeatedly"]
+    controller.common_skills = common
     controller.transfer_source = ""
     memory = controller.export_memory()
     assert memory["playbook"]["decision"] == "speed_optimize"
     assert memory["skill_refinements"][0]["skill"] == "place"
     assert memory["lessons"]
+    assert memory["common_skills"][0]["skill"] == "pick"
     assert not ({"targets", "conversation", "round_history", "tcp_trace"} & set(memory))
 
     target = object.__new__(DemoController)
@@ -383,9 +397,16 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     target.playbook = {}
     target.skill_refinements = []
     target.lessons = []
+    target.common_skills = []
     target.transfer_source = ""
     counts = target.import_memory(memory, source="stack/franka+robotiq")
-    assert counts == {"playbook": len(pb), "skill_refinements": 1, "lessons": 1}
+    assert counts == {
+        "playbook": len(pb),
+        "common_skills": 1,
+        "skill_refinements": 1,
+        "lessons": 1,
+    }
     assert target.playbook["decision"] == "speed_optimize"
     assert target.skill_refinements[0]["action"] == "hover high and release promptly"
+    assert target.common_skills[0]["skill"] == "pick"
     assert target.transfer_source == "stack/franka+robotiq"

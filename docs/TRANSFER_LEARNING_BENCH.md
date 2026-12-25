@@ -147,26 +147,101 @@ XY 误差 66.8/73.6→2.55mm、TCP 路径 1.32/1.90→0.99m、多余横移 0.54/
 playbook），但几何 XY 误差 51–58mm、红块根本没叠上；说明仅凭 VLM 自评会把“看起来像”当成功。
 本基准的成功判定因此独立用红/蓝块的几何位置；LLM 只收到真实图像与自己的反思。
 
+## 5.2 改进与重测：公共可迁移技能 `common_skills` + 更严格堆叠校验
+
+第一轮迁移失败后，按“尽可能提炼公共知识点作为 skill 方便迁移”做了三项改进：
+
+1. **反思新增 `common_skills`**（1–4 条 LLM 自写的可迁移知识点）：必须有 `trigger/check/action/why_general`，
+   要求写成与机械臂/夹爪无关的视觉/本体感受条件；**禁止绝对像素、绝对 TCP 值、源机专用偏移和
+   夹爪 DOF 假设**。controller 保存在 `common_skills`，在规划/反思 prompt 中以
+   `PORTABLE COMMON SKILL LIBRARY` 呈现，可跨轮合并/修改；`export_memory()/import_memory()` 包含它。
+2. **迁移范围 `--memory-scope common`**（默认）：只传 LLM 的 `playbook + common_skills`；源机原始
+   `skill_refinements`/lessons/坐标全部不带。`playbook` 模式不带 common，`full` 保留旧的全量方式。
+3. **更严格堆叠校验 prompt**：明确“上层方块必须真实落在下层方块顶面，且水平居中在约半个方块宽内；
+   并排/桌上/仍夹持/悬空都不算成功；不得根据前一步成功标签或夹爪闭合值推断成功”，并要求至少两视角
+   确认；同时在目标测试中加入 `--external-failure-signal`（见 §5.3）。
+
+重测命令：`--source-rounds 3 --rounds 2 --targets ur10:robotiq franka_fr3:robotiq --memory-scope common --tag transfer_pilot3_common_skills`。
+
+**源任务重测（common_skills 版本）**：
+
+| 源轮 | 成功 | steps | replans | 对齐修正 | sim(s) | XY误差(mm) | 通用技能数 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **1/1** | 6 | 3 | 7 | 20.20 | 15.16 | 3 |
+| 2 | **1/1** | 2 | 0 | 1 | 10.85 | 5.64 | 3 |
+| 3 | **1/1** | 2 | 0 | 1 | 10.70 | 5.15 | 3 |
+
+重测源三轮 **3/3 成功**（旧 1/3），且第 2 轮就收敛到 2 steps / 0 replans / 1 correction /
+10.85s；公开技能 3 条（LLM 自己写的）：
+
+- **pick**：在近景画面点物体视觉中心并配合第二视角，闭合/抬升；若 closedness≈1.0 说明空夹，
+  重新张开、重读当前中心再抓；为什么通用：夹持成功用“中段 closedness + 两指间图像确认”。
+- **place**：测量到剩余 XY 偏移后，**一次按完整偏移相对移动**再重发 place，不要反复做亚厘米修正；
+  为什么通用：避免任何臂/夹爪上的对齐振荡。
+- **move**：一次性按已测偏移移动，而不是连续小修正；为什么通用：减少修正预算耗尽。
+
+**目标重测（playbook + common_skills，无源机坐标/规则）**：
+
+| 目标 | 条件 | n | 成功 | 平均steps | 平均replans | 对齐修正 | sim(s) | XY误差(mm) | TCP路径(m) | 多余横移(m) | 反转 | RMS jerk | 滑脱 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ur10:robotiq | scratch | 2 | 0/2 | 2.0 | 0.0 | 0.0 | 9.60 | 54.71 | 0.94 | 0.19 | 8.5 | 17.80 | 2.0 |
+| ur10:robotiq | transfer | 2* | 0/2 | - | - | - | - | 170.5 | - | - | - | - | 0 |
+| franka_fr3:robotiq | scratch | 2 | 0/2 | 4.0 | 2.0 | 4.0 | 23.65 | 708.79 | 6.24 | 3.09 | 20.0 | 64.35 | 6.0 |
+| franka_fr3:robotiq | transfer | 2 | 0/2 | 5.5 | 3.0 | 3.0 | 32.05 | **351.22** | 13.54 | 10.35 | 21.5 | 88.88 | 6.0 |
+
+*UR10 transfer 两次在规划阶段即失败：`two-view pixels disagree`（未执行动作），因此没有轨迹/时间可比性，
+不当作有效迁移尝试。*
+
+- 源任务：公共技能提示与更严格校验让**源内学习更快、更稳**（3/3，round2 即 2 steps/1 correction），
+  说明“提炼公共知识”对**学习本身**有效。
+- 迁移仍 **0 成功**：UR10 的 VLM 仍两次误报 `verified=True`（XY 50–59mm），transfer 又因规划
+  `two-view pixels disagree` 无法执行；fr3 transfer 的 XY 误差 708.8→351.2mm 有改善，但 sim
+  23.65→32.05s、TCP 路径 6.24→13.54m、多余横移 3.09→10.35m、反转 20→21.5、jerk 64.35→88.88、
+  滑脱 6→6，**速度/轨迹/可靠性没有改善，也没有成功**。
+- 结论：**公共知识点是必要条件，不是零样本充分的**；目标机械臂/夹爪仍需要 adaptation 轮次与
+  更可靠的“是否真的叠上”的视觉判定。
+
+## 5.3 外部二元失败反馈：修掉 VLM 假阳性对学习的污染
+
+UR10 上“VLM `verified=True` 但几何 XY 误差 50–58mm”会让 LLM 误以为成功并写入
+`speed_optimize`，污染后续 playbook。测试基准增加 `--external-failure-signal`（默认开）：
+当且仅当独立几何判据判失败、VLM 却报成功时，给 LLM 一条**二元 “NOT ACHIEVED”** 信号，触发
+`reflect_external_failure()` 的失败反思——**不传任何坐标/目标/仿真状态**；这与 `retry_runner`
+的外部二元信号相同，相当于“人/独立验收说没做成”。这是评测反馈，不是 controller 替 LLM 选配方。
+
+UR10 重测（`artifacts/learning_transfer/transfer_pilot4_external_signal/`）：
+
+- scratch round1：VLM 仍误报成功（XY 50.89mm）→ 外部信号触发失败反思，playbook 从
+  `speed_optimize` 改为 `revise`；round2 的 VLM 判定变为 `False`（不再假阳性），但 7 steps/
+  3 replans/5 corrections、XY 67.9mm、滑脱16，仍失败。
+- transfer：不再在规划阶段直接失败（两轮都执行了）：round1 5 steps/2 replans/3 corrections/
+  14.35s/XY 53.4mm/滑脱7；round2 8 steps/3 replans/0 corrections/15.75s/XY 201.8mm/滑脱6；
+  仍 0/2 成功。外部二元信号修正了“假成功学习”，但并不能让公共技能跨构型直接成功。
+
 ## 6. 局限与下一步
 
 - 每格只有 2 轮、1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
 - 源 `stack` 成功判据是“红块在蓝块上”几何条件；与 env 自带 `sim_task_success` 并存但分开记录。
-- VLM 最终校验对 UR10 出现 4/4 假阳性；后续必须在自动评测里用独立几何指标（本轮已用），
-  并研究让 VLM 复核“是否真的叠上”的 prompt/多视角证据；不能把 `verified_success` 当迁移成功。
-- 跨构型零样本语义迁移目前未成立；可能需要目标上的 adaptation 轮次（在本机 2 轮内不够）、
-  或更明确的 embodiment 条件——由 LLM 在看到目标图像后自行重写 active_skills。
-- `ability` 多指手和 `umi` 1-DOF 的夹持物理不同；`umi` 是对照（同 franka、不同 1-DOF 夹爪）。
+- VLM 最终校验对 UR10 在 pilot1 4/4 假阳性、pilot3 scratch 仍 2/2 假阳性；仅加严“上层方块必须
+  居中落在下层顶面”的 verify prompt 不足，必须用独立几何指标做外部分级验收（本轮已用）。
+  `--external-failure-signal` 能把假成功转成失败反思（pilot4：playbook 从 speed_optimize 改 revise，
+  下一轮 VLM 不再假阳性），但真实机器人需要独立视觉/夹爪/人类验收，不能把 `verified_success` 当成功。
+- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3** 且第 2 轮即 2 steps/10.85s，
+  但 UR10（规划 two-view 校验失败 / 执行后 XY 53–202mm）与 fr3（0/2，XY 708.8→351.2mm 但路径/
+  sim/滑脱更差）仍未成功。公共知识是必要条件，不是零样本充分条件；需要目标上的 adaptation
+  轮次（本机 2 轮不够）与 embodiment 条件。
+- `ability` 多指手和 `umi` 1-DOF 的夹持物理不同；`ability` 0/2 且 transfer 更差；`umi` scratch
+  0/2（路径 23m、反转57）且 transfer 两次 GLError 无效，不作为迁移结论。
 
 ## 7. 验证与日志
 
 - `tests/test_transfer_learning_metrics.py`：3 项纯指标单测（堆叠成功/XY-Z 误差；TCP 路径/多余横移/
   方向反转/jerk；arm:gripper 解析）。
-- `tests/test_retry_runner.py` 6 项含语义记忆 `export_memory()/import_memory()`（只含 playbook/
-  rules/lessons，不含坐标/target/conversation/outcome）。
-- 全量收集 **413 项**：**412 passed / 1 个 OpenGL 清理 flake**（该测试单独重跑通过），覆盖率
-  **80.19%**（12966 statements）；日志 `artifacts/logs/pytest-transfer-final.log`。
-- 本次实际运行结果：`artifacts/learning_transfer/transfer_pilot_1225/SUMMARY.md`、
-  `artifacts/learning_transfer/transfer_pilot2_playbook_only/SUMMARY.md` 及对应 `results.json`
-  （含每轮 TCP trace、事件、playbook、metrics）。
+- `tests/test_retry_runner.py` 6 项含语义记忆 `export_memory()/import_memory()`（playbook/
+  common_skills/rules/lessons，不含坐标/target/conversation/outcome）与 common_skills 解析。
+- 全量收集 **413 项**：**413 passed（0 failed）**，覆盖率
+  **80.27%**（13022 statements）；日志 `artifacts/logs/pytest-common-skills-final.log`。
+- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal}/SUMMARY.md`
+  及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设
   `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test`（仅测试/实验用途）。

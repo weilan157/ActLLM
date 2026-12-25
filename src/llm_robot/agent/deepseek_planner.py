@@ -177,6 +177,7 @@ class DexSuitePlanner:
         skill_refinements: Optional[list[dict[str, Any]]] = None,
         playbook: Optional[dict[str, Any]] = None,
         outcome_ledger: Optional[list[dict[str, Any]]] = None,
+        common_skills: Optional[list[dict[str, Any]]] = None,
     ) -> DemoPlan:
         """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
         if not self._deepseek_ready:
@@ -197,6 +198,7 @@ class DexSuitePlanner:
                 skill_refinements=skill_refinements,
                 playbook=playbook,
                 outcome_ledger=outcome_ledger,
+                common_skills=common_skills,
             )
             # Deterministic validation can reject a grounded plan (e.g. a
             # single-view move, a pixel outside the workspace or a two-view
@@ -553,6 +555,7 @@ class DexSuitePlanner:
         external_note: str = "",
         playbook: Optional[dict[str, Any]] = None,
         outcome_ledger: Optional[list[dict[str, Any]]] = None,
+        common_skills: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
@@ -574,6 +577,7 @@ class DexSuitePlanner:
                 external_note=external_note,
                 playbook=playbook,
                 outcome_ledger=outcome_ledger,
+                common_skills=common_skills,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             reflection = parse_real_reflection_response(

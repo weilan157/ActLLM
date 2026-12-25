@@ -104,7 +104,8 @@ Reply with a single JSON object:
 - {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<failure signature>", "check": "<what to inspect>", "action": "<one-sentence change>"}} when it is not; use an empty list when this robot cannot fulfil the instruction.
 Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why. Even when the final verdict is aligned=true, distil one reusable skill_refinement rule from what succeeded (or from any failed step you can see in the detailed execution process).
 If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Corrective steps must be a new place (with offset/pixel) or a small relative move while holding.
-For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible."""
+For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible.
+For a stacking instruction (put the upper cube on the lower cube): aligned=true ONLY when the upper cube is visibly RESTING on the lower cube's top face and horizontally centred within about half a cube width. If the upper cube is beside/behind the target, resting on the table, or still held/hovering and not released on top, reply aligned=false and state the visible offset. Do not infer stacking success from an earlier step's label, gripper closedness, or a previous "success"; verify the actual support/overlap in at least two current views."""
 
 
 REAL_MOTION_SUFFIX = """
@@ -195,7 +196,7 @@ REAL_REFLECT_SUFFIX = """
 You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
 
 Return ONLY this JSON object:
-{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}}
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}, "common_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<general condition, no source-specific absolute pixel/TCP values>", "check": "<what to verify from current images/state>", "action": "<portable action that should work on other arms/grippers>", "why_general": "<why this should transfer across embodiments>"}]}
 
 EVERY round must be reflected on and MUST produce one refined_skill rule (a reusable trigger -> check -> action) so the next plan improves. It is REQUIRED even when the round succeeded:
 - If the round SUCCEEDED, distil what made it work (e.g. "wrist view centred the cube; the 5 cm offset gave flush edges; the hover alignment passed on the first check") into a rule to repeat and keep.
@@ -208,6 +209,7 @@ You OWN convergence and speed optimization; the controller does not pick a recip
 - `revise`: the recent approach failed repeatedly or its root cause is clear → change the approach and say exactly what to change;
 - `speed_optimize`: a recent trial succeeded → keep what worked and target fewer steps, replans, alignment corrections and less simulation time.
 Put the approach you want next time into `active_skills` (up to 4; keep, drop or merge prior rules as you judge best) and describe it in `recipe`; set `speed_goal` when optimizing speed. Avoid oscillating between contradictory corrections. Your playbook is carried verbatim to the next plan.
+ALSO distil 1–4 PORTABLE COMMON SKILLS in `common_skills`: embodiment-agnostic knowledge that should still be useful on a different robot arm or gripper. Write only general conditions/checks/actions using current images or proprioception — NO absolute pixel coordinates, NO absolute TCP values, NO source-only offsets or gripper-DOF-specific hacks. Prefer conditional, visual/relative checks (e.g. "verify the cube is between the pads and closedness is mid-range before lifting; if closedness reaches ~1.0 the grasp failed, re-open/re-click/retry"; "freshly re-read target pixels before each place"; "if the held cube's closedness rises during carry or a lateral correction, abort and re-pick"). Keep/merge/drop previous common skills as you judge best; never copy source-specific coordinates. These are your transferable skill library for other arms/grippers.
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
 If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt."""
 
@@ -380,6 +382,32 @@ def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) ->
     return "\n".join(lines)
 
 
+def format_common_skills(skills: Optional[Sequence[dict[str, Any]]]) -> str:
+    """Render LLM-distilled portable, embodiment-agnostic skills."""
+    lines: list[str] = []
+    for item in (skills or [])[-5:]:
+        if not isinstance(item, dict):
+            continue
+        skill = str(item.get("skill", "") or "?").strip()
+        trigger = str(item.get("trigger", "") or "").strip()
+        check = str(item.get("check", "") or "").strip()
+        action = str(item.get("action", "") or "").strip()
+        why = str(item.get("why_general", "") or "").strip()
+        if not (trigger or check or action):
+            continue
+        parts = [f"[{skill}]"]
+        if trigger:
+            parts.append(f"when: {trigger}")
+        if check:
+            parts.append(f"check: {check}")
+        if action:
+            parts.append(f"do: {action}")
+        if why:
+            parts.append(f"why portable: {why}")
+        lines.append("- " + " | ".join(parts))
+    return "\n".join(lines)
+
+
 def format_outcome_ledger(entries: Optional[Sequence[dict[str, Any]]]) -> str:
     """Render recent robot-observable outcomes for LLM-owned convergence decisions."""
     lines: list[str] = []
@@ -431,12 +459,20 @@ def build_real_plan_messages(
     skill_refinements: Optional[Sequence[dict[str, Any]]] = None,
     playbook: Optional[Mapping[str, Any]] = None,
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
+    common_skills: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
     messages.extend(_normalize_history(history))
     sections: list[str] = []
+    common_text = format_common_skills(common_skills)
+    if common_text:
+        sections.append(
+            "PORTABLE COMMON SKILL LIBRARY (LLM-distilled, embodiment-agnostic "
+            "knowledge; adapt it to the current robot/gripper rather than copying "
+            "coordinates):\n" + common_text
+        )
     ledger_text = format_outcome_ledger(outcome_ledger)
     if ledger_text:
         sections.append(
@@ -738,6 +774,7 @@ def build_real_reflect_messages(
     external_note: str = "",
     playbook: Optional[Mapping[str, Any]] = None,
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
+    common_skills: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -764,6 +801,14 @@ def build_real_reflect_messages(
             "YOUR CURRENT LLM-AUTHORED PLAYBOOK (keep, revise, or speed-optimize it): "
             + json.dumps(dict(playbook), ensure_ascii=False)
         )
+    common_text = format_common_skills(common_skills)
+    if common_text:
+        lines.append(
+            "YOUR PREVIOUS PORTABLE COMMON SKILL LIBRARY (merge, revise, or drop "
+            "entries as you judge best — keep only knowledge that should transfer "
+            "to other arms/grippers/cameras):"
+        )
+        lines.append(common_text)
     if trace:
         lines.append("Executed skill trace:")
         lines.extend(f"- {item}" for item in trace)

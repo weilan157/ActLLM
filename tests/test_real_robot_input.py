@@ -1499,6 +1499,15 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
                 "speed_goal": "fewer replans and alignment corrections",
                 "reason": "round 1 succeeded; reuse it and reduce corrections",
             },
+            "common_skills": [
+                {
+                    "skill": "pick",
+                    "trigger": "cube visible in wrist and front views",
+                    "check": "cube between pads; closedness mid-range",
+                    "action": "re-read current cube centre and verify the grasp before lifting",
+                    "why_general": "uses only current images and gripper state; works on any arm/gripper",
+                }
+            ],
         },
     )
     controller = DemoController(
@@ -1538,10 +1547,13 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         # next plan sees it plus the outcome ledger, never a hardcoded selection.
         assert controller.playbook["decision"] == "speed_optimize"
         assert "high-hover placement" in controller.playbook["recipe"]
+        assert controller.common_skills and controller.common_skills[0]["skill"] == "pick"
         assert any(
             "YOUR LLM-AUTHORED PLAYBOOK" in _joined_text(call)
             and "speed_optimize" in _joined_text(call)
             and "YOUR OUTCOME LEDGER" in _joined_text(call)
+            and "PORTABLE COMMON SKILL LIBRARY" in _joined_text(call)
+            and "works on any arm/gripper" in _joined_text(call)
             and "steps=" in _joined_text(call)
             for call in scripted.calls
         )
@@ -1551,12 +1563,14 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         saved_lessons = list(controller.lessons)
         saved_conversation = list(controller.conversation)
         saved_playbook = dict(controller.playbook)
+        saved_common = [dict(item) for item in controller.common_skills]
         saved_turns = controller.turn_count
         controller.reset(keep_memory=True)
         assert controller.skill_refinements == saved_refinements
         assert controller.lessons == saved_lessons
         assert controller.conversation == saved_conversation
         assert controller.playbook == saved_playbook
+        assert controller.common_skills == saved_common
         assert controller.turn_count == saved_turns
         assert controller.runner.plan is None and controller.runner.verified_success is None
     finally:

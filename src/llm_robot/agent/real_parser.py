@@ -516,6 +516,24 @@ def _normalize_playbook(raw: Any) -> dict[str, Any]:
     return playbook
 
 
+def _normalize_common_skills(raw: Any) -> list[dict[str, str]]:
+    """Normalize LLM-distilled embodiment-agnostic skills (for transfer)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in list(raw)[:5]:
+        base = _normalize_skill_refinement(item)
+        if not base:
+            continue
+        why = ""
+        if isinstance(item, Mapping):
+            why = str(
+                item.get("why_general", item.get("why", item.get("portable", "")))
+            ).strip()[:300]
+        out.append({**base, "why_general": why})
+    return out
+
+
 def parse_real_feedback_response(
     raw: str,
     *,
@@ -734,6 +752,7 @@ def parse_real_reflection_response(
         "skill_tips": tips,
         "refined_skill": _normalize_skill_refinement(payload.get("refined_skill")),
         "playbook": _normalize_playbook(payload.get("playbook")),
+        "common_skills": _normalize_common_skills(payload.get("common_skills")),
         "source": source,
         "latency_ms": latency_ms,
         "model": model,

@@ -244,6 +244,40 @@ def _event_counters(events: Sequence[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+def _apply_external_failure_signal(
+    controller: DemoController, rec: dict[str, Any]
+) -> dict[str, Any]:
+    """Benchmark-only binary not-achieved signal for VLM false positives.
+
+    The independent geometric stack check is never sent as coordinates or
+    simulator state.  If the VLM claimed success but geometry says the red cube
+    is not centred on the blue cube, the LLM gets one binary "not achieved"
+    signal to force a failure-focused reflection (same contract as the retry
+    runner).  This is evaluator feedback, not a hardcoded recipe choice.
+    """
+    if rec.get("stack_success") or rec.get("verified_success") is not True:
+        return rec
+    try:
+        reflection = controller.reflect_external_failure(
+            "An independent geometric completion check reports the red cube is NOT "
+            "resting centred on the blue cube. Do not assume the task succeeded; "
+            "inspect the current images and detailed process, find the real failure, "
+            "and revise your playbook and common skills."
+        )
+        if reflection:
+            rec["external_signal"] = "not_achieved_geometry"
+            rec["playbook_before_external"] = rec.get("playbook")
+            rec["external_failure_reflection"] = _jsonable(reflection)
+            rec["playbook"] = _jsonable(dict(controller.playbook))
+            rec["common_skills"] = _jsonable(list(controller.common_skills))
+            rec["skill_refinements"] = _jsonable(list(controller.skill_refinements))
+            rec["lessons"] = list(controller.lessons)
+            rec["round"] = int(controller.turn_count)
+    except Exception as exc:
+        rec["external_failure_reflection_error"] = f"{type(exc).__name__}: {exc}"
+    return rec
+
+
 def run_round(
     controller: DemoController,
     instruction: str,
@@ -319,6 +353,9 @@ def run_round(
             ),
             "event_counters": _event_counters(events),
             "playbook": _jsonable(dict(getattr(controller, "playbook", {}) or {})),
+            "common_skills": _jsonable(
+                list(getattr(controller, "common_skills", []) or [])
+            ),
             "skill_refinements": _jsonable(
                 list(getattr(controller, "skill_refinements", []) or [])
             ),
@@ -403,6 +440,7 @@ def _write_report(state: dict[str, Any], report_path: Path) -> None:
     lines.append(f"- 生成时间: {state.get('generated_at', '')}")
     lines.append(f"- 运行 tag: {state.get('tag', '')}")
     lines.append(f"- 指令: {state.get('instruction', '')}")
+    lines.append(f"- 迁移范围: {state.get('config', {}).get('memory_scope', '')}")
     lines.append(
         "- 成功判据: 红块中心距蓝块中心 ≤ 25mm 且 z 在蓝块顶面 + 一块高度 ±18mm "
         "（独立几何评估，不进入 LLM）；同时记录 env `sim_task_success`。\n"
@@ -528,15 +566,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--conditions", nargs="*", default=["scratch", "transfer"], choices=["scratch", "transfer"])
     parser.add_argument(
         "--memory-scope",
-        choices=["full", "playbook"],
-        default="full",
-        help="transfer scope: full = playbook+skill_refinements+lessons; playbook = LLM-authored playbook/active_skills only",
+        choices=["full", "playbook", "common"],
+        default="common",
+        help="transfer scope: full = playbook+skill_refinements+lessons; playbook = LLM-authored playbook/active_skills only; common = playbook + LLM-distilled portable common_skills (default)",
     )
     parser.add_argument("--instruction", default=STACK_INSTRUCTION)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--camera-size", type=int, default=240)
     parser.add_argument("--max-replans", type=int, default=3)
     parser.add_argument("--max-ticks", type=int, default=6000)
+    parser.add_argument(
+        "--no-external-failure-signal",
+        dest="external_failure_signal",
+        action="store_false",
+        default=True,
+        help="do not send the benchmark binary not-achieved signal when VLM success conflicts with geometry",
+    )
     parser.add_argument("--tag", default="")
     parser.add_argument("--out-dir", default=str(ROOT / "artifacts" / "learning_transfer"))
     args = parser.parse_args(argv)
@@ -566,6 +611,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "seed": int(args.seed),
             "camera_size": int(args.camera_size),
             "max_replans": int(args.max_replans),
+            "external_failure_signal": bool(args.external_failure_signal),
             "stack_xy_tolerance_mm": STACK_XY_TOL_MM,
             "stack_z_tolerance_mm": STACK_Z_TOL_MM,
             "note": "LLM receives only real observations, its semantic memory, playbook and outcome ledger; evaluation metrics are never sent to it.",
@@ -616,6 +662,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if r > 1:
                     controller.reset(seed=args.seed, keep_memory=True)
                 rec = run_round(controller, args.instruction, max_ticks=args.max_ticks)
+                if args.external_failure_signal:
+                    rec = _apply_external_failure_signal(controller, rec)
                 rounds.append(rec)
                 print(
                     f"  source round {r}: success={rec.get('stack_success')} "
@@ -668,13 +716,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 if condition == "transfer" and source_memory:
                     transfer_memory = source_memory
-                    if args.memory_scope == "playbook":
+                    if args.memory_scope in {"playbook", "common"}:
                         # The LLM's own distilled playbook/active_skills is the
                         # transferable policy; raw source-specific rules are
                         # intentionally withheld in this condition.
                         transfer_memory = dict(source_memory)
                         transfer_memory["skill_refinements"] = []
                         transfer_memory["lessons"] = []
+                    if args.memory_scope == "playbook":
+                        transfer_memory["common_skills"] = []
                     imported = controller.import_memory(
                         transfer_memory,
                         source=f"{args.source_env}/{args.source_manipulator}+{args.source_gripper}",
@@ -686,6 +736,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     if r > 1:
                         controller.reset(seed=args.seed, keep_memory=True)
                     rec = run_round(controller, args.instruction, max_ticks=args.max_ticks)
+                    if args.external_failure_signal:
+                        rec = _apply_external_failure_signal(controller, rec)
                     rec["condition"] = condition
                     rec["target"] = target_key
                     rounds_out.append(rec)
