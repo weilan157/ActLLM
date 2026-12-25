@@ -16,7 +16,7 @@ import base64
 import io
 import json
 from dataclasses import replace
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -195,7 +195,7 @@ REAL_REFLECT_SUFFIX = """
 You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
 
 Return ONLY this JSON object:
-{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}}
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}}
 
 EVERY round must be reflected on and MUST produce one refined_skill rule (a reusable trigger -> check -> action) so the next plan improves. It is REQUIRED even when the round succeeded:
 - If the round SUCCEEDED, distil what made it work (e.g. "wrist view centred the cube; the 5 cm offset gave flush edges; the hover alignment passed on the first check") into a rule to repeat and keep.
@@ -203,6 +203,11 @@ EVERY round must be reflected on and MUST produce one refined_skill rule (a reus
 - Do NOT restate the raw log; distil it into the single most useful actionable change (e.g. "after carry, the held cube was occluded at hover and the raised view did not reveal the target -> next time inspect from the overhead view before placing", or "the wrist image showed the cube slipping out while aligning -> next time re-pick before placing").
 - If the same skill failed more than once in the round, state explicitly that repeating it is useless and what must change first.
 - skill_tips must stay short (<120 chars per key).
+You OWN convergence and speed optimization; the controller does not pick a recipe for you. The outcome ledger gives your previous rounds' success/failure, steps, replans, alignment corrections and simulation time, plus your previous playbook. Decide explicitly:
+- `keep`: a recent trial succeeded and you want to reuse its approach (a single later failure does not automatically invalidate a working recipe; judge the whole ledger);
+- `revise`: the recent approach failed repeatedly or its root cause is clear → change the approach and say exactly what to change;
+- `speed_optimize`: a recent trial succeeded → keep what worked and target fewer steps, replans, alignment corrections and less simulation time.
+Put the approach you want next time into `active_skills` (up to 4; keep, drop or merge prior rules as you judge best) and describe it in `recipe`; set `speed_goal` when optimizing speed. Avoid oscillating between contradictory corrections. Your playbook is carried verbatim to the next plan.
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
 If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt."""
 
@@ -364,7 +369,7 @@ def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) ->
         action = str(item.get("action", "")).strip()
         if not (trigger or check or action):
             continue
-        parts = [f"[{skill or '?'}]" + (" [PROVEN]" if item.get("proven") else "")]
+        parts = [f"[{skill or '?'}]"]
         if trigger:
             parts.append(f"when: {trigger}")
         if check:
@@ -372,6 +377,32 @@ def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) ->
         if action:
             parts.append(f"do: {action}")
         lines.append("- " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+def format_outcome_ledger(entries: Optional[Sequence[dict[str, Any]]]) -> str:
+    """Render recent robot-observable outcomes for LLM-owned convergence decisions."""
+    lines: list[str] = []
+    for item in (entries or [])[-8:]:
+        if not isinstance(item, dict):
+            continue
+        outcome = str(item.get("outcome", "") or "").strip()
+        if not outcome:
+            outcome = "success" if item.get("verified_success") is True else "not_success"
+        parts = [
+            f"round {item.get('round', '?')}: {outcome}",
+            f"steps={item.get('steps', '?')}",
+            f"replans={item.get('replans', '?')}",
+            f"align_corrections={item.get('alignment_corrections', '?')}",
+            f"sim_time={item.get('simulation_time_s', '?')}s",
+        ]
+        action = str(item.get("refined_action", "") or "").strip()
+        lesson = str(item.get("lesson", "") or "").strip()
+        if action:
+            parts.append(f"refined_skill: {action[:220]}")
+        elif lesson:
+            parts.append(f"lesson: {lesson[:220]}")
+        lines.append("- " + "; ".join(parts))
     return "\n".join(lines)
 
 
@@ -398,21 +429,41 @@ def build_real_plan_messages(
     workspace_max: np.ndarray,
     history: Optional[Sequence[dict[str, Any]]] = None,
     skill_refinements: Optional[Sequence[dict[str, Any]]] = None,
+    playbook: Optional[Mapping[str, Any]] = None,
+    outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
     messages.extend(_normalize_history(history))
-    trailing = f"Instruction: {instruction}"
+    sections: list[str] = []
+    ledger_text = format_outcome_ledger(outcome_ledger)
+    if ledger_text:
+        sections.append(
+            "YOUR OUTCOME LEDGER (previous rounds, robot-observable metrics only — "
+            "you own convergence and speed decisions):\n" + ledger_text
+        )
+    if isinstance(playbook, Mapping) and playbook:
+        sections.append(
+            "YOUR LLM-AUTHORED PLAYBOOK from the previous reflection "
+            "(you decide whether to keep it, revise it, or speed-optimize it):\n"
+            + json.dumps(dict(playbook), ensure_ascii=False)
+        )
     refinement_text = format_skill_refinements(skill_refinements)
     if refinement_text:
-        trailing = (
-            "Learned skill refinements (PROVEN = verified successful recipe for this instruction; "
-            "reuse it first and try to finish faster; non-PROVEN notes are exploratory):\n"
+        sections.append(
+            "Learned skill refinements from earlier rounds "
+            "(choose what to apply using the outcome ledger; these are guidance, not hard rules):\n"
             + refinement_text
-            + "\n\n"
-            + trailing
         )
+    sections.append(
+        "Convergence and speed are YOUR decision. After a success, prefer the approach that "
+        "worked and try to finish with fewer steps, fewer replans, fewer alignment corrections, "
+        "and less simulation time. After a failure, adapt or switch based on the newest "
+        "reflection and ledger instead of repeating a failing approach or oscillating between "
+        "contradictory corrections. Decide explicitly in your next reflection playbook."
+    )
+    trailing = "\n\n".join(sections + [f"Instruction: {instruction}"])
     messages.append(
         {
             "role": "user",
@@ -685,6 +736,8 @@ def build_real_reflect_messages(
     alignment_history: Optional[Sequence[dict[str, Any]]] = None,
     failure_process: Optional[Any] = None,
     external_note: str = "",
+    playbook: Optional[Mapping[str, Any]] = None,
+    outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -699,6 +752,17 @@ def build_real_reflect_messages(
         lines.append(
             "EXTERNAL COMPLETION CHECK (binary retry signal only; no simulator state or object "
             f"coordinates were provided): NOT ACHIEVED — {external_note}"
+        )
+    ledger_text = format_outcome_ledger(outcome_ledger)
+    if ledger_text:
+        lines.append(
+            "YOUR OUTCOME LEDGER (previous rounds, robot-observable metrics only):"
+        )
+        lines.append(ledger_text)
+    if isinstance(playbook, Mapping) and playbook:
+        lines.append(
+            "YOUR CURRENT LLM-AUTHORED PLAYBOOK (keep, revise, or speed-optimize it): "
+            + json.dumps(dict(playbook), ensure_ascii=False)
         )
     if trace:
         lines.append("Executed skill trace:")
@@ -729,6 +793,8 @@ def build_real_reflect_messages(
     lines.append("")
     lines.append(
         "Inspect the CURRENT final images/state and write one concrete lesson for future rounds. "
+        "You own convergence and speed: compare the outcome ledger and current playbook, "
+        "then write your updated playbook (active_skills/recipe/speed_goal/reason). "
         "Return only the reflection JSON."
     )
     lines.append(f"Instruction: {instruction}")

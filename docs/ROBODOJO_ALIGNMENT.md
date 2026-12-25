@@ -184,10 +184,10 @@ SR/Score 分母；聚合按 **task → dimension → overall** 宏平均，并�
 这意味着：**只要拿到真实 RoboDojo 逐 episode 结果，我们就可以不造假地计算上表中的口径**。
 
 **全量验证（2026-12-25 拉取最新 runtime/安全/运动策略模块与任务级重试后）**：`tests` 全量收集
-**410 项**；带覆盖率运行 **408 passed, 2 failed, 40 warnings in 391.35s**（2 个 failed 为
-Genesis/OpenGL 清理 flake，单独重跑均通过；`llm_robot.benchmarks.robodojo` 行覆盖 91%，
-全仓 79.99%，12921 statements）；20 项 RoboDojo 测试全部通过，此前回归无失败。日志：
-`artifacts/logs/pytest-convergence-final.log`（最新）、
+**410 项**；带覆盖率运行 **409 passed, 1 failed, 40 warnings in 415.71s**（1 个 failed 为
+Genesis/OpenGL 清理 flake，单独重跑通过；`llm_robot.benchmarks.robodojo` 行覆盖 91%，
+全仓 80.19%，12946 statements）；20 项 RoboDojo 测试全部通过，此前回归无失败。日志：
+`artifacts/logs/pytest-llm-playbook-final.log`（最新）、
 `artifacts/logs/pytest-video-compression.log`、
 `artifacts/logs/pytest-robodojo-alignment.log`（RoboDojo 单独加入时）。
 

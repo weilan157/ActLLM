@@ -485,6 +485,37 @@ def _normalize_skill_refinement(raw: Any) -> dict[str, str]:
     return {"skill": skill, "trigger": trigger, "check": check, "action": action}
 
 
+def _normalize_playbook(raw: Any) -> dict[str, Any]:
+    """Normalize the LLM-authored convergence/speed playbook (never decides itself)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    decision = str(raw.get("decision", "")).strip().lower()
+    aliases = {
+        "repeat_success": "keep",
+        "speed": "speed_optimize",
+        "optimize": "speed_optimize",
+        "change": "revise",
+    }
+    decision = aliases.get(decision, decision)
+    if decision not in {"keep", "revise", "speed_optimize"}:
+        decision = ""
+    active: list[dict[str, str]] = []
+    for item in list(raw.get("active_skills") or [])[:4]:
+        rule = _normalize_skill_refinement(item)
+        if rule:
+            active.append(rule)
+    playbook = {
+        "decision": decision,
+        "recipe": str(raw.get("recipe", "")).strip()[:600],
+        "active_skills": active,
+        "speed_goal": str(raw.get("speed_goal", "")).strip()[:300],
+        "reason": str(raw.get("reason", "")).strip()[:400],
+    }
+    if not (playbook["recipe"] or active or playbook["speed_goal"] or playbook["reason"]):
+        return {}
+    return playbook
+
+
 def parse_real_feedback_response(
     raw: str,
     *,
@@ -702,6 +733,7 @@ def parse_real_reflection_response(
         "next_time": str(payload.get("next_time", "")).strip()[:500],
         "skill_tips": tips,
         "refined_skill": _normalize_skill_refinement(payload.get("refined_skill")),
+        "playbook": _normalize_playbook(payload.get("playbook")),
         "source": source,
         "latency_ms": latency_ms,
         "model": model,

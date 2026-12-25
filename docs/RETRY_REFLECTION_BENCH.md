@@ -127,13 +127,13 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 ## 5. 测试与限制
 
 - `tests/test_retry_runner.py`：6 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
-  外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset、PROVEN 配方
-  冻结/失败不覆盖/更快成功才替换/不同指令不套用）。
+  外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset、LLM playbook
+  保留/修订/提速决策与 outcome ledger 解析）。
 - `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
   保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **410 项**；最近带覆盖率运行 **408 passed, 2 failed, 40 warnings in 391.35s**
-  （2 failed 为 OpenGL 清理 flake，单独重跑均通过；全仓 79.99%，`agent/retry_runner.py`
+- 全量收集 **410 项**；最近带覆盖率运行 **409 passed, 1 failed, 40 warnings in 415.71s**
+  （1 failed 为 OpenGL 清理 flake，单独重跑通过；全仓 80.19%，`agent/retry_runner.py`
   87%、`agent/orchestrator.py` 86%）。新增 6 项重试单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
   修复旧 `stack_place` 回归（真实多模态默认仍 `llm_ik`）。
@@ -183,49 +183,40 @@ replan 后失败；成功轮学到的倾向不会自动带过去。
 fake controller 验证：失败→自动重试→成功、`reset(keep_memory=True)` 保留 1 条 skill、
 UI 重置后技能仍在、重试用尽后停止（2 项均通过）。
 
-## 7. 为什么“成功后越优化越差”以及收敛/速度优化（2026-12-25 追加）
+## 7. 收敛与速度：从硬编码冻结改为 LLM 自己决策（2026-12-25 第二次修正）
 
-### 7.1 日志诊断：成功配方被后续失败规则覆盖
+### 7.1 为什么上一版“PROVEN 冻结”更差，已撤回
 
-用户 `stack` 日志（轮 1–12）里可见：
+第一版收敛修复把“成功后冻结成功配方、失败不覆盖、成本更小才替换”写成了确定性逻辑。实际跑出来更差：
 
-- 第 3、5、6、12 轮最终 `task_success=True`，其中第 3 轮成功前还经历了 4 次 pick 失败；
-  第 12 轮成功时只用了 2 步 + 2 次对齐检查（`t=10.90s`），比第 3 轮（`t=14.50s`）快；
-- 但第 4、7、8–11 轮又失败，每轮反思继续产出新的 `place/pick/move` 规则；建议在
-  “最多一次 ±1–2cm 修正”“不要修正直接 re-pick”“换 overhead+front / 用高 hover”
-  之间来回变化，且 `skill_refinements` 只有最后 6 条、每轮都会被新规则覆盖/挤掉；
-- 规划 prompt 过去把这些规则写成 “from earlier failures”，而最近的失败轮会不断累积，
-  成功轮规则既没有被保护，也没有“哪套配方成功、成本多少”的记录。于是越重试、失败规则
-  越多，plan 越倾向执行上一轮失败后的临时建议，成功配方被冲掉 → 不收敛。
+- controller 按 `(steps, replans+对齐修正, sim_time)` 替 LLM 选了 PROVEN 配方，后续规划只给 PROVEN 规则和成功轮 review；
+- 日志里第 2 轮起反复出现 `本轮未通过：保留 PROVEN 最优配方，失败探索规则不会覆盖它`；模型看不到失败轮刚学到的“连续 y 微调会滑脱、应换 overhead/front 或重新居中”等反思，只能一遍遍重放同一 pick/place 配方，接着在同样位置滑脱、修正、抖动失败；
+- 失败不是证据不足，而是 LLM 的新观察被硬编码过滤掉了。**配方选择、收敛、何时提速是语义判断，不该由成本阈值或冻结策略替 LLM 决定。**
 
-### 7.2 修复：PROVEN 成功配方 + 速度成本 + 失败不覆盖
+已删除 `proven_skills`、`best_success`、`_maybe_promote_success_recipe`、`_speed_cost`、`_plan_memory` 及配方过滤/PROVEN prompt；本地 `.env` 中收紧对齐预算的 `LLM_ROBOT_MAX_ALIGN_CORRECTIONS=2/RAISES=1` 覆盖也已移除（恢复代码默认 4/2）。安全层 `ReleaseInterlock` / workspace / 碰撞/时间保护仍是确定性硬约束，但**策略、学习、选配方、收敛和速度目标全部交给 LLM**。
 
-在 `DemoController` 内新增（并跨 `reset(keep_memory=True)`、UI “重置环境”保留）：
+### 7.2 现在：LLM-owned `playbook` + `outcome ledger`
 
-- `proven_skills`：当前指令下**已验证成功**的技能规则快照（`proven=True`）；
-  `proven_instruction` 把配方限定在同一指令；`proven_review` 只保留该成功轮的 review。
-- `best_success` / `_speed_cost()`：速度成本按字典序比较
-  `(steps, replans + alignment_corrections, simulation_time_s)`，越小越好。
-- `_maybe_promote_success_recipe(verified)`：
-  - `verified=True` 时，取**当前成功轮**产生的规则；若尚无配方或本次成本更小，则设为
-    PROVEN 并更新 `best_success`；若本次成功更慢（更多步骤/修正/仿真时间），**保留原配方**，
-    记录 `本次成功未更快...保留原 PROVEN 配方`；
-  - 任何失败轮（`verified!=True`）只记录探索笔记，**不覆盖** PROVEN 配方。
-- `_plan_memory()`：有 PROVEN 配方且指令一致时，规划只带 PROVEN 规则 + 一条
-  `best_recipe` 速度优化提示 + 成功轮 review；失败轮规则仍写入
-  `skill_refinements`/`skill_memory` 供学习和反思，但**不再进入 prompt**。
-  指令改变时自动不套用旧指令配方。
-- 规划 prompt 的规则标题改为 `Learned skill refinements (PROVEN = verified successful recipe ... reuse it first and try to finish faster; non-PROVEN notes are exploratory)`；
-  `format_skill_refinements` 给规则加 `[PROVEN]` 标签。
+每轮反思 JSON 新增必填 `playbook`，由 LLM 自己写：
 
-预期 UI 日志：
+```json
+{"decision": "keep"|"revise"|"speed_optimize",
+ "recipe": "<the approach to reuse or change>",
+ "active_skills": [{"skill": "pick|place|...", "trigger": "...", "check": "...", "action": "..."}],
+ "speed_goal": "<after success: fewer steps/replans/alignment corrections/simulation time>",
+ "reason": "<why, citing the outcome ledger>"}
+```
 
-- 成功后：`[learn] PROVEN 最优配方已更新（N 条）：steps=..., replans+align_corrections=..., sim_time=...s；之后优先复用，只有更快的验证成功才替换，失败不会覆盖`；
-- 后续更慢的成功：`[learn] 本次成功未更快...保留原 PROVEN 配方`；
-- 失败/重试：`[learn] 本轮未通过：保留 PROVEN 最优配方，失败探索规则不会覆盖它`。
+- `keep`：重用最近成功做法；`revise`：失败后换做法；`speed_optimize`：成功后保留有效做法并往更少步骤、更少重规划、更少对齐修正、更少仿真时间优化。
+- `controller.playbook` **原样保存** LLM 的决策，不做成本比较、不做冻结、不自动替换。`reset(keep_memory=True)` / UI“重置环境”保留 playbook；普通 reset/切换环境清空。
+- **outcome ledger**：最近 8 轮机器人可观测结果（`outcome`、`verified_success`、`steps`、`replans`、`alignment_checks`、`alignment_corrections`、`simulation_time_s`、`lesson`、`refined_action`）。不含目标坐标、仿真 target/task_success。
+- 规划 prompt 同时携带：outcome ledger、上一轮 LLM playbook、所有最近 `skill_refinements`、历史 review；明确说明“这些是 LLM 自己的记录，供你判断如何收敛/提速”，不再写“PROVEN 必须先用”或“失败规则不可见”。prompt 要求：成功后优先复用有效做法并优化速度；失败后依据最新反思调整/切换；避免互相矛盾的修正。
+- 反思 prompt 同时看到 outcome ledger、此前 playbook 和完整失败过程，因此 LLM 能判断“继续 keep 还是 revise”，而不是被 controller 强制选择。
+- 日志：`[learn] LLM playbook 决策[speed_optimize] · 方案: ... · 速度目标: ... · 依据: ...`；下一轮 plan prompt 含 `YOUR LLM-AUTHORED PLAYBOOK` / `YOUR OUTCOME LEDGER`。
+- 仍保留的安全边界：`ReleaseInterlock` 的夹持/对齐置信度/XY 误差/修正次数/抬升次数/行程/耗时是安全硬约束（防开爪、防无限循环）；它们不是策略选择，可配置但**不替代 LLM 决定用什么配方、何时改方案、何时提速**。
 
-这样，从日志里的第 3 轮成功开始，后续重试会复用该成功轮的 pick/place 配方；后续若再出现
-第 12 轮那样更快（更少步骤/修正）的成功，才替换 PROVEN；慢的成功不会把更快的配方换掉。
-这仍是启发式收敛：物理滑脱/随机性仍可能导致某次失败，但失败不会再改写最好配方。
-测试：`test_retry_runner.py` 新增 1 项覆盖“首次成功冻结→失败不覆盖→更慢成功不替换→更快成功
-替换→不同指令不套用”；同时验证规划历史不包含失败探索笔记。
+### 7.3 测试
+
+- `test_retry_runner.py`：解析 LLM playbook（decision/recipe/active_skills/speed_goal/reason、非法 decision 丢弃）、`_outcome_ledger()` 与 `format_outcome_ledger()`；不再有 PROVEN 成本/冻结测试。
+- `test_real_robot_input.py`：`test_every_round_reflects_and_refines_skill_even_on_success` 的 scripted reflection 带 playbook；断言 `controller.playbook` 保存、下一轮 plan 同时带 `YOUR LLM-AUTHORED PLAYBOOK` 与 `YOUR OUTCOME LEDGER`、`reset(keep_memory=True)` 保留 playbook；不再断言任何控制器硬选配方。
+- 全量收集 410 项；最近带覆盖率运行与耗时见 [tests/README.md](../../tests/README.md) 和 `artifacts/logs/`。

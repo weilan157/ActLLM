@@ -254,138 +254,102 @@ def test_resolve_max_retries_defaults_50_and_validates(monkeypatch) -> None:
         run_with_retries(FakeController([]), "x", success_criterion="bogus")
 
 
-def test_proven_recipe_freezes_on_success_and_only_faster_success_replaces() -> None:
-    """Learning must converge: failures never overwrite a proven recipe; only
-    a faster verified success replaces it; planning hides failure noise."""
+def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> None:
+    """Convergence/speed is LLM-owned: store its playbook, show it the ledger."""
+    import json as _json
+
     from llm_robot.agent.orchestrator import DemoController
-    from llm_robot.agent.real_prompts import format_skill_refinements
+    from llm_robot.agent.real_parser import parse_real_reflection_response
+    from llm_robot.agent.real_prompts import format_outcome_ledger
 
-    class _Runner:
-        def __init__(self):
-            self.steps = 3
-            self.sim_time = 10.0
-            self.alignment_history = []
-            self.logs = []
-
-        def metrics(self):
-            return {"steps": self.steps, "simulation_time_s": self.sim_time}
-
-        def log(self, kind, message):
-            self.logs.append((kind, message))
-
-    controller = object.__new__(DemoController)
-    controller.runner = _Runner()
-    controller.turn_count = 0
-    controller._instruction = "stack red on blue"
-    controller.skill_refinements = []
-    controller.proven_skills = []
-    controller.proven_instruction = ""
-    controller.proven_review = []
-    controller.best_success = {}
-    controller.conversation = []
-
-    def add_success_round(*, steps: int, replans: int, align: list, action: str, sim: float) -> None:
-        controller.turn_count += 1
-        controller.runner.steps = steps
-        controller.runner.sim_time = sim
-        controller.runner.alignment_history = align
-        controller.replans = replans
-        controller.skill_refinements.append(
+    reflection = parse_real_reflection_response(
+        _json.dumps(
             {
-                "round": controller.turn_count,
-                "skill": "pick",
-                "trigger": "fresh wrist view",
-                "check": "wrist+front pair",
-                "action": action,
+                "outcome": "success",
+                "lesson": "two-view pick then higher hover",
+                "next_time": "repeat and remove extra correction",
+                "skill_tips": {"place": "hover high"},
+                "refined_skill": {
+                    "skill": "place",
+                    "trigger": "after a firm pick",
+                    "check": "held cube centred over target",
+                    "action": "hover high and apply one small correction",
+                },
+                "playbook": {
+                    "decision": "speed_optimize",
+                    "recipe": "wrist+front pick; overhead+front place at high hover",
+                    "active_skills": [
+                        {
+                            "skill": "pick",
+                            "trigger": "red cube on table",
+                            "check": "cube between pads, closedness 0.5-0.65",
+                            "action": "wrist+front centre pick",
+                        },
+                        {
+                            "skill": "place",
+                            "trigger": "after firm pick",
+                            "check": "held cube centred over blue cube",
+                            "action": "hover high, one small correction, release",
+                        },
+                    ],
+                    "speed_goal": "fewer than 2 replans and 1 alignment correction",
+                    "reason": "2 prior rounds succeeded with wrist+front pick; the faster trial used 1 correction",
+                },
             }
         )
-        controller.conversation = [
-            {"role": "user", "content": f"success review round {controller.turn_count}"},
-            {"role": "assistant", "content": f"proven lesson {controller.turn_count}"},
-        ]
-        controller._maybe_promote_success_recipe(True)
-
-    # Round 1: first verified success → proven recipe cost (3, 2+1=3, 10.0).
-    add_success_round(
-        steps=3,
-        replans=2,
-        align=[{"aligned": False}, {"aligned": True}],
-        action="wrist+front centre pick",
-        sim=10.0,
     )
-    assert [r["action"] for r in controller.proven_skills] == ["wrist+front centre pick"]
-    assert controller.proven_skills[0]["proven"] is True
-    assert controller.proven_instruction == "stack red on blue"
-    assert controller.best_success["cost"] == [3, 3, 10.0]
-    assert "PROVEN" in controller.runner.logs[-1][1]
-    p_review, p_rules = controller._plan_memory([{"role": "user", "content": "old failure"}])
-    assert p_review == controller.proven_review
-    assert p_rules[0]["action"] == "wrist+front centre pick"
-    assert p_rules[-1]["skill"] == "best_recipe" and p_rules[-1]["proven"] is True
-    assert "[pick] [PROVEN]" in format_skill_refinements(p_rules)
+    assert reflection["refined_skill"]["skill"] == "place"
+    pb = reflection["playbook"]
+    assert pb["decision"] == "speed_optimize"
+    assert pb["recipe"].startswith("wrist+front pick")
+    assert len(pb["active_skills"]) == 2
+    assert pb["active_skills"][0]["skill"] == "pick"
+    assert pb["speed_goal"].startswith("fewer than 2 replans")
+    assert "faster trial" in pb["reason"]
 
-    # Round 2: failure adds a loud exploratory rule; it must not replace the recipe.
-    controller.turn_count += 1
-    controller.runner.alignment_history = []
-    controller.replans = 3
-    controller.skill_refinements.append(
+    malformed = parse_real_reflection_response(
+        _json.dumps({"outcome": "partial", "playbook": {"decision": "force_my_recipe"}})
+    )
+    assert malformed["playbook"] == {}
+
+    # Controller ledger is information only; it does not select a recipe.
+    controller = object.__new__(DemoController)
+    controller.max_outcome_history = 8
+    controller.round_history = [
         {
-            "round": controller.turn_count,
-            "skill": "pick",
-            "trigger": "after a failed place",
-            "check": "nudge",
-            "action": "ping-pong ±2cm nudge (exploratory failure rule)",
-        }
-    )
-    controller.conversation += [
-        {"role": "user", "content": "failed review round 2"},
-        {"role": "assistant", "content": "failed lesson round 2"},
+            "round": 6,
+            "verified_success": False,
+            "steps": 4,
+            "replans": 3,
+            "alignment_checks": 2,
+            "alignment_corrections": 2,
+            "simulation_time_s": 18.5,
+            "reflection": {
+                "outcome": "failure",
+                "lesson": "cube slipped during lateral nudge",
+                "refined_skill": {"skill": "place", "action": "avoid repeated y nudges"},
+            },
+        },
+        {
+            "round": 7,
+            "verified_success": True,
+            "steps": 2,
+            "replans": 1,
+            "alignment_checks": 1,
+            "alignment_corrections": 0,
+            "simulation_time_s": 10.9,
+            "reflection": {
+                "outcome": "success",
+                "lesson": "high hover with wrist+front pick worked",
+                "refined_skill": {"skill": "place", "action": "hover high and release promptly"},
+            },
+        },
     ]
-    before = [dict(item) for item in controller.proven_skills]
-    controller._maybe_promote_success_recipe(False)
-    assert controller.proven_skills == before
-    p_review, p_rules = controller._plan_memory([{"role": "user", "content": "round 2 failure"}])
-    assert not any("ping-pong" in r["action"] for r in p_rules)
-    assert any(r["action"] == "wrist+front centre pick" for r in p_rules)
-    assert "失败探索规则不会覆盖" in controller.runner.logs[-1][1]
-
-    # Round 3: a verified success with MORE steps (4 > 3) is slower → keep old best.
-    add_success_round(
-        steps=4,
-        replans=0,
-        align=[],
-        action="slow four-step recipe",
-        sim=7.0,
-    )
-    assert controller.proven_skills[0]["action"] == "wrist+front centre pick"
-    assert controller.best_success["round"] == 1
-    assert "未更快" in controller.runner.logs[-1][1]
-
-    # Round 4: fewer steps + corrections → new best recipe promotes.
-    add_success_round(
-        steps=2,
-        replans=1,
-        align=[{"aligned": False}, {"aligned": True}],
-        action="fast two-step recipe",
-        sim=6.0,
-    )
-    assert controller.proven_skills[0]["action"] == "fast two-step recipe"
-    assert controller.best_success["cost"] == [2, 2, 6.0]
-    assert controller.best_success["round"] == 4
-
-    # Round 5: same steps but more replans → slower than best, keep fast recipe.
-    add_success_round(
-        steps=2,
-        replans=2,
-        align=[{"aligned": False}, {"aligned": True}],
-        action="same-step slower recipe",
-        sim=5.0,
-    )
-    assert controller.proven_skills[0]["action"] == "fast two-step recipe"
-    assert controller.best_success["round"] == 4
-
-    # A different instruction must not inherit this instruction's proven recipe.
-    controller._instruction = "pick up the mug"
-    other_review, other_rules = controller._plan_memory([{"role": "user", "content": "other"}])
-    assert other_review == [{"role": "user", "content": "other"}]
-    assert not any(r.get("proven") for r in other_rules)
+    ledger = controller._outcome_ledger()
+    assert [row["round"] for row in ledger] == [6, 7]
+    assert ledger[-1]["outcome"] == "success"
+    assert ledger[-1]["steps"] == 2 and ledger[-1]["simulation_time_s"] == 10.9
+    assert ledger[-1]["refined_action"] == "hover high and release promptly"
+    rendered = format_outcome_ledger(ledger)
+    assert "round 6: failure" in rendered and "round 7: success" in rendered
+    assert "steps=2" in rendered and "sim_time=10.9s" in rendered

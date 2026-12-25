@@ -1485,6 +1485,20 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
                 "check": "wrist view shows cube centred",
                 "action": "approach from wrist view and keep 0.05m offset",
             },
+            "playbook": {
+                "decision": "speed_optimize",
+                "recipe": "wrist+front pick, then high-hover placement",
+                "active_skills": [
+                    {
+                        "skill": "place",
+                        "trigger": "cube held over target",
+                        "check": "held cube centred; closedness 0.5-0.65",
+                        "action": "hover high and apply one small correction",
+                    }
+                ],
+                "speed_goal": "fewer replans and alignment corrections",
+                "reason": "round 1 succeeded; reuse it and reduce corrections",
+            },
         },
     )
     controller = DemoController(
@@ -1509,6 +1523,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             # The reflection prompt itself now requires a refined_skill on
             # every round, success included.
             assert "MUST produce one refined_skill" in reflection_calls[-1][0]["content"]
+            assert "playbook" in reflection_calls[-1][0]["content"]
             assert controller.skill_refinements
             assert controller.skill_refinements[-1]["skill"] == "place"
             assert "0.05m offset" in controller.skill_refinements[-1]["action"]
@@ -1519,21 +1534,29 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             for call in scripted.calls
         )
         assert any("refined_skill" in item.get("content", "") for item in controller.conversation)
-        # A verified success freezes a PROVEN recipe and records its speed cost.
-        assert controller.proven_skills
-        assert all(item.get("proven") is True for item in controller.proven_skills)
-        assert controller.proven_instruction == "pick the cube and place it at the goal"
-        assert controller.best_success.get("steps", 0) >= 1
-        assert controller.best_success.get("cost")
+        # The LLM's own playbook/convergence decision is stored verbatim; the
+        # next plan sees it plus the outcome ledger, never a hardcoded selection.
+        assert controller.playbook["decision"] == "speed_optimize"
+        assert "high-hover placement" in controller.playbook["recipe"]
+        assert any(
+            "YOUR LLM-AUTHORED PLAYBOOK" in _joined_text(call)
+            and "speed_optimize" in _joined_text(call)
+            and "YOUR OUTCOME LEDGER" in _joined_text(call)
+            and "steps=" in _joined_text(call)
+            for call in scripted.calls
+        )
+        assert any("playbook" in item.get("content", "") for item in controller.conversation)
         # A retry reset must clear the scene/episode but preserve learned rules.
         saved_refinements = [dict(item) for item in controller.skill_refinements]
         saved_lessons = list(controller.lessons)
         saved_conversation = list(controller.conversation)
+        saved_playbook = dict(controller.playbook)
         saved_turns = controller.turn_count
         controller.reset(keep_memory=True)
         assert controller.skill_refinements == saved_refinements
         assert controller.lessons == saved_lessons
         assert controller.conversation == saved_conversation
+        assert controller.playbook == saved_playbook
         assert controller.turn_count == saved_turns
         assert controller.runner.plan is None and controller.runner.verified_success is None
     finally:

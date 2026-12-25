@@ -194,13 +194,13 @@ LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
 - 2026-12-25 拉取最新后：此前 298 项 + 新模块（runtime/safety/policies/motion/depth/RAP）
   104 项 + 本轮任务重试 6 项 + UI 重试/重置 2 项 = **410 项全量收集**。
-- **全量回归（有 key、覆盖率开启）**：**408 passed, 2 failed, 40 warnings in 391.35s**；
-  2 个 failed 均为 OpenGL 清理 flake（单独重跑均 1 passed，`test_real_robot_input.py`
-  整文件单独 42 passed）。全仓行覆盖 **79.99%**（12921 statements；
+- **全量回归（有 key、覆盖率开启）**：**409 passed, 1 failed, 40 warnings in 415.71s**；
+  1 个 failed 为 OpenGL 清理 flake（单独重跑 1 passed，`test_real_robot_input.py`
+  整文件单独 42 passed）。全仓行覆盖 **80.19%**（12946 statements；
   `core/real_robot.py` 90%、`agent/real_prompts.py` 94%、`agent/real_parser.py` 73%、
   `agent/deepseek_planner.py` 87%、`agent/executor.py` 80%、`agent/orchestrator.py` 86%、
   `agent/retry_runner.py` 87%、`vision/visual_context.py` 97%）。日志：
-  `artifacts/logs/pytest-convergence-final.log`。
+  `artifacts/logs/pytest-llm-playbook-final.log`。
 - 拉取后兼容性修复：离线/oracle 路径在未显式指定执行模式时恢复 learned expert
   （`use_deepseek=False`），修复 `test_stack_place_rests_on_support_instead_of_dropping`
   的回归；真实多模态路径默认仍是 `llm_ik`。
@@ -392,9 +392,11 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   `AgentSession` 也按 `LLM_ROBOT_MAX_RETRIES` 自动失败反思重试，日志 `[retry]` / 状态
   `重试 x/y`，`SessionSnapshot.retry_attempts/retry_max` 可读（详见
   [RETRY_REFLECTION_BENCH.md](RETRY_REFLECTION_BENCH.md) §6）。
-- 收敛/速度：成功轮规则冻结为 `proven_skills`（带 `proven` 标记），后续规划优先复用、且只展示
-  成功轮 review；失败轮规则不覆盖它。新成功按 `(steps, replans+对齐修正, 仿真时间)` 与
-  `best_success` 比较，只有更快才替换 PROVEN 配方；详见同文档 §7。
+- 收敛/速度：**LLM 自己决策**。每轮反思输出 `playbook`（`keep` / `revise` / `speed_optimize`、
+  `active_skills`、`speed_goal`、`reason`）；controller 原样保存并在下一轮 plan 渲染，不做成本
+  阈值/冻结选择。规划与反思都看到最近 8 轮 `outcome ledger`（成功/失败、steps、replans、
+  对齐修正、仿真时间）；由 LLM 判断何时保留成功配方、何时改方案、成功后如何减少步骤/修正/
+  时间。详见同文档 §7。
 - 真实 `pick_place/franka` 试点：attempt 1 失败（互锁 24.3mm veto，重复 -y 修正抖落）→
   反思出 3 条 refined skill → attempt 2 **`task_success=True`**；`reflection_helped=True`。
   stack/franka 在本地 fast-alignment 覆盖下 attempt 1 `task_success=True`（4 steps）。
