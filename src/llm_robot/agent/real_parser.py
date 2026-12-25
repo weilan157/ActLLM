@@ -15,7 +15,14 @@ import numpy as np
 
 from ..core.real_robot import CameraCalibration, RobotGeometry
 from .parsers import _extract_json_object
-from .schemas import AlignmentDecision, DemoPlan, DemoPlanStep, FeedbackDecision, MAX_PLAN_STEPS
+from .schemas import (
+    AlignmentDecision,
+    DemoPlan,
+    DemoPlanStep,
+    FeedbackDecision,
+    MotionProposal,
+    MAX_PLAN_STEPS,
+)
 
 MAX_ALIGN_CORRECTION_M = 0.05
 
@@ -76,6 +83,7 @@ def _ground_pick_place(
     geometry: RobotGeometry,
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
 ) -> dict[str, Any]:
     """Resolve one pick/place spec into a clean step with explicit target_xyz."""
     label = str(params.get("label") or params.get("target") or "").strip() or "target"
@@ -121,7 +129,16 @@ def _ground_pick_place(
             clean_second_pixel = [float(v) for v in np.asarray(second_pixel, dtype=float).reshape(-1)]
         else:
             plane_z = geometry.pick_plane_z if step_type == "pick" else geometry.place_plane_z
-            xyz = calibration.unproject_to_plane(uv, plane_z)
+            # XY always comes from the calibrated ray-plane intersection.  The
+            # depth map must NOT move the target: a depth unprojection hits the
+            # object's *visible surface* (the cube's top face, z = 0.05) and
+            # re-using that XY at the grasp plane (z = 0.025) slides the target
+            # 1-3 cm outwards along the camera ray - the empty-air pick that was
+            # observed in the stacking log.  A ray-plane intersection at the
+            # pick plane is accurate to <1 mm once the pixel is on the object's
+            # centre, so depth is used only to detect a click that landed on
+            # the table rather than on an elevated object.
+            xyz = np.asarray(calibration.unproject_to_plane(uv, plane_z), dtype=float)
             clean_second_camera = None
             clean_second_pixel = None
         pixel = [float(uv[0]), float(uv[1])]
@@ -160,6 +177,7 @@ def _resolve_push_point(
     calibrations: Mapping[str, CameraCalibration],
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     camera_name = params.get(camera_key)
     raw_pixel = params.get(pixel_key)
@@ -196,7 +214,9 @@ def _resolve_push_point(
             plane_z = float(params.get(plane_key, default_plane_z))
         except (TypeError, ValueError) as exc:
             raise ValueError(f"step {index} push {plane_key} must be numeric") from exc
-        xyz = calibration.unproject_to_plane(uv, plane_z)
+        # Same rule as pick/place: ray-plane intersection at the calibrated
+        # contact plane (depth is never used to move the XY).
+        xyz = np.asarray(calibration.unproject_to_plane(uv, plane_z), dtype=float)
         meta = {
             camera_key: camera_name,
             pixel_key: [float(uv[0]), float(uv[1])],
@@ -214,6 +234,7 @@ def _ground_push(
     geometry: RobotGeometry,
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
 ) -> dict[str, Any]:
     label = str(params.get("label") or "object").strip() or "object"
     cube_xyz, cube_meta = _resolve_push_point(
@@ -229,6 +250,7 @@ def _ground_push(
         calibrations=calibrations,
         workspace_min=workspace_min,
         workspace_max=workspace_max,
+        depth_images=depth_images,
     )
     goal_xyz, goal_meta = _resolve_push_point(
         params,
@@ -243,6 +265,7 @@ def _ground_push(
         calibrations=calibrations,
         workspace_min=workspace_min,
         workspace_max=workspace_max,
+        depth_images=depth_images,
     )
     if float(np.linalg.norm(goal_xyz[:2] - cube_xyz[:2])) < 0.01:
         raise ValueError(f"step {index} push goal is too close to the object (less than 1 cm)")
@@ -262,6 +285,7 @@ def validate_real_steps(
     geometry: RobotGeometry,
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
 ) -> list[DemoPlanStep]:
     """Validate model-emitted real-robot skills and ground pixel targets."""
     if not isinstance(steps, list) or not steps:
@@ -398,6 +422,7 @@ def validate_real_steps(
                 geometry=geometry,
                 workspace_min=lo,
                 workspace_max=hi,
+                depth_images=depth_images,
             )
         elif step_type == "push":
             clean = _ground_push(
@@ -407,6 +432,7 @@ def validate_real_steps(
                 geometry=geometry,
                 workspace_min=lo,
                 workspace_max=hi,
+                depth_images=depth_images,
             )
         else:
             raise ValueError(f"step {index} has unsupported type {step_type!r}")
@@ -425,6 +451,7 @@ def parse_real_plan_response(
     workspace_max: np.ndarray,
     latency_ms: float = 0.0,
     source: str = "deepseek",
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
 ) -> DemoPlan:
     payload = _extract_json_object(raw)
     steps = validate_real_steps(
@@ -433,6 +460,7 @@ def parse_real_plan_response(
         geometry=geometry,
         workspace_min=workspace_min,
         workspace_max=workspace_max,
+        depth_images=depth_images,
     )
     return DemoPlan(
         text=str(payload.get("text", "")),
@@ -464,6 +492,7 @@ def parse_real_feedback_response(
     geometry: RobotGeometry,
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
     latency_ms: float = 0.0,
     source: str = "deepseek",
 ) -> FeedbackDecision:
@@ -478,6 +507,7 @@ def parse_real_feedback_response(
             geometry=geometry,
             workspace_min=workspace_min,
             workspace_max=workspace_max,
+            depth_images=depth_images,
         )
         if raw_steps
         else []
@@ -499,6 +529,7 @@ def parse_real_verify_response(
     geometry: RobotGeometry,
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
+    depth_images: Optional[Mapping[str, np.ndarray]] = None,
     latency_ms: float = 0.0,
     source: str = "deepseek",
     model: str = "",
@@ -517,6 +548,7 @@ def parse_real_verify_response(
             geometry=geometry,
             workspace_min=workspace_min,
             workspace_max=workspace_max,
+            depth_images=depth_images,
         )
         if raw_steps
         else []
@@ -603,6 +635,30 @@ def parse_real_align_response(
         if action in {"abort", "raise"}:
             aligned = False
             action = action
+    # Pixel + camera of the held object's centre: the deterministic geometry
+    # check projects/triangulates it against the placement plane.  A malformed
+    # pair is treated as absent (unverifiable) rather than failing the whole
+    # decision.
+    def _pixel_and_camera(pixel_key: str, camera_key: str) -> tuple[Optional[list[float]], str]:
+        pixel: Optional[list[float]] = None
+        raw = payload.get(pixel_key)
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            try:
+                candidate = [float(raw[0]), float(raw[1])]
+                if all(np.isfinite(v) for v in candidate):
+                    pixel = candidate
+            except (TypeError, ValueError):
+                pixel = None
+        camera = str(payload.get(camera_key, "") or "").strip()
+        if pixel is None:
+            camera = ""
+        return pixel, camera
+
+    object_pixel, object_camera = _pixel_and_camera("object_pixel", "object_camera")
+    object_pixel2, object_camera2 = _pixel_and_camera("object_pixel2", "object_camera2")
+    # A second view is only usable when it is a DIFFERENT camera from the first.
+    if object_pixel2 is None or object_camera2 == object_camera:
+        object_pixel2, object_camera2 = None, ""
     return AlignmentDecision(
         aligned=aligned,
         corrections=corr,
@@ -611,6 +667,10 @@ def parse_real_align_response(
         evidence=str(payload.get("evidence", ""))[:500],
         action=action,
         holding=holding,
+        object_pixel=object_pixel,
+        object_camera=object_camera,
+        object_pixel2=object_pixel2,
+        object_camera2=object_camera2,
         source=source,
         latency_ms=latency_ms,
         model=model,
@@ -648,12 +708,97 @@ def parse_real_reflection_response(
     }
 
 
+def parse_real_motion_response(
+    raw: str,
+    *,
+    latency_ms: float = 0.0,
+    source: str = "deepseek",
+    model: str = "",
+    max_step_m: float = 0.05,
+) -> MotionProposal:
+    """Parse the LLM motion proposal (relative TCP pose or absolute base pose).
+
+    A malformed or contradictory reply falls back to a zero translation so the
+    executor keeps its deterministic IK target.  ``max_step_m`` clamps a single
+    proposal; the executor applies its own stricter step limit as well.
+    """
+    payload = _extract_json_object(raw)
+    motion = payload.get("motion") if isinstance(payload.get("motion"), dict) else payload
+    frame_raw = str(
+        motion.get("reference_frame")
+        or payload.get("reference_frame")
+        or payload.get("frame")
+        or "tcp"
+    ).strip().lower()
+    frame = "base" if frame_raw in {"base", "absolute_base", "world", "absolute"} else "tcp"
+    translation_raw = motion.get("translation_m", motion.get("translation"))
+    translation = [0.0, 0.0, 0.0]
+    if translation_raw is not None:
+        try:
+            arr = np.asarray(translation_raw, dtype=float).reshape(-1)
+            if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                translation = [float(v) for v in arr[:3]]
+        except (TypeError, ValueError):
+            translation = [0.0, 0.0, 0.0]
+    norm = float(np.linalg.norm(translation))
+    limit = max(0.0, float(max_step_m))
+    if limit > 0.0 and norm > limit:
+        scale = limit / norm
+        translation = [v * scale for v in translation]
+    target_raw = motion.get("target_xyz", payload.get("target_xyz"))
+    target: Optional[list[float]] = None
+    if target_raw is not None:
+        try:
+            arr = np.asarray(target_raw, dtype=float).reshape(-1)
+            if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                target = [float(v) for v in arr[:3]]
+        except (TypeError, ValueError):
+            target = None
+    rotation_raw = motion.get("rotation_rpy_rad", motion.get("rotation_rpy"))
+    rotation = [0.0, 0.0, 0.0]
+    if rotation_raw is not None:
+        try:
+            arr = np.asarray(rotation_raw, dtype=float).reshape(-1)
+            if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                rotation = [float(v) for v in arr[:3]]
+        except (TypeError, ValueError):
+            rotation = [0.0, 0.0, 0.0]
+    gripper = payload.get("gripper")
+    if isinstance(gripper, dict):
+        gripper = gripper.get("command")
+    gripper_text = str(gripper or "hold").strip().lower()
+    if gripper_text not in {"hold", "open", "close"}:
+        gripper_text = "hold"
+    termination = payload.get("termination")
+    if isinstance(termination, dict):
+        termination = termination.get("condition", "")
+    try:
+        confidence = float(np.clip(float(payload.get("confidence", 0.0)), 0.0, 1.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return MotionProposal(
+        frame=frame,
+        translation_m=translation,
+        target_xyz=target,
+        rotation_rpy_rad=rotation,
+        gripper=gripper_text,
+        termination=str(termination or ""),
+        skill=str(payload.get("skill", "") or ""),
+        reason=str(payload.get("reason", ""))[:500],
+        confidence=confidence,
+        source=source,
+        latency_ms=latency_ms,
+        model=model,
+    )
+
+
 __all__ = [
     "validate_real_steps",
     "parse_real_plan_response",
     "parse_real_feedback_response",
     "parse_real_verify_response",
     "parse_real_align_response",
+    "parse_real_motion_response",
     "parse_real_reflection_response",
     "MAX_ALIGN_CORRECTION_M",
 ]

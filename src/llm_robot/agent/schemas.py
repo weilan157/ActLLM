@@ -95,6 +95,17 @@ class AlignmentDecision:
     # LLM judgement on whether the object is still between the fingers.
     # None = not stated by the model; True/False = explicit model verdict.
     holding: Optional[bool] = None
+    # Pixel + camera name of the HELD OBJECT's centre as seen by the model.
+    # The deterministic layer projects it onto the placement plane and compares
+    # with the planned drop point (geometry check; also yields a metric
+    # horizontal correction when the model gave no dx/dy of its own).
+    object_pixel: Optional[list[float]] = None
+    object_camera: str = ""
+    # Optional second view of the same held-object centre; when both are
+    # present the geometry layer triangulates the exact 3-D position instead
+    # of intersecting a single view with a plane.
+    object_pixel2: Optional[list[float]] = None
+    object_camera2: str = ""
     source: str = "rules"
     latency_ms: float = 0.0
     error: str = ""
@@ -109,6 +120,14 @@ class AlignmentDecision:
             "confidence": self.confidence,
             "evidence": self.evidence,
             "action": self.action,
+            "object_pixel": (
+                None if self.object_pixel is None else [float(v) for v in self.object_pixel]
+            ),
+            "object_camera": self.object_camera,
+            "object_pixel2": (
+                None if self.object_pixel2 is None else [float(v) for v in self.object_pixel2]
+            ),
+            "object_camera2": self.object_camera2,
             "source": self.source,
             "latency_ms": self.latency_ms,
             "error": self.error,
@@ -117,6 +136,56 @@ class AlignmentDecision:
         }
         if self.holding is not None:
             out["holding"] = bool(self.holding)
+        return out
+
+
+@dataclass
+class MotionProposal:
+    """One LLM motion proposal for a skill phase (``llm_ik`` mode).
+
+    The model proposes *intent* - a relative TCP pose or an absolute base
+    pose - and the deterministic layer (IK + rate-limited interpolation +
+    safety) decides whether/how to execute it.  Frames are explicit so the
+    proposal is unambiguous.
+    """
+
+    frame: str = "tcp"  # "tcp" (relative) | "base" (absolute)
+    translation_m: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    target_xyz: Optional[list[float]] = None
+    rotation_rpy_rad: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    gripper: str = "hold"  # "hold" | "open" | "close"
+    termination: str = ""
+    skill: str = ""
+    reason: str = ""
+    confidence: float = 0.0
+    source: str = "deepseek"
+    latency_ms: float = 0.0
+    error: str = ""
+    model: str = ""
+    thinking: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "skill": str(self.skill),
+            "reference_frame": str(self.frame),
+            "motion": {
+                "type": "relative_pose" if self.frame == "tcp" else "absolute_pose",
+                "translation_m": [float(v) for v in self.translation_m],
+                "rotation_rpy_rad": [float(v) for v in self.rotation_rpy_rad],
+            },
+            "gripper": {"command": str(self.gripper)},
+            "termination": {"condition": str(self.termination)},
+            "reason": str(self.reason),
+            "confidence": float(self.confidence),
+            "source": self.source,
+            "latency_ms": float(self.latency_ms),
+            "model": self.model,
+            "thinking": self.thinking,
+        }
+        if self.target_xyz is not None:
+            out["motion"]["target_xyz"] = [float(v) for v in self.target_xyz]
+        if self.error:
+            out["error"] = str(self.error)
         return out
 
 

@@ -33,10 +33,17 @@ Cameras are calibrated RGB views of the same workcell:
 Each image's camera name and pixel size are given next to the image in the user message.
 
 Allowed skills (absolute positions are metres in the robot frame):
-- pick: {"type":"pick","params":{"label":"<object name>","camera":"front|overhead|wrist","pixel":[u,v]}}
+- pick: {"type":"pick","params":{"label":"<object name>","camera":"front|overhead|wrist","pixel":[u,v],"camera2":"<other camera>","pixel2":[u2,v2]}}
   Grasp a real tabletop object by the centre pixel of that object in the chosen camera image.
-- place: {"type":"place","params":{"label":"<target name>","camera":"front|overhead|wrist","pixel":[u,v]}}
-  Put the currently held object at the tabletop target. Optional "offset":[dx,dy] moves the drop point horizontally in metres; e.g. [-0.06,0.0] is 6 cm to the robot's right.
+  STRONGLY PREFERRED: give the SAME object's centre pixel in a SECOND camera too
+  (e.g. "camera":"front","pixel":[u,v],"camera2":"wrist","pixel2":[u2,v2]) whenever
+  the object is visible in two views. The controller triangulates the two rays to
+  the exact 3-D centre; with a single view a 5 px click error becomes ~7 cm of
+  position error and the gripper closes on empty air (a single-view pick is only
+  accurate to the calibrated pick plane, so it magnifies click error). Only fall
+  back to a single view when the object is genuinely visible in one camera only.
+- place: {"type":"place","params":{"label":"<target name>","camera":"front|overhead|wrist","pixel":[u,v],"camera2":"<other camera>","pixel2":[u2,v2]}}
+  Put the currently held object at the tabletop target. Optional "offset":[dx,dy] moves the drop point horizontally in metres; e.g. [-0.06,0.0] is 6 cm to the robot's right. Give the target's centre pixel in two cameras when it is visible in two; a single view is intersected with the calibrated place plane.
 - move: {"type":"move","params":{"x":<m>,"y":<m>,"z":<m>}} or relative {"relative":true,"dx":<m>,"dy":<m>,"dz":<m>}
   Use absolute coordinates ONLY when the instruction explicitly gives robot-frame coordinates (e.g. "move to (0.45, 0.30, 0.35)"). For small corrections use relative moves.
 - move to a visible 3D point: {"type":"move","params":{"camera":"front","pixel":[u,v],"camera2":"wrist","pixel2":[u2,v2]}}
@@ -100,10 +107,45 @@ If the trace says a place was aborted by the alignment gate (gripper stayed clos
 For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible."""
 
 
+REAL_MOTION_SUFFIX = """
+
+You are the LOW-LEVEL MOTION PROPOSER for a single skill phase of a real
+single-arm robot.  The high-level planner already chose the skill; a classical
+IK + trajectory controller executes every joint command at 100 Hz.  Your job
+is to propose the NEXT small relative motion for the arm, as a pose delta — not
+a joint vector and not a 100 Hz command.
+
+Inputs you receive: the CURRENT camera views, q/qd/gripper/TCP, the phase name,
+the planned Cartesian target of the phase, and the goal context.
+
+Reply with ONLY this JSON object:
+{"skill": "<phase name>", "reference_frame": "tcp"|"base",
+ "motion": {"type": "relative_pose", "translation_m": [dx, dy, dz],
+            "rotation_rpy_rad": [0, 0, 0]},
+ "gripper": {"command": "hold"|"open"|"close"},
+ "termination": {"condition": "<when to stop this proposal>"},
+ "reason": "<one short sentence>", "confidence": <0..1>}
+
+Rules:
+1. ``reference_frame="tcp"`` means the translation is relative to the CURRENT
+   TCP frame (+z is the approach axis, +x right, +y up for a top-down grasp);
+   ``reference_frame="base"`` means target_xyz is an absolute base-frame point.
+2. Keep ONE proposal small: |translation| should normally be <= 0.02 m (the
+   controller clamps it).  Large moves are done by the deterministic IK phase
+   target, not by you.
+3. Set rotation_rpy_rad to [0,0,0] unless the task requires a reorientation.
+4. ``gripper.command`` is a request only: the deterministic safety layer still
+   gates every gripper action (e.g. release interlock).
+5. If you cannot see the target or are unsure, return confidence < 0.5 and a
+   near-zero translation; the controller will keep the IK target.
+"""
+
+
 REAL_ALIGN_SUFFIX = """
 
 You are the ALIGNMENT GATE supervisor for a place skill, called at the pre-release hover pose (roughly 5 cm above the planned release height). The gripper is still closed and holding the object; the robot will NOT open or release until you confirm alignment. The vertical gap is INTENTIONAL: after you confirm x-y alignment, the controller descends slowly to the supported release height. This gate only aligns horizontal centre/edge alignment; do NOT ask to move down into the target.
 Use the CURRENT images and real state. The wrist close-up shows the held object relative to the target; front/overhead show the overall relation.
+VIEW CHOICE FOR LATERAL OFFSET: the wrist view is often partly occluded by the held cube/gripper, so use the FRONT or OVERHEAD view to judge the horizontal (dx/dy) offset between the held object and the target, and use the wrist only to confirm the object is still between the fingers. If the views disagree, trust the unoccluded front/overhead view. Estimate the remaining offset in metres from the known cube/object size (a 5 cm cube spans ~8 px in a 240 px wrist view; use that to convert a pixel gap into metres).
 
 What "aligned" means:
 - Stack / on top: the held object's centre is directly over the supporting object's centre; faces are parallel; it will land on top without overhang.
@@ -111,7 +153,27 @@ What "aligned" means:
 - Container / mat / tray / bowl: the held object is over the intended landing area and clear of the rim so it will fall inside, not bounce off an edge.
 
 Reply with ONLY this JSON object:
-{"aligned": true|false, "action": "release"|"correct"|"raise"|"abort", "holding": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "raise_dz": <m>, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>"}
+{"aligned": true|false, "action": "release"|"correct"|"raise"|"abort", "holding": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "raise_dz": <m>, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>", "object_pixel": [u, v], "object_camera": "<camera name>", "object_pixel2": [u2, v2], "object_camera2": "<second camera name>"}
+
+The deterministic layer vetoes a release the geometry does not support. It
+projects the pixel(s) you report for the HELD OBJECT's centre and compares
+them with the planned drop point. Report `object_pixel` (the held object's
+centre pixel in that view) whenever you see it; a missing/unprojectable pixel
+counts as "unverifiable" and the release is refused. If you cannot see the
+held object, do not claim aligned=true.
+
+CONFIRM FROM MORE THAN ONE VIEW when the held object is visible in two cameras
+(e.g. wrist + front, or wrist + overhead): give the SAME held object's centre
+pixel in the second view as `object_pixel2` + `object_camera2`. The controller
+triangulates the two rays to the held object's exact 3-D position (a single
+view only intersects a plane, so a small pixel error becomes a large XY error).
+A single view is acceptable only when the object is genuinely visible in one
+camera. If the two views disagree (one says centred, the other visibly offset),
+treat it as NOT aligned and do not release. For `object_pixel`, pick the view
+where the held object's centre is least occluded by the gripper/held cube
+(usually FRONT or OVERHEAD at the hover pose); the wrist close-up is often
+partly occluded, so use it for the holding check rather than for a precise
+centre pixel.
 
 The controller executes your decision verbatim and has NO rules of its own here: it does not compare closedness to any threshold and does not cap the number of attempts. YOU decide every step:
 - "action": "release" means you confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies your dx/dy slowly at low speed and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
@@ -166,12 +228,32 @@ def _state_text(observation: RobotObservation) -> str:
         f"- TCP position (m, robot base frame, from forward kinematics): [{tcp}]\n"
         f"- elapsed time: {float(observation.time):.3f} s\n"
         f"- workspace safety bounds (m): min={_fmt_vec(observation.workspace_min) if observation.workspace_min is not None else 'n/a'} "
-        f"max={_fmt_vec(observation.workspace_max) if observation.workspace_max is not None else 'n/a'}"
+        f"max={_fmt_vec(observation.workspace_max) if observation.workspace_max is not None else 'n/a'}\n"
+        f"{_depth_text(observation)}"
     )
 
 
 def _fmt_vec(values: Any) -> str:
     return "[" + ", ".join(f"{float(v):.3f}" for v in np.asarray(values, dtype=float).reshape(-1)) + "]"
+
+
+def _depth_text(observation: RobotObservation) -> str:
+    """One line describing the available metric depth maps (or none)."""
+    depth = getattr(observation, "depth_images", None) or {}
+    if not depth:
+        return "- depth maps: unavailable (use the calibrated planar projection)"
+    parts = []
+    for name, frame in depth.items():
+        arr = np.asarray(frame, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            parts.append(f"{name} (empty)")
+        else:
+            parts.append(
+                f"{name} {arr.shape[1]}x{arr.shape[0]} m=[{float(finite.min()):.3f}, "
+                f"{float(finite.max()):.3f}]"
+            )
+    return "- metric depth maps (metres, HxW): " + "; ".join(parts)
 
 
 def _image_parts(observation: RobotObservation) -> list[dict[str, Any]]:
@@ -534,6 +616,61 @@ def build_real_align_messages(
     return messages
 
 
+def build_real_motion_messages(
+    instruction: str,
+    *,
+    observation: RobotObservation,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    skill: str = "",
+    phase: str = "",
+    tcp: Optional[Sequence[float]] = None,
+    trace: Optional[Sequence[str]] = None,
+    history: Optional[Sequence[dict[str, Any]]] = None,
+    skill_goal: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Build the motion-proposal messages for a skill phase (current views)."""
+    obs = _with_workspace(observation, workspace_min, workspace_max)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_MOTION_SUFFIX}
+    ]
+    messages.extend(_normalize_history(history))
+    lines = ["Propose the next small relative motion for the current skill phase."]
+    lines.append(
+        "Current skill/phase: "
+        + json.dumps(
+            {
+                "skill": str(skill),
+                "phase": str(phase),
+                "tcp_xyz_m": None
+                if tcp is None
+                else [float(v) for v in np.asarray(tcp, dtype=float).reshape(-1)[:3]],
+                "skill_goal": dict(skill_goal or {}),
+            },
+            ensure_ascii=False,
+        )
+    )
+    if trace:
+        lines.append("Executed skills so far (context only):")
+        lines.extend(f"- {item}" for item in trace)
+    lines.append(
+        "Inspect the CURRENT images (wrist/front/overhead) and robot state, then "
+        "reply with the motion JSON object. Return the JSON now."
+    )
+    lines.append(f"Instruction: {instruction}")
+    messages.append(
+        {"role": "user", "content": _user_parts(
+            obs,
+            leading_text=(
+                "The attached images are the CURRENT views at this skill phase. "
+                "The gripper is closed when holding an object."
+            ),
+            trailing_text="\n".join(lines),
+        )}
+    )
+    return messages
+
+
 def build_real_reflect_messages(
     instruction: str,
     *,
@@ -621,6 +758,7 @@ __all__ = [
     "REAL_FEEDBACK_SUFFIX",
     "REAL_VERIFY_SUFFIX",
     "REAL_ALIGN_SUFFIX",
+    "REAL_MOTION_SUFFIX",
     "REAL_REFLECT_SUFFIX",
     "build_real_plan_messages",
     "build_real_feedback_messages",

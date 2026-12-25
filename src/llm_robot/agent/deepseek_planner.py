@@ -24,6 +24,7 @@ from .prompts import build_plan_prompt
 from .real_parser import (
     parse_real_align_response,
     parse_real_feedback_response,
+    parse_real_motion_response,
     parse_real_plan_response,
     parse_real_reflection_response,
     parse_real_verify_response,
@@ -31,14 +32,25 @@ from .real_parser import (
 from .real_prompts import (
     build_real_align_messages,
     build_real_feedback_messages,
+    build_real_motion_messages,
     build_real_plan_messages,
     build_real_reflect_messages,
     build_real_verify_messages,
 )
 from .rule_planner import RuleBasedDexSuitePlanner
-from .schemas import AlignmentDecision, DemoPlan, DemoPlanStep, FeedbackDecision
+from .schemas import (
+    AlignmentDecision,
+    DemoPlan,
+    DemoPlanStep,
+    FeedbackDecision,
+    MotionProposal,
+)
 from .supervisor import DexSuiteSupervisor
 from .targets import _position_targets
+
+# Single LLM motion proposal may never move the TCP more than this per axis;
+# the executor applies its own (stricter) step limit as well.
+MAX_MOTION_PROPOSAL_STEP_M = 0.05
 
 
 class DexSuitePlanner:
@@ -114,6 +126,39 @@ class DexSuitePlanner:
             max_tokens=max(int(base.max_tokens), 4096),
         )
 
+    def _robot_align_llm_settings(self) -> LLMSettings:
+        """Settings for the pre-release alignment gate.
+
+        Alignment correction is a spatial-reasoning problem: the model must
+        work out a metric horizontal offset from the images.  Non-thinking
+        replies here were inconsistent (it repeated the same guessed "+2 cm"
+        or gave zero corrections), so the gate runs with thinking ENABLED by
+        default.  Set ``LLM_ROBOT_ALIGN_THINKING=0`` to force it off.
+        """
+        base = self._robot_llm_settings()
+        raw = os.environ.get("LLM_ROBOT_ALIGN_THINKING", "1").strip().lower()
+        thinking = raw not in {"0", "false", "no", "off"}
+        # The alignment gate runs inside the control loop (synchronous): a
+        # hung endpoint must not freeze the UI/simulator for the generic
+        # 30s x 3-attempt budget.  Cap the gate's own timeout and retries so
+        # an unavailable model fails closed quickly instead.
+        try:
+            align_timeout = float(os.environ.get("LLM_ROBOT_ALIGN_TIMEOUT_S", "20"))
+        except ValueError:
+            align_timeout = 20.0
+        try:
+            align_retries = int(os.environ.get("LLM_ROBOT_ALIGN_MAX_RETRIES", "0"))
+        except ValueError:
+            align_retries = 0
+        return replace(
+            base,
+            thinking=thinking,
+            reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
+            max_tokens=max(int(base.max_tokens), 4096),
+            timeout_s=min(float(base.timeout_s), max(5.0, align_timeout)),
+            max_retries=max(0, align_retries),
+        )
+
     # ------------------------------------------------------------------
     # Real-robot multimodal path: images + joint state/TCP/gripper only.
     # The legacy oracle-state path above stays available for offline rules,
@@ -162,6 +207,7 @@ class DexSuitePlanner:
                         geometry=geometry,
                         workspace_min=workspace_min,
                         workspace_max=workspace_max,
+                        depth_images=getattr(observation, "depth_images", None),
                         latency_ms=latency_ms,
                         source="deepseek",
                     )
@@ -240,6 +286,7 @@ class DexSuitePlanner:
                 geometry=geometry,
                 workspace_min=workspace_min,
                 workspace_max=workspace_max,
+                        depth_images=getattr(observation, "depth_images", None),
                 latency_ms=latency_ms,
                 source="deepseek",
             )
@@ -298,6 +345,7 @@ class DexSuitePlanner:
                 geometry=geometry,
                 workspace_min=workspace_min,
                 workspace_max=workspace_max,
+                        depth_images=getattr(observation, "depth_images", None),
                 latency_ms=latency_ms,
                 source="deepseek",
                 model=str(settings.model),
@@ -309,6 +357,79 @@ class DexSuitePlanner:
                 success=False,
                 reason=f"real-robot vision verification unavailable: {type(exc).__name__}: {exc}",
                 steps=[],
+                source="rules(fallback)",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            client.close()
+
+    def propose_motion_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        calibrations: dict[str, CameraCalibration],
+        geometry: RobotGeometry,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        skill: str = "",
+        phase: str = "",
+        tcp: Optional[Sequence[float]] = None,
+        q: Optional[Sequence[float]] = None,
+        qd: Optional[Sequence[float]] = None,
+        q_target: Optional[Sequence[float]] = None,
+        trace: Optional[list[str]] = None,
+        history: Optional[list[dict[str, Any]]] = None,
+        skill_goal: Optional[dict[str, Any]] = None,
+    ) -> MotionProposal:
+        """LLM motion proposal for one skill phase (``llm_ik`` execution mode).
+
+        The model proposes a *relative TCP pose* (or an absolute base pose);
+        the executor converts it to a Cartesian target and solves IK
+        deterministically.  Any error returns a zero-translation proposal (the
+        executor then keeps its own IK target).
+        """
+        if not self._deepseek_ready:
+            return MotionProposal(
+                reason="motion proposer unavailable: model not configured",
+                source="rules(fallback)",
+            )
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_motion_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                skill=skill,
+                phase=phase,
+                tcp=tcp,
+                trace=trace,
+                history=history,
+                skill_goal={
+                    **(dict(skill_goal or {})),
+                    "geometry": geometry.as_dict(),
+                    "workspace_min": [float(v) for v in np.asarray(workspace_min).reshape(-1)[:3]],
+                    "workspace_max": [float(v) for v in np.asarray(workspace_max).reshape(-1)[:3]],
+                    "calibrations": sorted(str(k) for k in (calibrations or {})),
+                },
+            )
+            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+            decision = parse_real_motion_response(
+                raw,
+                latency_ms=latency_ms,
+                source="deepseek",
+                model=str(settings.model),
+                max_step_m=MAX_MOTION_PROPOSAL_STEP_M,
+            )
+            decision.thinking = bool(settings.thinking)
+            return decision
+        except Exception as exc:
+            return MotionProposal(
+                reason=f"motion proposer unavailable: {type(exc).__name__}: {exc}",
+                confidence=0.0,
                 source="rules(fallback)",
                 error=f"{type(exc).__name__}: {exc}",
             )
@@ -345,7 +466,9 @@ class DexSuitePlanner:
                 reason="alignment gate unavailable: model not configured",
                 source="rules(fallback)",
             )
-        settings = self._robot_llm_settings()
+        # Alignment correction needs spatial reasoning: run the gate in
+        # thinking mode (configurable via LLM_ROBOT_ALIGN_THINKING).
+        settings = self._robot_align_llm_settings()
         client = self._stage.client(settings)
         started = time.perf_counter()
         try:
