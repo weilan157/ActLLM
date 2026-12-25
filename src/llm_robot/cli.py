@@ -234,6 +234,7 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
         seed=args.seed,
         max_replans=args.max_replans,
         llm_input_mode=args.llm_input_mode,
+        visual_mode=args.visual_mode,
     )
     try:
         run = controller.start(args.instruction)
@@ -251,6 +252,11 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
             "replans": int(controller.replans),
             "ticks": int(ticks),
         }
+        if hasattr(controller, "visual_summary"):
+            try:
+                summary["visual_compression"] = controller.visual_summary()
+            except Exception:
+                pass
         print(f"Instruction: {args.instruction}")
         print(f"Plan ({run.plan.source}): {run.plan.text}")
         for step in run.plan.steps:
@@ -588,6 +594,12 @@ def build_parser() -> argparse.ArgumentParser:
     agent_run.add_argument("--gripper", default="robotiq")
     agent_run.add_argument("--mode", choices=["auto", "offline", "deepseek"], default="auto")
     agent_run.add_argument("--llm-input-mode", choices=["robot", "oracle"], default=None)
+    agent_run.add_argument(
+        "--visual-mode",
+        choices=["original", "astra"],
+        default=None,
+        help="LLM image input A/B: original full frames or Astra paired-block reconstruction (default: env LLM_ROBOT_VISUAL_MODE or original)",
+    )
     agent_run.add_argument("--model", default="", help="optional action expert checkpoint")
     agent_run.add_argument("--camera-size", type=int, default=160)
     agent_run.add_argument("--seed", type=int, default=0)

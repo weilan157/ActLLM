@@ -25,6 +25,12 @@ from .video_compression import (
     synthetic_clip,
     tokens_for_blocks,
 )
+from .visual_context import (
+    VISUAL_MODES,
+    VisualContextCompressor,
+    VisualContextError,
+    VisualFrameRecord,
+)
 
 __all__ = [
     "BLOCK_SIZE",
@@ -50,4 +56,8 @@ __all__ = [
     "reconstruct_frames",
     "synthetic_clip",
     "tokens_for_blocks",
+    "VISUAL_MODES",
+    "VisualContextCompressor",
+    "VisualContextError",
+    "VisualFrameRecord",
 ]

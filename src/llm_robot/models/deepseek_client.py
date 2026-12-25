@@ -39,6 +39,7 @@ class DeepSeekClient:
     def __init__(self, settings: LLMSettings, http_client: Optional[httpx.Client] = None) -> None:
         self.settings = settings
         self._http = http_client or httpx.Client(timeout=settings.timeout_s)
+        self.last_usage: dict[str, Any] = {}
 
     def close(self) -> None:
         self._http.close()
@@ -112,9 +113,13 @@ class DeepSeekClient:
             else:
                 if response.status_code < 400:
                     try:
-                        return response.json()
+                        payload = response.json()
                     except json.JSONDecodeError as exc:
                         raise DeepSeekAPIError(f"DeepSeek returned non-JSON body: {exc}", response.status_code, response.text[:500])
+                    if isinstance(payload, dict):
+                        usage = payload.get("usage")
+                        self.last_usage = dict(usage) if isinstance(usage, dict) else {}
+                    return payload
                 last_error = DeepSeekAPIError(
                     f"DeepSeek HTTP {response.status_code}: {response.text[:300]}",
                     status_code=response.status_code,

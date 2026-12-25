@@ -13,6 +13,7 @@ from ..models.action_expert import FlowActionExpert
 from ..core.real_robot import CameraCalibration, RobotGeometry, RobotObservation
 from .expert_cache import build_demo_expert, load_or_build_demo_expert
 from ..config import LLMSettings
+from ..vision.visual_context import VisualContextCompressor
 from ..simulation.dexsuite import (
     DexSuiteSim,
     grippers_for,
@@ -71,6 +72,8 @@ class DemoController:
         max_replans: int = 3,
         llm_input_mode: Optional[str] = None,
         llm_client_factory: Optional[Any] = None,
+        visual_mode: Optional[str] = None,
+        visual_compression_threshold: Optional[float] = None,
     ) -> None:
         self.manipulator = str(manipulator)
         self.gripper = str(gripper)
@@ -91,6 +94,26 @@ class DemoController:
         self.llm_input_mode = mode
         self.robot_geometry = RobotGeometry.from_env()
         self.llm_client_factory = llm_client_factory
+        requested_visual = (
+            visual_mode
+            if visual_mode is not None
+            else os.environ.get("LLM_ROBOT_VISUAL_MODE", "original")
+        )
+        threshold_raw = (
+            visual_compression_threshold
+            if visual_compression_threshold is not None
+            else os.environ.get("LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD", "0.05")
+        )
+        try:
+            visual_threshold = float(threshold_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD must be numeric") from exc
+        # A/B control: original = full current frames; astra = pair each camera
+        # frame with the last frame the model saw and send the Astra reconstruction.
+        self.visual_context = VisualContextCompressor(
+            mode=str(requested_visual), compression=visual_threshold
+        )
+        self.last_visual_stats: dict[str, Any] = {}
         # The multimodal planner needs enough pixels for reliable grounding;
         # UI default 160px is too coarse (1.7px error ~= 2.4 cm on the goal).
         # Keep the legacy oracle/offline path at the requested camera size.
@@ -225,6 +248,9 @@ class DemoController:
             for name, frame in images.items()
             if name in allowed
         }
+        if self.visual_context is not None and frames:
+            frames, visual_stats = self.visual_context.process(frames)
+            self.last_visual_stats = visual_stats
         return RobotObservation(
             images=frames,
             q=obs.q,
@@ -236,6 +262,10 @@ class DemoController:
             workspace_min=self.sim.workspace_min,
             workspace_max=self.sim.workspace_max,
         )
+
+    def visual_summary(self) -> dict[str, Any]:
+        """A/B visual-context accounting for this controller session."""
+        return self.visual_context.summary()
 
     def _plan_from_real_inputs(self, instruction: str, history: list[dict[str, str]]) -> DemoPlan:
         obs = self.sim.observe(capture_images=True)
@@ -859,6 +889,8 @@ class DemoController:
         self.runner._buffer = None
         self.runner._cursor = 0
         self.runner.verified_success = None
+        self.visual_context.reset()
+        self.last_visual_stats = {}
         self.run = None
 
     def close(self) -> None:

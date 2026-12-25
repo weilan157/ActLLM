@@ -48,7 +48,8 @@ src/llm_robot/
 │   ├── ime.py               # WSLg/Linux 输入法桥接检测
 │   └── qt_utils.py          # 字体、相机帧 -> QPixmap
 ├── vision/                  # 纯 NumPy 视觉工具（不依赖 torch/Qt/仿真）
-│   └── video_compression.py # original 全帧基线 vs Astra 成对块 SSIM 视觉 token 压缩
+│   ├── video_compression.py # original 全帧基线 vs Astra 成对块 SSIM 视觉 token 压缩
+│   └── visual_context.py    # real-robot 输入 A/B：original vs Astra 逐相机重建 + token/PSNR/PNG 账本
 ├── datasets/
 │   └── lerobot/             # LeRobot v3.0 对齐的数据层（Parquet）
 │       ├── schema.py        # info.json/features/DatasetSchema
@@ -270,6 +271,7 @@ core.types/constants  <───────────────────
 | `tests/test_robodojo_protocol.py`（20） | RoboDojo/XR Harness 42 任务协议、252/6300 排程、SR/Score 聚合、严格缺口审计 |
 | `tests/test_video_compression.py`（18） | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线、重建质量与 CLI |
 | `tests/test_real_robot_input.py`（28 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push、对齐门慢微调/夹持守卫、反思记忆；真实 DexSuite 标定/controller 冒烟 |
+| `tests/test_visual_context.py`（5 unit） | Astra 视觉上下文 A/B：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 保留、多相机 token 统计 |
 
 运行：
 
@@ -278,10 +280,10 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-当前共收集 **293** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
+当前共收集 **298** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
 录制 3 + 会话/窗口单测 3 + 真实 CLI/UI/录制/worker e2e 6 + 实时 API 2 + 性能 1 + 快照 2 +
-RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 30 + 实时 API 增项 1）。
-最新带覆盖率全量 **293 passed in 303.60s**（0 失败、总行覆盖 78.29%）。
+RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 30 + 视觉上下文 A/B 5 + 实时 API 增项 1）。
+最新带覆盖率全量 **298 passed in 325.88s**（0 失败、总行覆盖 78.48%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；

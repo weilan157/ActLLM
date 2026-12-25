@@ -98,6 +98,8 @@ LLM_ROBOT_PICK_CENTER_Z_M=0.025     # 桌面物体抓取中心的名义高度
 LLM_ROBOT_PLACE_HEIGHT_M=0.0        # 落点相对桌面高度
 LLM_ROBOT_MIN_CAMERA_SIZE=240       # robot 模式最低视觉分辨率（0 关闭下限）
 LLM_ROBOT_THINKING=0                # robot 规划/最终校验是否启用 thinking（默认关，4096 token 预算）
+LLM_ROBOT_VISUAL_MODE=original      # original 完整帧 | astra 成对块重建（A/B，默认 original）
+LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
 ```
 
 **为什么至少 240px**：默认 UI 抓图 160px 时，一次真实运行模型把 overhead goal 定位偏了
@@ -184,13 +186,15 @@ LLM_ROBOT_THINKING=0                # robot 规划/最终校验是否启用 thin
   - 对齐门/反思 prompt 新图与无 oracle、慢对齐阶段顺序（carry→pre_descend→descend→settle→open→
     release_settle→retreat）、align 解析的 fail-closed/dz 忽略/修正限幅、reflection 解析；
   - scripted controller 实测对齐门“未通过→慢微调→复看通过”与 `[learn]` 记忆落盘。
+- `tests/test_visual_context.py`：**5 unit**（视觉上下文 A/B：original 不变、首帧 full/后续
+  delta 重建、`aligned-block` 丢失 vs `offset-block` 边界保留、多相机 token 账本、reset/非法配置）。
 - `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
-- 既有 262 项回归保留 + 本轮 31 项新增 = **293 项全量通过**（下）。
-- **全量回归（有 key、覆盖率开启）**：**293 passed, 2 warnings in 303.60s**；
-  全仓行覆盖 **78.29%**（`core/real_robot.py` 89%、`agent/real_prompts.py` 96%、
+- 既有 262 项回归保留 + 本轮 36 项新增 = **298 项全量通过**（下）。
+- **全量回归（有 key、覆盖率开启）**：**298 passed, 2 warnings in 325.88s**；
+  全仓行覆盖 **78.48%**（`core/real_robot.py` 89%、`agent/real_prompts.py` 96%、
   `agent/real_parser.py` 72%、`agent/deepseek_planner.py` 89%、`agent/executor.py` 80%、
-  `agent/orchestrator.py` 81%）。日志：
+  `agent/orchestrator.py` 80%、`vision/visual_context.py` 97%）。日志：
   `artifacts/logs/pytest-real-robot-input.log`。
 
 ## 6. 全环境实测与 skills 优化（2026-12-24）
@@ -311,6 +315,16 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   滑脱守卫、`[learn]` 全链路可见；但堆叠最终仍未稳定完成：VLM 对遮挡/深度判断不稳，
   反复微调会让方块从夹爪滑脱。当前结果是“**失败更保守、经验可复用**”，不是“堆叠已解决”。
 
+### 7.5 视觉上下文压缩 A/B（Astra，2026-12-25）
+
+`LLM_ROBOT_VISUAL_MODE=original|astra` 可切换 LLM 收到的图像：`original` 发送完整当前帧；
+`astra` 按文章成对块 SSIM 规则，用上一张“模型实际看过的重建帧”+ 当前保留块重建当前帧再发送。
+受控真实 VLM 问答 **original 4/4 vs Astra 3/4**（对齐 32px 网格的浅灰块被完全丢掉；offset/
+红块移动/真实 reach 红点仍正确）；真实机器人 A/B 中 `reach` 两模式均成功，`pick_place`
+单 trial 两模式均 `task_success=False`（不对压缩下结论）；文章模型省 43–63% 视觉 token，
+但 **DeepSeek API 实际 prompt tokens 不降**（无块级 token 缓存，PNG 字节也未减小）。
+默认保持 `original`。完整数据/差异图/限制见 [VIDEO_COMPRESSION.md](VIDEO_COMPRESSION.md) §6。
+
 ## 8. 尚未对齐真机的部分（不声称已完成）
 
 1. **没有真机硬件验证**：本轮实测是 DexSuite + 真实 DeepSeek 多模态 API；相机 K/E 从仿真
@@ -348,6 +362,9 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 | `agent/executor.py` | 支持显式 `target_xyz` 的 pick/place；robot 路径不查 oracle AABB/可抓性；`verified_success` 指标；`push` 4 阶段技能；两点三角化 move；**slow_place 对齐门/慢降阶段与夹爪守卫**（legacy 快速路径保留） |
 | `benchmarks/real_robot_envs.py` | 11 环境真实多模态 benchmark harness（结果 JSON + 每步计划/events） |
 | `simulation/dexsuite/adapter.py` | `camera_calibrations()`（3 相机 K/E，腕部实时 pose） |
+| `vision/visual_context.py` | `VisualContextCompressor`：original/astra 帧重建、文章 token 模型、PSNR/PNG 统计 |
+| `benchmarks/visual_context_ab.py` | 真实 VLM QA + real-robot A/B（usage、token、PNG、PSNR） |
+| `tests/test_visual_context.py` | 视觉上下文 A/B 5 项单测 |
 | `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 30 + 1 项测试 |
 | `artifacts/logs/real_robot_pick_place_smoke.{log,json}` | 真实 API + DexSuite 成功烟测 |
 | `artifacts/logs/real_robot_reach_smoke.log` | 真实 reach 坐标移动（视觉复核判定未达成） |
@@ -355,6 +372,7 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 | `artifacts/logs/all_envs_{baseline,final}.log` | 全环境运行日志 |
 | `artifacts/alignment_pick_place_run.json`、`artifacts/logs/alignment_pick_place_run.log` | 对齐门+反思真实烟测（8 步、3 重规划、task_success=True） |
 | `artifacts/logs/alignment_multiround.json`、`alignment_multiround.log` | 两轮 stack 对齐门/经验记忆实测（仍未稳定堆叠） |
+| `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` | 视觉压缩 A/B 数据与差异图 |
 
 运行：
 

@@ -10,10 +10,17 @@
 真实 DexSuite 相机 8 帧（160×160）上：**240 → 128 token，省 112（46.7%），PSNR 38.27 dB，
 但最大像素误差 161**——节省明显，同时存在小变化被丢弃的风险。
 
+**2026-12-25 接入了真实 LLM 输入的 A/B**（`LLM_ROBOT_VISUAL_MODE=original|astra`）：
+受控 VLM 问答 original **4/4** 正确、Astra 重建 **3/4** 正确——对齐到 32px 网格的浅灰块被
+完全丢掉；真实 DeepSeek API 的 prompt tokens **没有减少**（DeepSeek 无块级 token 缓存），
+但 Astra 重建确实造成了可测的感知损失。详见 §6。
+
 > 这是**视觉 token 压缩**（决定送进多模态模型的第二帧保留哪些图像块），不是 MP4/H.264
 > 码流编码；`original` 是按文章 `compression=0`（逐帧完整）定义的基线，不是压缩率最高的
-> 传统视频编码器。当前 ActLLM planner 仍只消费 state/坐标，本模块尚未接入模型请求；它是
-> 可复用的纯 NumPy 实现与对比基准。
+> 传统视频编码器。现已接入 real-robot 多模态输入的可选 A/B：`original` 发送完整当前帧，
+> `astra` 用上一帧（模型实际看过的重建帧）+ Astra 保留块重建当前帧再发送；默认仍是
+> `original`。DeepSeek API 不支持服务端块级 token 复用，因此“理论 token 节省”和“API
+> 实际 prompt tokens”必须分开看（§6）。
 
 ## 1. 两种策略
 
@@ -59,6 +66,10 @@
 | `src/llm_robot/vision/__init__.py` | 公开导出 |
 | `benchmarks/video_compression_bench.py` | 4 个文章复现片段 + 可选真实 DexSuite 相机捕获；输出 JSON/日志 |
 | `tests/test_video_compression.py` | 18 项单测/负例/CLI 测试 |
+| `src/llm_robot/vision/visual_context.py` | `VisualContextCompressor`：original/astra 逐相机时间对重建、文章 token 账本、PSNR/PNG/API usage 统计 |
+| `benchmarks/visual_context_ab.py` | 真实 DeepSeek VLM QA + real-robot A/B harness |
+| `tests/test_visual_context.py` | 5 项 visual-context 单测（original/首帧 full/delta/质量损失/统计/reset） |
+| `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` | 真实 VLM QA 与机器人 A/B 结果、差异图 |
 | `artifacts/video_compression/benchmark.json`、`.log`、`dexsuite_reach_front_frames.npz` | 本轮实测结果与真实帧 |
 | `src/llm_robot/cli.py` | 新增 `llm-robot video-compress` |
 
@@ -126,31 +137,109 @@ plan = encode_frames(frames, strategy="astra")     # 或 strategy="original"（�
   [dexsuite_pair_demo.png](../artifacts/video_compression/dexsuite_pair_demo.png)。
 
 **质量口径说明**：PSNR/MAE 是对“保留块 + 丢弃块从第一帧复制”的重建计算的像素级指标；
-它不衡量下游任务语义正确性。要声称压缩后任务不受影响，需要接上真实 VLM 或任务评测，
-本轮没有做此断言。
+它不衡量下游任务语义正确性；真实 VLM 受控问答与机器人 A/B 见 §6（受控 QA 已复现
+`aligned-block` 的语义丢失）。
 
-**验证**：`tests/test_video_compression.py` 18 项全通过；全量回归 **293 passed in 303.60s**
-（含覆盖率；全仓 78.29%，`llm_robot.vision.video_compression` 91%）。日志：
+**验证**：`tests/test_video_compression.py` 18 项 + `tests/test_visual_context.py` 5 项全部通过；
+全量回归 **298 passed in 325.88s**（含覆盖率；全仓 78.48%，
+`llm_robot.vision.video_compression` 91%、`vision/visual_context.py` 97%）。日志：
 `artifacts/logs/pytest-real-robot-input.log`（最新）、`artifacts/logs/pytest-video-compression.log`。
 
-## 6. 局限与后续
+## 6. 接入真实 LLM 输入的 A/B 实验（2026-12-25）
+
+新增 `vision/visual_context.py`（`VisualContextCompressor`）和
+`benchmarks/visual_context_ab.py`，把 Astra 接进 real-robot 多模态输入的可选 A/B：
+
+- `LLM_ROBOT_VISUAL_MODE=original`（默认）：每次发送当前三路完整帧。
+- `LLM_ROBOT_VISUAL_MODE=astra`：每个相机维护“模型上一次实际看到的帧”（重建帧，
+  不是隐藏真值）；本次当前帧与它做 Astra 配对，保留块取当前帧、其余块复制上一帧，
+  形成**重建后的当前帧 PNG** 再发送；第一次/尺寸变化仍发完整帧。
+- 压缩计划、kept blocks、PSNR/MAE、文章模型的 T(m) token 数、PNG 字节数都记录在
+  `controller.visual_summary()`（`agent-run` 输出里也有 `visual_compression`；
+  API 的 `usage` 在实验脚本中单独记录）。
+- 运行：
+
+```powershell
+# QA + 机器人 A/B（真实 DeepSeek；一次约 3 分钟）
+.\.venv\Scripts\python.exe benchmarks\visual_context_ab.py
+# 只跑受控视觉问答 / 只跑机器人任务
+.\.venv\Scripts\python.exe benchmarks\visual_context_ab.py --skip-robot
+.\.venv\Scripts\python.exe benchmarks\visual_context_ab.py --skip-qa --envs reach pick_place
+# 单条 agent 用 Astra 输入
+.\.venv\Scripts\llm-robot.exe agent-run "Move the TCP to the red target marker." --env reach `
+  --mode deepseek --visual-mode astra --out artifacts\visual_context_ab\reach_astra_run.json
+```
+
+### 6.1 受控 VLM 问答：original 4/4 vs Astra 3/4
+
+每个 case 发送 `[参考帧, 当前帧]`；astra 的“当前帧”是重建帧。问题只问当前帧里指定信号
+是否存在/中心像素。结果 `artifacts/visual_context_ab/qa_results.json`：
+
+| case | original | Astra 重建 | PSNR | 文章 token（baseline→astra，省） | 真实 API prompt tokens（orig / astra） | PNG 字节 orig / astra |
+|---|---|---|---:|---:|---:|---:|
+| `aligned-block`（96→132 对齐 32px 块） | ✅ yes `[64,64]` | ❌ **no**（方块整个消失） | 29.05 dB | 152→78，省 74（48.68%） | 586 / 586 | 810 / 778 |
+| `offset-block`（96→132 偏 1px） | ✅ yes `[64,64]` | ✅ yes `[64,64]`（模型注意到“lower-right notch”） | 35.06 dB | 152→86，省 66（43.42%） | 586 / 586 | 810 / 834 |
+| `moving-square`（红块右移 32px） | ✅ yes `[44,272]` | ✅ yes `[44,272]` | lossless | 614→311，省 303（49.35%） | 536 / 536 | 2038 / 2038 |
+| 真实 DexSuite `reach` front 帧 0→3 | ✅ yes `[78,90]` | ✅ yes `[78,90]` | 56.12 dB | 60→34，省 26（43.33%） | 546 / 546 | 18522 / 18478 |
+
+**结论**：`aligned-block` 正是文章预测的失败模式——D(96,132)=0.0486368 < 阈值 0.05，
+变化块低于阈值被丢弃，重建后 VLM 从“有浅灰方块”变成“均匀灰背景”；偏移 1px 时部分块
+进入保留集（9 块），重建仍有缺口（offset 方块中心的 D=0.0486 同样被丢，保留的是边界环），
+VLM 仍答对但注意到缺口；红块移动与真实 reach 小目标保留、答案不变。
+差异图：[qa_difference.png](../artifacts/visual_context_ab/qa_difference.png)。
+
+**真实 API tokens**：4 个受控 case 的 `prompt_tokens` 在原/压缩之间**完全相同**
+（586/586、536/536、546/546）。DeepSeek 的 `prompt_cache_hit_tokens` 是普通前缀缓存
+（例如重复的系统提示/参考帧），不是 Astra 的块级 token 复用。也就是说：
+**文章模型下省 43–49% 视觉 token；DeepSeek 当前 API 下实际不省 token**。
+
+### 6.2 真实机器人 A/B（每格 1 trial，stochastic）
+
+`benchmarks/visual_context_ab.py --skip-qa --envs reach pick_place`，结果
+`artifacts/visual_context_ab/robot_results.json`；每格新 controller、`seed=0`、
+`camera_size=240`、真实 `deepseek-flash`：
+
+| env / mode | task_success | verified | steps / replans | 用时 | 文章 token baseline→sent（省） | delta 帧 / PSNR | PNG sent / original | API prompt tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `reach` / original | ✅ | ✅ | 1 / 0 | 23.18s | 684→684（0%） | 0 / – | 338246 / 338246 | 9580 |
+| `reach` / astra | ✅ | ✅ | 1 / 0 | 10.97s | 684→321（**省 363，53.07%**） | 6 / 43.53 dB | 339396 / 338246 | 9596 |
+| `pick_place` / original | ❌ | ✅ | 4 / 1 | 26.84s | 2280→2280（0%） | 0 / – | 1137754 / 1137754 | 43349 |
+| `pick_place` / astra | ❌ | ✅ | 3 / 1 | 25.04s | 2052→767（**省 1285，62.62%**） | 24 / 40.99 dB | 1022891 / 1015545 | 37930 |
+
+- `reach`：两模式都 `task_success=True`、`verified=True`，单 trial 下**压缩未造成可见任务差异**；
+  Astra 把 3 相机多轮中的 6 帧做成 delta，文章模型省 53%，重建 PSNR 43.53 dB。
+- `pick_place`：两模式该次 trial 的仿真 `task_success` 都是 False（`verified=True` 是视觉判断），
+  属于对齐/物理随机性；**不能据此比较压缩好坏**。astra 这次步数/调用更少，因此 API prompt
+  tokens 低 12.5% 是**调用次数与上下文长度混杂**，不是压缩本身省 token。
+- `reach` 的 API prompt tokens 近乎相同（9580 vs 9596，+0.17%），`completion_tokens` 有随机
+  差异（173 vs 311）；PNG 字节在 astra 下反而略高（+0.34% / +0.72%）。
+
+**一句话**：Astra 的“理论视觉 token 节省”在真实机器人输入上可达 43–63%，重建 PSNR 41–44 dB；
+但 DeepSeek API 没有块级 token 缓存，**真实 prompt tokens 不因此下降**；受控 QA 证明它确实
+会丢掉对齐网格内的细小变化（4/4→3/4），其他测试 case 和 reach 任务仍保持正确。
+因此 `original` 继续是默认；`astra` 作为可选实验模式保留，每帧 kept blocks/质量/token/API usage
+均已落盘可审计。
+
+## 7. 局限与后续
 
 - **这是推断算法，不是官方实现**：文章由 126 次调用反推得出；无法验证真实 OpenAI
   内部 tokenizer/分块/缓存细节；token 数值是文章的估算模型，不是账单数。
 - **非真正视频码流**：没有 H.264/AV1 码流、容器、时间戳或解码器；是视觉 token 级 block plan。
-- **没有接入当前 ActLLM planner/UI**：planner 目前只使用 state/坐标（见
-  [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md) R4）；本模块为未来视觉上下文/评测提供
-  可复用入口，不改变现有运行路径。原 `original` 策略保留，方便任何后续集成做 A/B。
-- **文章所述失败模式已保留**：对齐网格的 64×64 变化整块丢失（m=2）、偏移 1px 才出现轮廓
-  （m=9）、两角强行保留；文章中的条纹红点/消失方块等语义级实验未在本轮复刻（需要真实 VLM
-  调用）。我们的实测仅量化 token/像素级效果，不宣称语义等价。
+- **已接入可选 A/B，但 DeepSeek 没有服务端块级 token 缓存**：`astra` 只能发送重建后的
+  完整 PNG 来模拟压缩感知；文章模型 token 是估算值，**真实 API prompt tokens 不降**
+  （受控 QA 586 vs 586 等；机器人 A/B 的 token 差被调用次数混杂）。默认 `original`；
+  真要让压缩省真实 token，需要后端支持块级缓存/稀疏视觉 token 协议。
+- **文章失败模式已用真实 VLM 复现**：对齐网格 64×64 块丢失（`aligned-block`：原本正确
+  指向 `[64,64]` → 重建后回答“无方块”）；偏移 1px 的边界环保留但中心块也丢失
+  （模型注意到缺口仍答对）；`moving-square`、真实 `reach` 红点保留。单 trial、4 个 QA
+  case，不是统计显著性结论。
 - **性能**：纯 NumPy 向量化；合成 4 段 + 真实 8 帧 A/B 共约 0.5 s（不含 DexSuite 捕获），
   真实帧编码约 11 ms（本机 CPU）；不是本模块的主要目标。
-- **下一步**：若要把压缩用于真实视觉规划，需将 `encode_frames` 产出接到多模态请求
-  （当前 `DeepSeekClient` 仅文本），并在 RoboDojo/视觉任务上对比压缩前后的任务成功率与
-  token 成本；同时保留每次压缩计划（kept blocks、阈值）作审计。
+- **下一步**：在支持块级/稀疏视觉 token 的后端上做同协议 A/B；扩大机器人 trial 数并
+  加入 `pick_place`/`stack` 的配对统计；对 `aligned-block` 类低对比变化保留更小阈值或
+  自适应阈值。R4 的 RoboDojo 运行时/双臂差距仍独立保留。
 
-## 7. 参考
+## 8. 参考
 
 - LMMs-Lab 文章：<https://www.lmms-lab.com/posts/openai-visual-token-compression/>
   （2026-12-17，作者 Yuwei Niu；文中声称 126 次 API 调用、383 条请求记录、223 条开启压缩可复核记录）
