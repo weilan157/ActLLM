@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -94,6 +95,16 @@ class DemoController:
         self.seed = int(seed)
         self.llm_settings = llm_settings
         self.use_deepseek = bool(use_deepseek)
+        # Backward compatibility: the offline/oracle path used the learned
+        # expert before System-1 execution modes were introduced.  Keep that
+        # behavior when no explicit mode or env override is requested; the
+        # real multimodal path still defaults to llm_ik.
+        if (
+            not self.use_deepseek
+            and execution_mode is None
+            and not os.environ.get("LLM_ROBOT_EXECUTION_MODE", "").strip()
+        ):
+            self.execution_mode = ExecutionMode.EXPERT
         self.model_path = model_path
         self.max_replans = int(max_replans)
         raw_mode = (
@@ -1056,16 +1067,22 @@ class DemoController:
             ][-12:],
         }
 
-    def _reflect_after_round(self) -> None:
+    def _reflect_after_round(
+        self,
+        *,
+        forced_failure: bool = False,
+        external_note: str = "",
+        force: bool = False,
+    ) -> None:
         """Post-round reflection -> compact cross-round memory in the conversation."""
-        if self._reflection_done or not self.real_mode_active:
+        if (self._reflection_done and not force) or not self.real_mode_active:
             self._reflection_done = True
             return
         self._reflection_done = True
         try:
             obs = self.sim.observe(capture_images=True)
             robot_obs = self._robot_observation(obs, capture_images=False)
-            verified = self.runner.verified_success
+            verified = False if forced_failure else self.runner.verified_success
             stats = self._supervisor_stats()
             alignments = [dict(item) for item in self.runner.alignment_history]
             corrections = [
@@ -1093,6 +1110,11 @@ class DemoController:
                 f"final confirmed={bool(confirmed_gate)}. "
                 f"Executed steps: {[outcome.type for outcome in self.runner.step_outcomes]}."
             )
+            if forced_failure:
+                summary += (
+                    " EXTERNAL COMPLETION CHECK: NOT achieved (binary retry signal only; "
+                    "no simulator state or object coordinates were provided)."
+                )
             reflection = self.planner.reflect_real(
                 self._instruction,
                 observation=robot_obs,
@@ -1103,6 +1125,7 @@ class DemoController:
                 summary=summary,
                 alignment_history=alignments,
                 failure_process=self._failure_process() or None,
+                external_note=external_note,
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
@@ -1123,6 +1146,7 @@ class DemoController:
                     "skill_stats": stats,
                     "alignment_checks": len(alignments),
                     "alignment_corrections": len(corrections),
+                    "external_completion_check": bool(forced_failure),
                     "reflection": reflection,
                 }
             )
@@ -1149,6 +1173,7 @@ class DemoController:
                 "skill_stats": stats,
                 "alignment_checks": len(alignments),
                 "alignment_corrections": len(corrections),
+                "external_completion_check": bool(forced_failure),
                 "lesson": lesson,
                 "next_time": next_time,
                 "skill_tips": reflection.get("skill_tips", {}),
@@ -1187,6 +1212,28 @@ class DemoController:
                 self.runner.log("learn", " · ".join(part for part in parts if part))
         except Exception as exc:
             self.runner.log("warn", f"经验反思失败: {type(exc).__name__}: {exc}")
+
+    def reflect_external_failure(self, note: str = "") -> dict[str, Any]:
+        """Force a failure-focused reflection after a binary external retry signal.
+
+        The benchmark retry loop uses the simulator's task-success only as a
+        hidden evaluation gate.  It passes *only* "not achieved yet" to this
+        method — no object coordinates, target names, simulator flags or
+        distances.  Real-robot operation can use the same hook when a human or
+        an independent verifier says "not done, try again".
+        """
+        if not self.real_mode_active:
+            return {}
+        before = len(self.round_history)
+        self._reflection_done = False
+        self._reflect_after_round(
+            forced_failure=True,
+            external_note=str(note or "The instruction has not been achieved yet."),
+            force=True,
+        )
+        if len(self.round_history) > before:
+            return dict(self.round_history[-1].get("reflection", {}) or {})
+        return {}
 
     def _final_verify_real(
         self,
@@ -1670,7 +1717,27 @@ class DemoController:
     def is_running(self) -> bool:
         return self.runner.is_running()
 
-    def reset(self, seed: Optional[int] = None) -> None:
+    def reset(self, seed: Optional[int] = None, *, keep_memory: bool = False) -> None:
+        """Reset the episode (optionally preserving cross-attempt learning).
+
+        ``keep_memory=True`` resets the scene and per-round execution state
+        while preserving lessons, refined skills, structured skill memory,
+        scene memory and the multi-turn conversation.  It is used by the
+        reflection retry loop: a failed attempt is reflected, the scene is
+        reset to the same seed, and the next attempt plans with what was
+        learned.  Normal reset/UI env switching keeps the historic behaviour.
+        """
+        saved: dict[str, Any] = {}
+        if keep_memory:
+            for name in (
+                "lessons",
+                "skill_refinements",
+                "skill_memory",
+                "round_history",
+                "conversation",
+            ):
+                saved[name] = copy.deepcopy(getattr(self, name))
+            saved["turn_count"] = int(self.turn_count)
         self.sim.reset(seed=self.seed if seed is None else seed)
         self.runner.plan = None
         self.runner.completed = False
@@ -1696,6 +1763,12 @@ class DemoController:
         self.visual_context.reset()
         self.last_visual_stats = {}
         self.run = None
+        self.runner.alignment_history = []
+        self.runner.phase_history = []
+        if keep_memory:
+            for name, value in saved.items():
+                setattr(self, name, value)
+            self._trim_conversation()
 
     def close(self) -> None:
         self.sim.close()

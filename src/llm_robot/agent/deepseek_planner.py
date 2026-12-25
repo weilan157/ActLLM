@@ -546,6 +546,7 @@ class DexSuitePlanner:
         summary: str = "",
         alignment_history: Optional[list[dict[str, Any]]] = None,
         failure_process: Optional[Any] = None,
+        external_note: str = "",
     ) -> dict[str, Any]:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
@@ -564,6 +565,7 @@ class DexSuitePlanner:
                 summary=summary,
                 alignment_history=alignment_history,
                 failure_process=failure_process,
+                external_note=external_note,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             reflection = parse_real_reflection_response(

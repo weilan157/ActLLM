@@ -32,6 +32,7 @@ src/llm_robot/
 │   ├── deepseek_planner.py  # DexSuitePlanner 门面（plan/rule_plan/feedback/verify）
 │   ├── executor.py          # ActionChunkRunner：技能 phase、动作块、限速、计时
 │   ├── orchestrator.py      # DemoController：装配、多轮会话、状态反馈闭环
+│   ├── retry_runner.py      # 任务级重试：失败→反思→保留记忆 reset→重试（默认 50 次）
 │   ├── expert_cache.py      # 按机器人几何/训练配方缓存 demo 动作专家（组合层）
 │   └── session.py           # AgentSession：后台线程命令/快照/控制器 LRU/IK 预热
 ├── simulation/              # 仿真层：只依赖 NumPy/各自后端
@@ -272,6 +273,7 @@ core.types/constants  <───────────────────
 | `tests/test_video_compression.py`（18） | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线、重建质量与 CLI |
 | `tests/test_real_robot_input.py`（28 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push、对齐门慢微调/夹持守卫、反思记忆；真实 DexSuite 标定/controller 冒烟 |
 | `tests/test_visual_context.py`（5 unit） | Astra 视觉上下文 A/B：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 保留、多相机 token 统计 |
+| `tests/test_retry_runner.py`（5 unit） | 任务级重试/记忆保留/外部失败反思：默认 50、verified vs task_success、失败→成功、reflection_helped |
 
 运行：
 
@@ -280,14 +282,17 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-当前共收集 **298** 个用例（原 84 项全部保留 + 规划层 61 + LeRobot 47 + 架构 15 +
-录制 3 + 会话/窗口单测 3 + 真实 CLI/UI/录制/worker e2e 6 + 实时 API 2 + 性能 1 + 快照 2 +
-RoboDojo 协议/审计 20 + 视觉 token 压缩 18 + 真机多模态输入 30 + 视觉上下文 A/B 5 + 实时 API 增项 1）。
-最新带覆盖率全量 **298 passed in 325.88s**（0 失败、总行覆盖 78.48%）。
+当前共收集 **407** 个用例（2026-12-25 拉取最新后：此前 298 项 +
+System-1 runtime/safety/action policies/motion policy/depth/RAP 新增 104 项 +
+任务级重试/反思 5 项；原 84 项回归全部保留）。
+最近带覆盖率全量 **405 passed, 2 failed in 382.84s**；2 个失败均为 OpenGL 清理
+flake，单独重跑通过（见 [tests/README.md](../tests/README.md)）。总行覆盖 **79.81%**
+（12784 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 85%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；
 视觉 token 压缩算法与实测见 [VIDEO_COMPRESSION.md](VIDEO_COMPRESSION.md)；
+任务级重试 + 反思技能实测见 [RETRY_REFLECTION_BENCH.md](RETRY_REFLECTION_BENCH.md)；
 分层命令见 [tests/README.md](../tests/README.md)。
 
 

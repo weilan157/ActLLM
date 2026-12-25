@@ -214,6 +214,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_agent_run(args: argparse.Namespace) -> int:
     """Run the DexSuite DemoController (UI/AgentSession's agent path) headlessly."""
     from .agent.orchestrator import DemoController
+    from .agent.retry_runner import resolve_max_retries, run_with_retries
 
     settings = Settings.load()
     if args.mode == "deepseek" and not settings.llm.configured:
@@ -238,21 +239,35 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
         execution_mode=getattr(args, "execution_mode", None),
     )
     try:
-        run = controller.start(args.instruction)
-        ticks = 0
-        while controller.tick(1) and ticks < int(args.max_ticks):
-            ticks += 1
+        retries = resolve_max_retries(args.retries)
+        criterion = args.success_criterion
+        if not controller.real_mode_active:
+            # Offline/legacy rule path has no reflection loop; one attempt only.
+            retries = 0
+            criterion = "task_success"
+        outcome = run_with_retries(
+            controller,
+            args.instruction,
+            max_retries=retries,
+            success_criterion=criterion,
+            max_ticks=int(args.max_ticks),
+        )
+        last = outcome.attempts[-1] if outcome.attempts else {}
+        plan = last.get("plan") or {}
         summary = {
             "instruction": args.instruction,
             "env": args.env,
             "effective_camera_size": int(controller.camera_size),
             "llm_input_mode": "robot" if controller.real_mode_active else "legacy/oracle",
             "execution_mode": getattr(controller.execution_mode, "value", str(controller.execution_mode)),
-            "plan": run.plan.to_dict(),
-            "events": list(run.events),
-            "metrics": controller.runner.metrics(),
-            "replans": int(controller.replans),
-            "ticks": int(ticks),
+            "plan": plan,
+            "events": last.get("events", []),
+            "metrics": last.get("metrics", controller.runner.metrics()),
+            "replans": int(last.get("replans", controller.replans) or 0),
+            "ticks": int(last.get("ticks", 0) or 0),
+            "retry": outcome.to_dict(),
+            "skill_refinements": list(controller.skill_refinements),
+            "lessons": list(controller.lessons),
         }
         if hasattr(controller, "visual_summary"):
             try:
@@ -260,11 +275,21 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
             except Exception:
                 pass
         print(f"Instruction: {args.instruction}")
-        print(f"Plan ({run.plan.source}): {run.plan.text}")
-        for step in run.plan.steps:
-            print(f"  - {step.type} {step.params}")
-        for event in run.events:
+        print(f"Plan ({plan.get('source', '')}): {plan.get('text', '')}")
+        for step in plan.get("steps", []):
+            print(f"  - {step.get('type', '')} {step.get('params', {})}")
+        for event in summary["events"]:
             print(f"  [{event.get('kind', '')}] {event.get('message', '')}")
+        print(
+            f"Attempts: {outcome.attempts_used}/{outcome.max_retries + 1} "
+            f"success={outcome.success} reflection_helped={outcome.reflection_helped}"
+        )
+        for attempt in outcome.attempts:
+            print(
+                f"  attempt {attempt['attempt']}: task_success={attempt.get('task_success')} "
+                f"verified={attempt.get('verified_success')} steps={attempt.get('metrics', {}).get('steps')} "
+                f"elapsed={attempt.get('elapsed_s')}s new_refinements={len(attempt.get('new_refinements', []))}"
+            )
         print(json.dumps(summary["metrics"], indent=2, ensure_ascii=False))
         if args.out:
             out_path = Path(args.out)
@@ -274,7 +299,7 @@ def cmd_agent_run(args: argparse.Namespace) -> int:
                 encoding="utf-8",
             )
             print(f"Wrote result to {args.out}")
-        return 0 if summary["metrics"].get("success") else 1
+        return 0 if outcome.success else 1
     except Exception as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
@@ -613,7 +638,19 @@ def build_parser() -> argparse.ArgumentParser:
     agent_run.add_argument("--camera-size", type=int, default=160)
     agent_run.add_argument("--seed", type=int, default=0)
     agent_run.add_argument("--max-ticks", type=int, default=4000)
-    agent_run.add_argument("--max-replans", type=int, default=3)
+    agent_run.add_argument("--max-replans", type=int, default=3, help="step-level replans within one attempt (default 3)")
+    agent_run.add_argument(
+        "--retries",
+        type=int,
+        default=None,
+        help="task retries after the first failed attempt; default LLM_ROBOT_MAX_RETRIES or 50 (total attempts = retries + 1)",
+    )
+    agent_run.add_argument(
+        "--success-criterion",
+        choices=["verified", "task_success"],
+        default="verified",
+        help="verified = real-robot visual final verdict (default); task_success = simulator evaluation for benchmarks only",
+    )
     agent_run.add_argument("--out", default="artifacts/agent_run.json")
     agent_run.set_defaults(func=cmd_agent_run)
 

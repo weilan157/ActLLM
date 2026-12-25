@@ -183,10 +183,11 @@ rubric 档位必须合法（38/42 可逐档校验，4 个 fallback 任务按 0�
 SR/Score 分母；聚合按 **task → dimension → overall** 宏平均，并同时返回 5 维与 4 维 Avg。
 这意味着：**只要拿到真实 RoboDojo 逐 episode 结果，我们就可以不造假地计算上表中的口径**。
 
-**全量验证（2026-12-24，后续加入视觉压缩模块后重跑）**：`tests` 全量
-**298 passed, 2 warnings in 325.88s**（含覆盖率；`llm_robot.benchmarks.robodojo` 行覆盖 91%，
-全仓 78.48%）；20 项 RoboDojo 测试全部通过，此前 262 项无回归。日志：
-`artifacts/logs/pytest-real-robot-input.log`（最新）、
+**全量验证（2026-12-25 拉取最新 runtime/安全/运动策略模块与任务级重试后）**：`tests` 全量收集
+**407 项**；带覆盖率运行 **405 passed, 2 failed, 40 warnings in 382.84s**（2 个 failed 为
+Genesis/OpenGL 清理 flake，单独重跑均通过；`llm_robot.benchmarks.robodojo` 行覆盖 91%，
+全仓 79.81%，12784 statements）；20 项 RoboDojo 测试全部通过，此前回归无失败。日志：
+`artifacts/logs/pytest-retry-reflection-final.log`（最新）、
 `artifacts/logs/pytest-video-compression.log`、
 `artifacts/logs/pytest-robodojo-alignment.log`（RoboDojo 单独加入时）。
 

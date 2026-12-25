@@ -1519,6 +1519,17 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             for call in scripted.calls
         )
         assert any("refined_skill" in item.get("content", "") for item in controller.conversation)
+        # A retry reset must clear the scene/episode but preserve learned rules.
+        saved_refinements = [dict(item) for item in controller.skill_refinements]
+        saved_lessons = list(controller.lessons)
+        saved_conversation = list(controller.conversation)
+        saved_turns = controller.turn_count
+        controller.reset(keep_memory=True)
+        assert controller.skill_refinements == saved_refinements
+        assert controller.lessons == saved_lessons
+        assert controller.conversation == saved_conversation
+        assert controller.turn_count == saved_turns
+        assert controller.runner.plan is None and controller.runner.verified_success is None
     finally:
         controller.close()
 

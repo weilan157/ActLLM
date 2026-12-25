@@ -25,10 +25,11 @@ $env:PYTHONUTF8 = '1'
 | 真实 API（带密钥，缺密钥自动 skip） | `pytest -q tests/test_live_deepseek.py` | `DeepSeekClient.connectivity_check`；真实 DeepSeek `plan → feedback → verify` 三层调用 |
 | 真实入口 e2e（无密钥） | `pytest -q tests/test_cli_e2e.py` | 已安装 `llm-robot.exe`：`--help`、`dataset export/inspect/validate`、损坏数据非零退出、离线 `run` 后独立读报告 |
 | 真实仿真/UI e2e（较慢，~70 s） | `pytest -q tests/test_session_integration.py tests/test_ui_e2e.py tests/test_record_demo_e2e.py` | 干净子进程：worker 线程真实 DexSuite、真实 Qt 窗口按钮→执行→完成、真实 `record-demo` 写出并重读 LeRobot 数据集 |
-| 全量回归 | `pytest -q` | 298 个用例；有 key 时 298 passed，无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
-| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **78.48%**（其中 CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
+| 全量回归 | `pytest -q` | 407 个用例；最近覆盖率全量 **405 passed / 2 failed**（均为 Genesis/OpenGL 清理 flake；两个测试单独重跑通过，见下），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
+| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **79.81%**（12784 statements，2581 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
 | 全环境真机 benchmark | `python benchmarks/real_robot_envs.py --tag final --camera-size 240` | 11 个 DexSuite 单臂环境、真实多模态 DeepSeek；结果含 plan/events/最终目标位置/`sim_task_success`，写 `artifacts/all_envs/<tag>/results.json` |
 | 视觉上下文压缩 A/B | `python benchmarks/visual_context_ab.py` | 真实 DeepSeek VLM QA（original vs Astra 重建）+ reach/pick_place 机器人 A/B；写 `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` |
+| 任务级重试 + 反思技能 | `python benchmarks/retry_matrix_bench.py --envs all --manipulators all --retries 50`（默认 50 次重试；`--compat-only` 只扫描组合兼容性） | 环境×机械臂矩阵；失败→反思→保留 skill memory 的 reset→同一任务重试；写 `artifacts/retry_matrix/.../results.json` |
 
 ## 标记
 
@@ -36,9 +37,18 @@ $env:PYTHONUTF8 = '1'
 `snapshot`。可单独用 `pytest -m live_api` / `pytest -m "integration and not live_api"` 选择。
 未打标的历史测试（`test_core.py`、`test_deepseek_e2e.py`）保持原样作为完整回归基线。
 
-当前收集 298 项：`unit` **199**、`integration` **6**、`e2e` **4**（`record-demo`
+当前收集 407 项：`unit` **299**、`integration` **6**、`e2e` **4**（`record-demo`
 同时属于 integration/e2e）、`live_api` **3**、`performance` **1**、`snapshot` **2**，
-另有未打标的原始 84 项。
+另有未打标 93 项（含原始 84 项回归）。
+
+**最近一次全量覆盖率运行**（`artifacts/logs/pytest-retry-reflection-final.log`）：
+**405 passed, 2 failed, 40 warnings in 382.84s**，总覆盖 **79.81%**（`agent/retry_runner.py`
+87%、`agent/orchestrator.py` 85%、`core/real_robot.py` 90%、`vision/video_compression.py` 91%、
+`vision/visual_context.py` 97%）。2 个失败均为 Genesis/OpenGL 的
+`glBindFramebuffer` 清理错误（不在断言/逻辑）：`test_failed_step_reports_detailed_process_and_skill_refinement`
+与 `test_llm_raise_then_release_decision_is_executed`；二者单独重跑分别 **1 passed**
+（21.60s / 25.54s），`test_real_robot_input.py` 整文件单独跑 **42 passed**（92.57s）。
+`tests/test_retry_runner.py` 5 项全通过。
 
 ## 文件说明
 
@@ -62,6 +72,7 @@ $env:PYTHONUTF8 = '1'
 | `test_video_compression.py` | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线（18 项：文章数值复现、贪心配对、局限、重建质量、CLI） |
 | `test_real_robot_input.py` | 真机对齐多模态 LLM 输入（28 unit + 2 integration）：图像+q/qd/gripper/TCP、无 oracle、像素反投影、两点三角化 move、push 解析/阶段、非 thinking 预算、校验失败自动修复、对齐门慢微调/消融、反思记忆、真实 DexSuite 标定/controller 冒烟 |
 | `test_visual_context.py` | Astra 视觉上下文 A/B（5 unit）：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 边界保留、多相机 token 账本、reset/非法配置 |
+| `test_retry_runner.py` | 任务级重试（5 unit）：默认 50、`verified` 不读仿真、重试预算、外部二元失败反思、失败反思→成功、`keep_memory`、`reflection_helped` |
 
 ## 隔离说明
 

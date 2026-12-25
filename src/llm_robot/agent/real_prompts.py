@@ -203,7 +203,8 @@ EVERY round must be reflected on and MUST produce one refined_skill rule (a reus
 - Do NOT restate the raw log; distil it into the single most useful actionable change (e.g. "after carry, the held cube was occluded at hover and the raised view did not reveal the target -> next time inspect from the overhead view before placing", or "the wrist image showed the cube slipping out while aligning -> next time re-pick before placing").
 - If the same skill failed more than once in the round, state explicitly that repeating it is useless and what must change first.
 - skill_tips must stay short (<120 chars per key).
-Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state."""
+Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
+If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt."""
 
 
 def _encode_png_data_url(frame: Any) -> str:
@@ -682,6 +683,7 @@ def build_real_reflect_messages(
     summary: str = "",
     alignment_history: Optional[Sequence[dict[str, Any]]] = None,
     failure_process: Optional[Any] = None,
+    external_note: str = "",
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -692,6 +694,11 @@ def build_real_reflect_messages(
     lines = ["ROUND REVIEW — real observations from the round that just ended:"]
     if summary:
         lines.append(summary)
+    if external_note:
+        lines.append(
+            "EXTERNAL COMPLETION CHECK (binary retry signal only; no simulator state or object "
+            f"coordinates were provided): NOT ACHIEVED — {external_note}"
+        )
     if trace:
         lines.append("Executed skill trace:")
         lines.extend(f"- {item}" for item in trace)
