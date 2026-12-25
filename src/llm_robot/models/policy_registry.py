@@ -105,6 +105,57 @@ def default_policy_registry() -> PolicyRegistry:
             metadata={"horizon_aware": True, "deterministic": False},
         )
     )
+
+    # The three compared "absolute chunk" policy families (same interface as
+    # FlowActionExpert: sample(q, qd, q_target) -> ActionChunk).
+    def _build_policy_family(family: str, **kwargs: Any) -> Any:
+        from .action_policies import (
+            ActPolicy,
+            DiffusionPolicy,
+            FlowMatchingPolicy,
+        )
+
+        if family == "act":
+            return ActPolicy(**kwargs)
+        if family == "diffusion":
+            return DiffusionPolicy(**kwargs)
+        if family == "flow_matching":
+            return FlowMatchingPolicy(**kwargs)
+        raise KeyError(family)
+
+    registry.register(
+        PolicySpec(
+            name="act_policy",
+            role="arm_policy",
+            observation_keys=("q", "qd", "q_target"),
+            action_dim=-1,
+            description="ACT (CVAE action-chunking) absolute chunk policy",
+            factory=lambda **kwargs: _build_policy_family("act", **kwargs),
+            metadata={"horizon_aware": True, "deterministic": True},
+        )
+    )
+    registry.register(
+        PolicySpec(
+            name="diffusion_policy",
+            role="arm_policy",
+            observation_keys=("q", "qd", "q_target"),
+            action_dim=-1,
+            description="Diffusion Policy (DDPM train / DDIM sample) chunk policy",
+            factory=lambda **kwargs: _build_policy_family("diffusion", **kwargs),
+            metadata={"horizon_aware": True, "deterministic": True},
+        )
+    )
+    registry.register(
+        PolicySpec(
+            name="flow_matching_policy",
+            role="arm_policy",
+            observation_keys=("q", "qd", "q_target"),
+            action_dim=-1,
+            description="Flow Matching (rectified flow) chunk policy",
+            factory=lambda **kwargs: _build_policy_family("flow_matching", **kwargs),
+            metadata={"horizon_aware": True, "deterministic": True},
+        )
+    )
     return registry
 
 

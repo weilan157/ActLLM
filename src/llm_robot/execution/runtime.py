@@ -11,6 +11,7 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from ..motion_policy.base import ExecutionMode, build_motion_policy, resolve_execution_mode
 from ..models.action_expert import FlowActionExpert
 from ..models.action_types import ActionChunk
 from ..config import RobotSettings
@@ -95,9 +96,10 @@ class RuntimeResult:
 class _ChunkInferenceWorker(threading.Thread):
     """System-1 worker: samples action chunks off the control loop."""
 
-    def __init__(self, expert: FlowActionExpert) -> None:
+    def __init__(self, expert: FlowActionExpert, motion_policy: Any = None) -> None:
         super().__init__(daemon=True, name="system1-chunks")
         self.expert = expert
+        self.motion_policy = motion_policy
         self._requests: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
         self._responses: "queue.Queue[tuple[int, ActionChunk]]" = queue.Queue()
         self._shutdown_event = threading.Event()
@@ -122,15 +124,28 @@ class _ChunkInferenceWorker(threading.Thread):
             if state is None:
                 break
             started = time.perf_counter()
-            chunk = self.expert.sample(
-                state["q"],
-                state["qd"],
-                state["q_target"],
-                generator=state["generator"],
-                skill=state["skill"],
-            )
+            chunk = self._sample_chunk(state)
             chunk.inference_ms = (time.perf_counter() - started) * 1000.0
             self._responses.put((int(state["request_id"]), chunk))
+
+    def _sample_chunk(self, state: dict[str, Any]) -> ActionChunk:
+        if self.motion_policy is not None:
+            try:
+                return self.motion_policy.propose(
+                    state["q"],
+                    state["qd"],
+                    state["q_target"],
+                    skill=state["skill"],
+                )
+            except Exception:
+                pass
+        return self.expert.sample(
+            state["q"],
+            state["qd"],
+            state["q_target"],
+            generator=state["generator"],
+            skill=state["skill"],
+        )
 
 
 def _begin_skill(step: PlanStep, obs: Observation, arm: SimArm, settings: RobotSettings) -> SkillExecution:
@@ -163,17 +178,38 @@ class RobotRuntime:
         seed: int = 0,
         record_trace: bool = True,
         realtime: bool = False,
+        motion_policy: Any = None,
+        execution_mode: Optional[str] = None,
     ) -> None:
         self.arm = arm
         self.expert = expert
         self.planner = planner
+        self.execution_mode = resolve_execution_mode(execution_mode, expert=expert)
+        self.motion_policy = motion_policy
+        if self.motion_policy is None and self.execution_mode is not ExecutionMode.EXPERT:
+            try:
+                self.motion_policy = build_motion_policy(
+                    self.execution_mode,
+                    expert=expert,
+                    sim=arm,
+                    dt=robot_settings.chunk_dt,
+                    horizon=robot_settings.chunk_horizon,
+                )
+            except (ValueError, KeyError):
+                self.execution_mode = ExecutionMode.LLM_IK
+                self.motion_policy = build_motion_policy(
+                    ExecutionMode.LLM_IK,
+                    sim=arm,
+                    dt=robot_settings.chunk_dt,
+                    horizon=robot_settings.chunk_horizon,
+                )
         self.settings = robot_settings
         self.seed = seed
         self.record_trace = record_trace
         self.realtime = realtime
         self.ticks_per_row = max(1, int(round(robot_settings.chunk_dt / robot_settings.control_dt)))
         self.ticks_per_chunk = self.ticks_per_row * robot_settings.chunk_horizon
-        self._worker = _ChunkInferenceWorker(expert)
+        self._worker = _ChunkInferenceWorker(expert, self.motion_policy)
         self._worker.start()
         self._plan_requests: "queue.Queue[Optional[tuple[str, Observation]]]" = queue.Queue()
         self._plan_responses: "queue.Queue[Any]" = queue.Queue()
@@ -214,6 +250,25 @@ class RobotRuntime:
                 raise RuntimeError(f"stage-1 planning failed: {result}") from result
             assert isinstance(result, Stage1Plan)
             return result, float(result.latency_ms)
+
+    def _sample_chunk_sync(
+        self,
+        obs: Observation,
+        q_target: np.ndarray,
+        generator: Any,
+        skill: str,
+    ) -> ActionChunk:
+        """One chunk from the active motion policy (falls back to the expert)."""
+        if self.motion_policy is not None:
+            try:
+                return self.motion_policy.propose(
+                    obs.q, obs.qd, q_target, skill=skill, tcp=getattr(obs, "tcp", None)
+                )
+            except Exception:
+                pass
+        return self.expert.sample(
+            obs.q, obs.qd, q_target, generator=generator, skill=skill
+        )
 
     def run(self, instruction: str, max_simulation_s: float = 40.0, objects: Optional[list[dict[str, Any]]] = None) -> RuntimeResult:
         settings = self.settings
@@ -309,8 +364,8 @@ class RobotRuntime:
                         inflight = True
                     else:
                         started = time.perf_counter()
-                        chunk = self.expert.sample(
-                            obs.q, obs.qd, current.q_reference, generator=generator, skill=current.step.type
+                        chunk = self._sample_chunk_sync(
+                            obs, current.q_reference, generator, str(current.step.type)
                         )
                         chunk.inference_ms = (time.perf_counter() - started) * 1000.0
                         inference_samples.append(chunk.inference_ms)
