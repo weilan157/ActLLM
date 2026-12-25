@@ -544,6 +544,45 @@ class TestGroundingAndParsing:
                 workspace_max=np.array([1.0, 1.0, 2.0]),
             )
 
+    def test_two_view_pick_triangulates_and_keeps_second_view(self) -> None:
+        """A pick with camera2/pixel2 triangulates the exact 3-D centre.
+
+        Triangulation is far more robust to a click error than a single-view
+        ray-plane intersection (5 px -> ~1 cm vs ~7 cm), so the two-view form
+        is what the prompts steer the planner towards.
+        """
+        cals = _stereo_calibrations()
+        target = np.array([0.10, 0.20, 0.75])
+        raw = json.dumps(
+            {
+                "text": "pick the cube",
+                "steps": [
+                    {
+                        "type": "pick",
+                        "params": {
+                            "label": "cube",
+                            "camera": "front",
+                            "pixel": list(cals["front"].project(target)),
+                            "camera2": "wrist",
+                            "pixel2": list(cals["wrist"].project(target)),
+                        },
+                    }
+                ],
+            }
+        )
+        plan = parse_real_plan_response(
+            raw,
+            calibrations=cals,
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+        )
+        step = plan.steps[0]
+        assert step.type == "pick"
+        assert step.params["target_xyz"] == pytest.approx(target.tolist(), abs=1e-6)
+        assert step.params["camera2"] == "wrist"
+        assert step.params["pixel2"] == pytest.approx(list(cals["wrist"].project(target)))
+
     def test_push_parser_grounds_object_and_goal(self) -> None:
         cals = _calibrations()
         cube_point = np.array([0.10, 0.20, 0.525])
@@ -844,6 +883,33 @@ class TestRealPlannerMethods:
         assert settings.max_tokens >= 4096
         monkeypatch.setenv("LLM_ROBOT_THINKING", "1")
         assert planner._robot_llm_settings().thinking is True
+
+    def test_alignment_gate_runs_in_thinking_mode_by_default(self, monkeypatch) -> None:
+        """Alignment correction is spatial reasoning -> thinking ON by default."""
+        planner = DexSuitePlanner(llm_settings=_settings(thinking=True), use_deepseek=True)
+        monkeypatch.delenv("LLM_ROBOT_ALIGN_THINKING", raising=False)
+        align = planner._robot_align_llm_settings()
+        assert align.thinking is True
+        assert align.max_tokens >= 4096
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_THINKING", "0")
+        assert planner._robot_align_llm_settings().thinking is False
+
+    def test_alignment_gate_has_a_bounded_timeout(self, monkeypatch) -> None:
+        """The gate runs synchronously inside the control loop: a hung
+        endpoint must not freeze the UI for the generic 30s x 3 budget."""
+        planner = DexSuitePlanner(
+            llm_settings=_settings(thinking=True, timeout_s=30.0), use_deepseek=True
+        )
+        monkeypatch.delenv("LLM_ROBOT_ALIGN_TIMEOUT_S", raising=False)
+        monkeypatch.delenv("LLM_ROBOT_ALIGN_MAX_RETRIES", raising=False)
+        align = planner._robot_align_llm_settings()
+        assert align.timeout_s <= 20.0
+        assert align.max_retries == 0
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_TIMEOUT_S", "8")
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_MAX_RETRIES", "1")
+        tuned = planner._robot_align_llm_settings()
+        assert tuned.timeout_s == pytest.approx(8.0)
+        assert tuned.max_retries == 1
 
     def test_plan_real_repairs_rejected_single_view_plan(self) -> None:
         cals = _stereo_calibrations()

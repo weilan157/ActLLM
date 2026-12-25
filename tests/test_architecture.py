@@ -36,6 +36,7 @@ def _run_python(code: str) -> subprocess.CompletedProcess[str]:
         ("llm_robot.demo", ["torch", "PySide6", "dexsuite", "genesis"]),
         ("llm_robot.actions.types", ["torch", "PySide6", "dexsuite", "genesis"]),
         ("llm_robot.models", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.models.action_policies", ["PySide6", "dexsuite", "genesis"]),
         ("llm_robot.agent", ["torch", "PySide6", "dexsuite", "genesis", "llm_robot.demo"]),
         ("llm_robot.agent.session", ["torch", "PySide6", "dexsuite", "genesis", "llm_robot.demo"]),
         ("llm_robot.simulation", ["torch", "PySide6", "dexsuite", "genesis"]),
@@ -46,6 +47,24 @@ def _run_python(code: str) -> subprocess.CompletedProcess[str]:
         ("llm_robot.vision", ["torch", "PySide6", "dexsuite", "genesis"]),
         ("llm_robot.perception", ["torch", "PySide6", "dexsuite", "genesis", "llm_robot.simulation"]),
         ("llm_robot.core.robot_backend", ["torch", "PySide6", "dexsuite", "genesis"]),
+        # The safety layer is System 0: deterministic, never a model call and
+        # never a simulator import.
+        ("llm_robot.safety", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.agent.skill_memory", ["torch", "PySide6", "dexsuite", "genesis"]),
+        # XR-Harness-style System-1 runtime: capabilities / Watcher / Monitor /
+        # Scene Memory are pure data + NumPy, never model or simulator imports.
+        ("llm_robot.runtime", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.runtime.capabilities", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.runtime.verifier", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.runtime.monitor", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.runtime.scene_memory", ["torch", "PySide6", "dexsuite", "genesis"]),
+        # The alignment-gate decision layer is pure logic (NumPy + safety
+        # types), split out of the executor's 340-line gate method.
+        ("llm_robot.runtime.alignment", ["torch", "PySide6", "dexsuite", "genesis"]),
+        # Motion policies are pure NumPy proposal types (no torch/simulator);
+        # the executor imports the concrete policies lazily when building one.
+        ("llm_robot.motion_policy.base", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.agent.depth_grounding", ["torch", "PySide6", "dexsuite", "genesis"]),
     ],
 )
 def test_lightweight_import_boundaries(module: str, forbidden: list[str]) -> None:
@@ -88,7 +107,10 @@ def test_model_layer_has_no_simulator_dependency() -> None:
             or mod.startswith("..demo")
             or mod.startswith("..ui")
             or mod.startswith("..agent")
-            or (mod == "torch" and name != "action_expert.py")
+            or (
+                mod == "torch"
+                and name not in {"action_expert.py", "action_policies.py"}
+            )
         ]
         assert not offending, f"{name} has forbidden model->outer imports: {offending}"
     # Training-data generation is owned by the simulation layer.

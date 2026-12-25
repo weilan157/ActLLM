@@ -334,7 +334,10 @@ def test_agent_import_graph_follows_the_intended_dependency_direction() -> None:
         "llm": set(),
         "supervisor": {"llm", "parsers", "prompts", "schemas", "targets", "rule_planner"},
         "real_prompts": set(),
-        "real_parser": {"parsers", "schemas"},
+        # Depth-aware pixel grounding is a leaf helper (numpy only) used by
+        # the parser to prefer measured depth over the planar assumption.
+        "depth_grounding": set(),
+        "real_parser": {"parsers", "schemas", "depth_grounding"},
         "deepseek_planner": {
             "llm", "parsers", "policies", "prompts", "rule_planner",
             "schemas", "supervisor", "targets", "real_parser", "real_prompts",
