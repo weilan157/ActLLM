@@ -1261,6 +1261,17 @@ class ActionChunkRunner:
             record["holding"] = bool(holding)
         if outcome.geometry_correction:
             record["geometry_correction"] = True
+        # "Gate unavailable" is different from "the model judged it not
+        # aligned": the LLM call failed (timeout / API error / no model), so
+        # there is NO verdict at all.  Mark it so the feedback loop can stop
+        # re-issuing an identical place instead of looping on the same
+        # unavailability.
+        gate_unavailable = (
+            source == "rules(fallback)"
+            and "alignment gate unavailable" in str(final_reason or "")
+        )
+        if gate_unavailable:
+            record["gate_unavailable"] = True
         self.alignment_history.append(record)
 
         for kind, message in outcome.log_lines:
@@ -1294,12 +1305,13 @@ class ActionChunkRunner:
             final_action == ACTION_ABORT
             or float(np.linalg.norm(corrected)) < 1e-4
         ):
-            self._abort_step(
-                step,
+            abort_reason = (
                 outcome.abort_reason
-                or f"alignment not confirmed: {final_reason or 'supervisor rejected without correction'}",
-                obs,
+                or f"alignment not confirmed: {final_reason or 'supervisor rejected without correction'}"
             )
+            if gate_unavailable:
+                abort_reason = f"alignment gate unavailable: {final_reason}"
+            self._abort_step(step, abort_reason, obs)
             return False
 
         if final_action == ACTION_RAISE:

@@ -628,6 +628,33 @@ class TestAlignmentGateBehavior:
         assert bad.object_pixel is None
         assert bad.object_camera == ""
 
+    def test_gate_unavailable_is_marked_and_aborts_without_release(self) -> None:
+        """A DeepSeek timeout in the alignment gate is NOT a model verdict.
+
+        The gripper must stay closed (no release) and the record must be
+        marked `gate_unavailable` so the feedback loop stops re-issuing an
+        identical place instead of looping on the same outage.
+        """
+
+        def align_check(step, obs, attempt):
+            return {
+                "aligned": False,
+                "action": "",
+                "corrections": [0.0, 0.0, 0.0],
+                "confidence": 0.0,
+                "reason": "alignment gate unavailable: DeepSeekAPIError: timeout",
+                "source": "rules(fallback)",
+            }
+
+        _, runner = self._runner(align_check=align_check)
+        assert runner._run_alignment_gate(_FakeAlignObs([0.5, 0.0, 0.08])) is False
+        record = runner.alignment_history[-1]
+        assert record.get("gate_unavailable") is True
+        assert record["action"] == "abort"
+        outcome = runner.step_outcomes[-1]
+        assert outcome.success is False
+        assert "alignment gate unavailable" in outcome.reason
+
 
 class _FakeStep:
     type = "place"

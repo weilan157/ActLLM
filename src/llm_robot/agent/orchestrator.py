@@ -165,6 +165,8 @@ class DemoController:
         # Feedback bookkeeping: stop retrying when a failing grasp keeps pushing
         # the object away instead of burning every replan on it.
         self._consecutive_failures = 0
+        # Consecutive alignment-gate timeouts during one round (stop looping).
+        self._gate_unavailable_count = 0
         self._last_targets: dict[str, list[float]] = {}
         # Backend seam: injection of a RobotBackend replaces the DexSuite
         # simulator entirely (e.g. a ROS 2 hardware adapter or the dummy
@@ -267,6 +269,7 @@ class DemoController:
         self.replans = 0
         self.feedback_history = []
         self._consecutive_failures = 0
+        self._gate_unavailable_count = 0
         # RAP Discover: audit the device capabilities once per round and
         # surface anything the executor depends on that the robot never
         # declared (never guess silently).
@@ -1267,6 +1270,45 @@ class DemoController:
                 state_line + (" · 规划器给出 stop" + (f"（{note}）" if note else "")),
             )
             return None
+        # Gate-unavailable guard: when the LLM call behind the alignment gate
+        # fails (timeout / API error) the place is aborted *before release*.
+        # The gripper stays closed and the object is still held, so a replan
+        # that re-issues an identical place would just hit the same outage
+        # again and burn the whole replan budget.  After two such aborts in a
+        # row, stop and report instead of looping.
+        if step.type == "place" and not outcome.success:
+            gate_record = next(
+                (
+                    item
+                    for item in reversed(self.runner.alignment_history)
+                    if int(item.get("step_index", -1))
+                    == int(getattr(self.runner, "_step_index", 0)) - 1
+                ),
+                None,
+            )
+            if isinstance(gate_record, dict) and gate_record.get("gate_unavailable"):
+                self._gate_unavailable_count = int(
+                    getattr(self, "_gate_unavailable_count", 0)
+                ) + 1
+                self.runner.log(
+                    "warn",
+                    f"对齐门不可用（{gate_record.get('reason', '') or 'unknown'}）"
+                    f"第 {self._gate_unavailable_count} 次，夹爪保持闭合、物体仍在夹爪中；"
+                    "不重复发起同一 place",
+                )
+                if self._gate_unavailable_count >= 2:
+                    self.runner.log(
+                        "feedback",
+                        state_line
+                        + f" · 对齐门连续 {self._gate_unavailable_count} 次不可用，"
+                        "停止重试并报告（物体仍夹持，未松开）",
+                    )
+                    self._abort(
+                        "alignment gate unavailable "
+                        f"({self._gate_unavailable_count} times); "
+                        "gripper kept closed, object still held"
+                    )
+                    return None
         # Every failed step sends its DETAILED execution process to the LLM.
         # A failed intermediate step always carries it; the final visual
         # verification also receives the accumulated process when any skill
