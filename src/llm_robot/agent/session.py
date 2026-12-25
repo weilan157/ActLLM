@@ -158,6 +158,7 @@ class AgentSession:
         camera_interval_s: float = DEFAULT_CAMERA_INTERVAL_S,
         max_cached_controllers: Optional[int] = None,
         auto_start: bool = True,
+        backend_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._requested = _LoadCommand(
             env_name=str(env_name),
@@ -178,6 +179,9 @@ class AgentSession:
             except ValueError:
                 max_cached_controllers = 2
         self._max_cached_controllers = max(0, int(max_cached_controllers))
+        # Optional backend factory (e.g. a ROS 2 / hardware adapter).  When set,
+        # the worker builds a DemoController around it instead of DexSuiteSim.
+        self._backend_factory = backend_factory
         # key -> constructed DemoController for instant switch-back.  Each scene
         # costs a few hundred MB; two cached scenes plus the active one is a
         # deliberate, configurable trade-off (set the env var to 0 to disable).
@@ -703,6 +707,7 @@ class AgentSession:
                 camera_size=self._camera_size,
                 model_path=req.model_path,
                 seed=self._seed,
+                backend=(self._backend_factory() if self._backend_factory is not None else None),
             )
         except Exception as exc:
             message = f"加载失败: {exc}"

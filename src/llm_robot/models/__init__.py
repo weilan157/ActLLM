@@ -15,6 +15,10 @@ __all__ = [
     "ActionChunk",
     "ExpertConfig",
     "FlowActionExpert",
+    "JointTrajectoryResidualExpert",
+    "PolicyRegistry",
+    "PolicySpec",
+    "default_policy_registry",
     "DiscreteActionTokenizer",
     "estimate_autoregressive_latency",
     "train_flow_expert",
@@ -43,4 +47,12 @@ def __getattr__(name: str) -> Any:
         from . import deepseek_client
 
         return getattr(deepseek_client, name)
+    if name == "JointTrajectoryResidualExpert":
+        from .trajectory_expert import JointTrajectoryResidualExpert
+
+        return JointTrajectoryResidualExpert
+    if name in {"PolicyRegistry", "PolicySpec", "default_policy_registry"}:
+        from . import policy_registry
+
+        return getattr(policy_registry, name)
     raise AttributeError(name)

@@ -38,6 +38,14 @@ from .adapter import (
     split_observation_state,
 )
 from .export import export_pairs, load_pairs
+from .multimodal import (
+    MULTIMODAL_DIR,
+    MultimodalDatasetStore,
+    MultimodalEpisode,
+    MultimodalStoreError,
+    build_multimodal_schema,
+    multimodal_extra_features,
+)
 from .reader import DatasetReadError, Episode, LeRobotDataset
 from .recording import RecordedDemo, TrajectoryRecorder, record_demo_episode
 from .schema import (
@@ -112,4 +120,10 @@ __all__ = [
     "TrajectoryRecorder",
     "RecordedDemo",
     "record_demo_episode",
+    "MULTIMODAL_DIR",
+    "MultimodalDatasetStore",
+    "MultimodalEpisode",
+    "MultimodalStoreError",
+    "build_multimodal_schema",
+    "multimodal_extra_features",
 ]

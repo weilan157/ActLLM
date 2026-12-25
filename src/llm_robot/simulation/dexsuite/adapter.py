@@ -14,6 +14,7 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from ...core.robot_backend import BackendCapabilities
 from .bootstrap import (
     IK_MAX_POS_ERROR,
     DexSuiteIKError,
@@ -60,6 +61,18 @@ class DexSuiteObservation:
 
 class DexSuiteSim:
     """Single-arm DexSuite environment with absolute joint and gripper control."""
+
+    capabilities = BackendCapabilities(
+        world_state_source="simulator_ground_truth",
+        has_object_ground_truth=True,
+        has_support_surface=True,
+        has_held_object_offset=True,
+        has_tactile=False,
+        has_depth=False,
+        has_grasp_state=True,
+        has_task_success=True,
+        notes="DexSuite simulator: full ground-truth object state for validation",
+    )
 
     def __init__(
         self,

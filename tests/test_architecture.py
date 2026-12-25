@@ -44,6 +44,8 @@ def _run_python(code: str) -> subprocess.CompletedProcess[str]:
         ("llm_robot.datasets.lerobot", ["torch", "PySide6", "dexsuite", "genesis"]),
         ("llm_robot.cli", ["torch", "PySide6", "dexsuite", "genesis"]),
         ("llm_robot.vision", ["torch", "PySide6", "dexsuite", "genesis"]),
+        ("llm_robot.perception", ["torch", "PySide6", "dexsuite", "genesis", "llm_robot.simulation"]),
+        ("llm_robot.core.robot_backend", ["torch", "PySide6", "dexsuite", "genesis"]),
     ],
 )
 def test_lightweight_import_boundaries(module: str, forbidden: list[str]) -> None:

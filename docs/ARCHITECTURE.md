@@ -289,3 +289,40 @@ XR Harness 测试
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；
 视觉 token 压缩算法与实测见 [VIDEO_COMPRESSION.md](VIDEO_COMPRESSION.md)；
 分层命令见 [tests/README.md](../tests/README.md)。
+
+
+## 7. 评审改进后的模块边界（2026-12-25）
+
+评审指出三条主线需要补强：(1) 动作专家定位与关节轨迹拟合的边界；(2) 多模态数据与触觉/接触记录；(3) 仿真与真机后端的隔离，以及实验对照与可复现性。本轮按最小侵入原则补上接口与数据层，不删除既有研究基线。
+
+| 新增/改动 | 位置 | 作用 |
+|---|---|---|
+| `RobotBackend` / `BackendCapabilities` / `ContactState` / `DummyRealRobotBackend` | `core/robot_backend.py` | 统一仿真/真机后端契约；显式声明是否有物体真值、支撑面、持物偏移、触觉/深度/抓取状态。`DummyRealRobotBackend` 提供硬件形状后端用于测试/干跑。 |
+| `DexSuiteSim.capabilities` | `simulation/dexsuite/adapter.py` | 仿真后端声明自己的真值能力（`world_state_source="simulator_ground_truth"`, `has_support_surface=True` 等）。 |
+| 能力位检查 | `agent/executor.py`（`_backend_capabilities`、`_release_tcp_target`、`_begin_step`、`_step_succeeded`） | 执行器不再无条件调用 `support_surface_z` / `held_object_offset` / `target_entity_aabb`；无真值后端使用校准平面高度、TCP 释放点与夹爪闭合度判据。 |
+| `DemoController(backend=...)` / `AgentSession(backend_factory=...)` | `agent/orchestrator.py` / `agent/session.py` | 控制器与会话可注入非 DexSuite 后端（ROS 2 适配器 / 测试后端），并在创建专家时识别非仿真后端（不执行 DexSuite 合成数据生成）。 |
+| `JointTrajectoryResidualExpert` / `TrajectoryExpertSpec` | `models/trajectory_expert.py` | 把现有的确定性残差 + rectified-flow 两路显式命名；`sample(..., stochastic=...)` 在 `metadata` 中记录 `expert` 与 `position_error_rad`。 |
+| `PolicyRegistry` / `PolicySpec` / `default_policy_registry` | `models/policy_registry.py` | arm_trajectory / hand_manipulation / arm_policy 三类角色分开注册；每个策略声明观测键与动作维度。 |
+| `HandObservation` / `HandAction` / `PinchGraspPolicy` / `hand_contact_summary` | `models/hand_policy.py` | 灵巧手独立观测（手指关节位置/速度、接触、触觉、物体位姿、抓持状态）与动作（关节目标、抓持力、接触模式、阶段）；提供先接触再保持的基线控制器，接触丢失会进入 `slipping`。 |
+| `CameraModel` / `CameraManager` / `UnprojectionResult` | `perception/camera_manager.py` | 针孔相机模型；`unproject` 支持深度（含不确定性传播）、平面与纯射线三种来源；`CameraManager.ground_pixel` 按 depth → plane → ray 优先级落点。 |
+| `point_cloud_from_depth` / `fuse_points` / `bounding_box_from_cloud` | `perception/depth_fusion.py` | 深度图反投影到基座坐标系，按体素融合多视角点云。 |
+| `PoseSE3` / `ObjectState` | `perception/object_state.py` | SE(3) 位姿（位置 + 四元数）、尺寸、速度、可抓区域、置信度；提供 `from_matrix` / `to_matrix` / `aabb` / `to_dict`。 |
+| `SceneGraph` / `SceneEdge` | `perception/scene_graph.py` | 对象间空间关系：`on_top_of`、`beside`、`left_of`/`right_of`、`in_front`/`behind`、`near`。 |
+| `MultimodalDatasetStore` / `MultimodalEpisode` | `datasets/lerobot/multimodal.py` | 在标准 LeRobot v3 数据集旁增加 `multimodal/` side-car：相机帧 PNG、触觉/接触/物体姿态 `.npy`、`episode_XXXXX.json` 元数据（instruction / success / failure_reason / robot_config）与 `manifest.json`；`validate()` 检查帧文件、计数与数组文件。 |
+| `TrajectoryRecorder(multimodal=...)` / `record_demo_episode(..., include_images=True)` | `datasets/lerobot/recording.py` | 录制时同步输出图像与多模态元数据；默认仍为纯 tabular。 |
+| `ExperimentRecord` / `new_experiment` / `summarize_variants` / `compare_variants` / `chunk_consistency` | `benchmarks/experiments.py` | 可复现实验账本（机器人/环境/数据集/checkpoint/seed/任务/轨迹/指标/失败分析）与 variant 对照（Success Rate、平均延迟、chunk 连续性、恢复率、每任务成功率、失败原因直方图）。 |
+| `ActionChunkRunner(max_residual_rad=...)` | `agent/executor.py` | 残差限幅可配置（默认仍为 `MAX_RESIDUAL_RAD=0.005` 的演示级保守值），便于策略评估时放宽。 |
+
+### 依赖方向补充
+
+- `perception/` 只依赖 NumPy，不导入 torch/Qt/DexSuite/agent；`models/` 新增模块仍遵守 model→core 单向。
+- `core/robot_backend.py` 只依赖 NumPy 与 `core/real_robot`；`DummyRealRobotBackend.observe()` 返回已有的 `RobotObservation`。
+- `datasets/lerobot/multimodal.py` 依赖 Pillow + NumPy（项目依赖内），不引入 LeRobot Hub / datasets。
+- `benchmarks/experiments.py` 纯 Python/NumPy，可被 CLI/测试无重依赖导入。
+
+### 仍未做的部分（避免把接口当成能力）
+
+- 没有真实的 Sys-1 学习型操作策略（ACT / Diffusion / Flow 公平对照只提供了账本和指标聚合，训练与数据管道尚未跑齐）。
+- ROS 2 后端只有契约与 `DummyRealRobotBackend`；真正的 `ros2_control` / MoveIt 2 / 手部驱动没有接入。
+- 触觉数据只提供了存储与手部策略契约；仿真器本身目前不输出触觉阵列。
+- `perception` 目前提供几何工具与对象状态结构，没有接入相机检测模型（VLM 仍用像素 + 标定落点）。
