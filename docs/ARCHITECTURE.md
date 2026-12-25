@@ -1,4 +1,4 @@
-﻿# ActLLM 架构说明（模块化重构版）
+# ActLLM 架构说明（模块化重构版）
 
 本文说明 2026-12 重构后的代码分层、线程模型、缓存策略、标准数据格式与兼容边界。
 旧导入路径全部保留为薄门面，现有脚本与 84 个原始测试不需要改动。
@@ -64,6 +64,7 @@ src/llm_robot/
 ├── execution/               # 平面 100 Hz runtime + 技能（仍由 benchmarks/CLI 使用）
 ├── planning/                # 平面 stage-1 planner；deepseek_client 已迁到 models（旧路径为 shim）
 ├── benchmarks/              # 标准集、RDE 评测（测试/评测环境）
+│   └── transfer_learning_bench.py # 多轮源学习→语义记忆→其他机械臂/夹爪迁移 A/B（速度/精度/轨迹）
 ├── cli.py                   # 唯一 CLI composition root（重依赖全部按命令懒加载）
 └── demo/                    # 旧 demo 路径，逐一 re-export 新实现（不承载业务逻辑）
 ```
@@ -273,7 +274,9 @@ core.types/constants  <───────────────────
 | `tests/test_video_compression.py`（18） | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线、重建质量与 CLI |
 | `tests/test_real_robot_input.py`（28 unit + 2 integration） | 真机对齐多模态 LLM 输入：图像+q/qd/gripper/TCP→像素→标定反投影；两点三角化 move、push、对齐门慢微调/夹持守卫、反思记忆；真实 DexSuite 标定/controller 冒烟 |
 | `tests/test_visual_context.py`（5 unit） | Astra 视觉上下文 A/B：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 保留、多相机 token 统计 |
-| `tests/test_retry_runner.py`（5 unit） | 任务级重试/记忆保留/外部失败反思：默认 50、verified vs task_success、失败→成功、reflection_helped |
+| `tests/test_retry_runner.py`（6 unit） | 任务级重试/记忆保留/外部失败反思、LLM playbook/outcome ledger、语义记忆导出导入 |
+| `tests/test_session_retry.py`（2 unit） | UI 自动重试、重置环境保留技能/playbook |
+| `tests/test_transfer_learning_metrics.py`（3 unit） | 迁移基准：几何堆叠成功/XY-Z误差、TCP路径/多余横移/反转/jerk、arm:gripper解析 |
 
 运行：
 
@@ -282,12 +285,12 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-当前共收集 **410** 个用例（2026-12-25 拉取最新后：此前 298 项 +
+当前共收集 **413** 个用例（2026-12-25 拉取最新后：此前 298 项 +
 System-1 runtime/safety/action policies/motion policy/depth/RAP 新增 104 项 +
-任务级重试/反思 6 项 + UI 重试/重置 2 项；原 84 项回归全部保留）。
-最近带覆盖率全量 **409 passed, 1 failed in 415.71s**；1 个失败为 OpenGL 清理
+任务级重试/反思 6 项 + UI 重试/重置 2 项 + 迁移基准指标 3 项；原 84 项回归全部保留）。
+最近带覆盖率全量 **412 passed, 1 failed in 400.43s**；1 个失败为 OpenGL 清理
 flake，单独重跑通过（见 [tests/README.md](../tests/README.md)）。总行覆盖 **80.19%**
-（12946 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 86%）。
+（12966 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 86%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；

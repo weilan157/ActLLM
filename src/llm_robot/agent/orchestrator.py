@@ -6,7 +6,7 @@ import json
 import os
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import numpy as np
 
@@ -158,6 +158,7 @@ class DemoController:
         # not score, filter or promote recipes itself.
         self.playbook: dict[str, Any] = {}
         self.max_outcome_history = 8
+        self.transfer_source = ""
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -371,6 +372,45 @@ class DemoController:
         """A/B visual-context accounting for this controller session."""
         return self.visual_context.summary()
 
+    def export_memory(self) -> dict[str, Any]:
+        """Export LLM-authored semantic memory for transfer to another embodiment."""
+        return {
+            "version": 1,
+            "source": f"{getattr(self.sim, 'env_name', '')}/{self.manipulator}+{self.gripper}",
+            "instruction": str(getattr(self, "_instruction", "") or ""),
+            "playbook": copy.deepcopy(self.playbook),
+            "skill_refinements": copy.deepcopy(self.skill_refinements),
+            "lessons": list(self.lessons),
+        }
+
+    def import_memory(
+        self, memory: Mapping[str, Any], *, source: str = ""
+    ) -> dict[str, int]:
+        """Seed target controller with semantic memory only (no coords/targets)."""
+        if not isinstance(memory, Mapping):
+            raise ValueError("memory must be a mapping")
+        playbook = memory.get("playbook")
+        if isinstance(playbook, Mapping) and playbook:
+            self.playbook = copy.deepcopy(dict(playbook))
+        rules = memory.get("skill_refinements") or []
+        if isinstance(rules, (list, tuple)):
+            self.skill_refinements = [
+                copy.deepcopy(dict(item))
+                for item in rules
+                if isinstance(item, Mapping)
+            ][-int(self.max_lessons):]
+        lessons = memory.get("lessons") or []
+        if isinstance(lessons, (list, tuple)):
+            self.lessons = [str(item) for item in lessons][-int(self.max_lessons):]
+        self.transfer_source = str(
+            source or memory.get("source") or "another robot/gripper"
+        )
+        return {
+            "playbook": len(self.playbook),
+            "skill_refinements": len(self.skill_refinements),
+            "lessons": len(self.lessons),
+        }
+
     def _plan_from_real_inputs(self, instruction: str, history: list[dict[str, str]]) -> DemoPlan:
         obs = self.sim.observe(capture_images=True)
         robot_obs = self._robot_observation(obs, capture_images=False)
@@ -381,6 +421,15 @@ class DemoController:
         refinements = list(self.skill_refinements)
         outcome_ledger = self._outcome_ledger()
         plan_history = list(history)
+        if self.transfer_source:
+            refinements.append(
+                {
+                    "skill": "transfer",
+                    "trigger": f"semantic memory transferred from {self.transfer_source}",
+                    "check": "this robot arm/gripper may differ from the source; re-read current images and state",
+                    "action": "treat the transferred playbook/rules as hypotheses only; re-ground current pixels and adapt; never reuse old coordinates",
+                }
+            )
         # Scene Memory guidance: which camera worked before for a similar
         # task/object.  Passed as a hint only (guidance_only=True) — the LLM
         # still decides how to look; coordinates are never injected.
@@ -1822,6 +1871,7 @@ class DemoController:
                 "round_history",
                 "conversation",
                 "playbook",
+                "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
             saved["turn_count"] = int(self.turn_count)
@@ -1834,6 +1884,7 @@ class DemoController:
         self.lessons = []
         self.skill_refinements = []
         self.playbook = {}
+        self.transfer_source = ""
         self.round_history = []
         self._round_active = False
         self._reflection_done = True

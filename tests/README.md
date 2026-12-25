@@ -1,4 +1,4 @@
-﻿# ActLLM 测试分层与运行指南
+# ActLLM 测试分层与运行指南
 
 对齐 `X-Square-Robot/xr-harness` 的测试策略而来（对照记录见
 [../docs/XR_HARNESS_TEST_ALIGNMENT.md](../docs/XR_HARNESS_TEST_ALIGNMENT.md)）。核心原则：
@@ -25,11 +25,12 @@ $env:PYTHONUTF8 = '1'
 | 真实 API（带密钥，缺密钥自动 skip） | `pytest -q tests/test_live_deepseek.py` | `DeepSeekClient.connectivity_check`；真实 DeepSeek `plan → feedback → verify` 三层调用 |
 | 真实入口 e2e（无密钥） | `pytest -q tests/test_cli_e2e.py` | 已安装 `llm-robot.exe`：`--help`、`dataset export/inspect/validate`、损坏数据非零退出、离线 `run` 后独立读报告 |
 | 真实仿真/UI e2e（较慢，~70 s） | `pytest -q tests/test_session_integration.py tests/test_ui_e2e.py tests/test_record_demo_e2e.py` | 干净子进程：worker 线程真实 DexSuite、真实 Qt 窗口按钮→执行→完成、真实 `record-demo` 写出并重读 LeRobot 数据集 |
-| 全量回归 | `pytest -q` | 410 个用例；最近覆盖率全量 **409 passed / 1 failed**（均为 Genesis/OpenGL 清理 flake；该测试单独重跑通过，见下），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
-| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **80.19%**（12946 statements，2565 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
+| 全量回归 | `pytest -q` | 413 个用例；最近覆盖率全量 **412 passed / 1 failed**（为 Genesis/OpenGL 清理 flake；该测试单独重跑通过，见下），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
+| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **80.19%**（12966 statements，2568 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
 | 全环境真机 benchmark | `python benchmarks/real_robot_envs.py --tag final --camera-size 240` | 11 个 DexSuite 单臂环境、真实多模态 DeepSeek；结果含 plan/events/最终目标位置/`sim_task_success`，写 `artifacts/all_envs/<tag>/results.json` |
 | 视觉上下文压缩 A/B | `python benchmarks/visual_context_ab.py` | 真实 DeepSeek VLM QA（original vs Astra 重建）+ reach/pick_place 机器人 A/B；写 `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` |
 | 任务级重试 + 反思技能 | `python benchmarks/retry_matrix_bench.py --envs all --manipulators all --retries 50`（默认 50 次重试；`--compat-only` 只扫描组合兼容性） | 环境×机械臂矩阵；失败→反思→保留 skill memory 的 reset→同一任务重试；写 `artifacts/retry_matrix/.../results.json` |
+| 机械臂/夹爪迁移 + 多轮统计 | `python benchmarks/transfer_learning_bench.py --source-rounds 3 --rounds 2 --targets ur10:robotiq franka:ability` | 源多轮学习→语义记忆→目标 scratch vs transfer A/B；速度/精度/轨迹逐轮指标；写 `artifacts/learning_transfer/<tag>/{results.json,SUMMARY.md}` |
 
 ## 标记
 
@@ -37,18 +38,19 @@ $env:PYTHONUTF8 = '1'
 `snapshot`。可单独用 `pytest -m live_api` / `pytest -m "integration and not live_api"` 选择。
 未打标的历史测试（`test_core.py`、`test_deepseek_e2e.py`）保持原样作为完整回归基线。
 
-当前收集 410 项：`unit` **302**、`integration` **6**、`e2e` **4**（`record-demo`
+当前收集 413 项：`unit` **305**、`integration` **6**、`e2e` **4**（`record-demo`
 同时属于 integration/e2e）、`live_api` **3**、`performance` **1**、`snapshot` **2**，
 另有未打标 93 项（含原始 84 项回归）。
 
-**最近一次全量覆盖率运行**（`artifacts/logs/pytest-llm-playbook-final.log`）：
-**409 passed, 1 failed, 40 warnings in 415.71s**，总覆盖 **80.19%**（`agent/retry_runner.py`
+**最近一次全量覆盖率运行**（`artifacts/logs/pytest-transfer-final.log`）：
+**412 passed, 1 failed, 40 warnings in 400.43s**，总覆盖 **80.19%**（`agent/retry_runner.py`
 87%、`agent/orchestrator.py` 86%、`core/real_robot.py` 90%、`vision/video_compression.py` 91%、
 `vision/visual_context.py` 97%）。1 个失败为 Genesis/OpenGL 清理阶段错误
 （不在断言/逻辑）：`test_llm_abort_decision_keeps_gripper_closed_and_replans`；
 单独重跑 **1 passed**（21.85s）。该轮其余 `test_real_robot_input.py` 用例均通过。
-`tests/test_retry_runner.py` 6 项全通过（含 LLM playbook / outcome ledger 解析与渲染）；`tests/test_session_retry.py`
-2 项全通过（UI 自动重试与“重置环境保留技能”）。桌面上同时运行另一个 UI 时，共享 `C:/quadrants_cache/qdcache`
+`tests/test_retry_runner.py` 6 项全通过（含 LLM playbook / outcome ledger / 语义记忆导出导入）；`tests/test_session_retry.py`
+2 项全通过（UI 自动重试与“重置环境保留技能”）；`tests/test_transfer_learning_metrics.py` 3 项全通过（几何堆叠
+成功/XY-Z 误差、TCP 路径/多余横移/方向反转/jerk、arm:gripper 解析）。桌面上同时运行另一个 UI 时，共享 `C:/quadrants_cache/qdcache`
 会触发 PermissionError；本轮用 `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test` 隔离缓存。
 
 ## 文件说明
@@ -75,6 +77,7 @@ $env:PYTHONUTF8 = '1'
 | `test_visual_context.py` | Astra 视觉上下文 A/B（5 unit）：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 边界保留、多相机 token 账本、reset/非法配置 |
 | `test_retry_runner.py` | 任务级重试（5 unit）：默认 50、`verified` 不读仿真、重试预算、外部二元失败反思、失败反思→成功、`keep_memory`、`reflection_helped` |
 | `test_session_retry.py` | UI `AgentSession` 任务级自动重试与“重置环境保留技能记忆”（2 unit，fake controller，无 DexSuite/网络） |
+| `test_transfer_learning_metrics.py` | 迁移基准纯指标（3 unit）：几何堆叠成功/XY-Z误差、TCP路径/多余横移/方向反转/jerk、arm:gripper解析 |
 
 ## 隔离说明
 

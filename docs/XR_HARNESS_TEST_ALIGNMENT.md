@@ -1,4 +1,4 @@
-﻿# 与 XR Harness 测试标准的对照与对齐记录
+# 与 XR Harness 测试标准的对照与对齐记录
 
 参考仓库：[X-Square-Robot/xr-harness](https://github.com/X-Square-Robot/xr-harness)，
 本轮对照的固定快照为 `d3c8a87997ce61d383eea0598a5e6499f31431d8`（2026-12-24）。
@@ -35,8 +35,8 @@ UI/worker 只有 fake 测试，真实窗口流程全靠手工日志；部分测�
 `record-demo` e2e、带密钥 DeepSeek plan/feedback/verify e2e、以及黄金规划快照。
 随后针对 RoboDojo / XR Harness 基准新增 20 项协议/审计测试，又新增 18 项视觉 token 压缩
 测试、1 项架构边界测试、后续 30 项真机多模态输入测试、5 项视觉上下文 A/B 测试、6 项任务级
-重试/反思测试、2 项 UI 重试/重置测试，以及拉取最新的 runtime/safety/motion policy/depth/RAP 测试
-（当前共 **410** 项），见
+重试/反思测试、2 项 UI 重试/重置测试、3 项迁移指标测试，以及拉取最新的 runtime/safety/motion policy/depth/RAP 测试
+（当前共 **413** 项），见
 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md) 与 [VIDEO_COMPRESSION.md](VIDEO_COMPRESSION.md)。
 
 **尚未完全对齐（已明确标注，不冒充达标）**：
@@ -98,7 +98,7 @@ UI/worker 只有 fake 测试，真实窗口流程全靠手工日志；部分测�
 | 标准 | XR Harness | ActLLM（本轮前） | 本轮对齐后 | 状态 |
 |---|---|---|---|---|
 | 单元覆盖 | vitest 单元测试，紧邻代码 | 84 项 pytest，外加规划/数据/架构 130+；错误/边界丰富 | 保留；新增分层 `tests/README.md`、markers | ✅ 已对齐原则 |
-| 覆盖率门禁 | per-file 100% | 无覆盖统计 | `pytest-cov`；全量实测 **80.19%**（410 项：RoboDojo 20 + 视觉压缩 18 + 真机多模态 30 + 视觉上下文 A/B 5 + 任务重试 6 + UI 重试 2 + 新 runtime/safety 等）；`fail_under=70` 基线；文档明确缺口 | ⚠️ 部分（基线，不是 100%） |
+| 覆盖率门禁 | per-file 100% | 无覆盖统计 | `pytest-cov`；全量实测 **80.19%**（413 项：RoboDojo 20 + 视觉压缩 18 + 真机多模态 30 + 视觉上下文 A/B 5 + 任务重试 6 + UI 重试 2 + 迁移指标 3 + 新 runtime/safety 等）；`fail_under=70` 基线；文档明确缺口 | ⚠️ 部分（基线，不是 100%） |
 | 真实 API e2e | 带 key，缺 key skip；真实 DeepSeek | 只有 mock HTTP（`test_deepseek_e2e.py`）；真实 API 仅手工跑过 `test-api`/UI | 新增 `tests/test_live_deepseek.py`：真实连通性 + 真实 DeepSeek `plan → feedback → verify`；2 passed（约 3.6 s） | ✅ 已对齐 |
 | 真实入口 e2e | 从 built `bin`/`lib` 启动，断言外部世界 | 手工 CLI/UI smoke；自动化只测类/函数 | 新增 `test_cli_e2e.py`（真实 `llm-robot.exe`：help / dataset export+inspect+validate / 损坏数据非零 / run）、`test_ui_e2e.py`（真实按钮→执行）、`test_record_demo_e2e.py` | ✅ 基本对齐；未验证 wheel built artifact |
 | 验证外部世界 | 重读文件、负向控制、未改文件字节一致 | dataset validate 负例 23 项、物理验收多种（见 §3） | CLI e2e 独立读 Parquet/JSON；损坏 stats 必须非零；record e2e 重读帧并断言动作变化/时间戳；golden snapshot | ✅ 已对齐 |
@@ -144,7 +144,7 @@ not receipt”思路：
 | `tests/test_snapshots.py` + `tests/snapshots/rule_plans.json` | 确定性人工可见输出 golden；防回归 | 2 passed；5 个场景 |
 | `tests/README.md` | 与 XR `tests/README.md` 对应的分层说明、命令、隔离规则 | — |
 | `pyproject.toml` | markers、coverage baseline、`pytest-cov` dev 依赖 | `uv lock --check` 通过 |
-| 测试隔离改造 | 避免 Qt/Genesis 同进程 teardown 崩溃；真实路径用干净进程 | 全量收集 410 项；409 passed / 1 个 OpenGL flake（单独重跑通过） |
+| 测试隔离改造 | 避免 Qt/Genesis 同进程 teardown 崩溃；真实路径用干净进程 | 全量收集 413 项；412 passed / 1 个 OpenGL flake（单独重跑通过） |
 
 ### 性能门禁实测（本机 Windows，RTX 3080 未用，DexSuite CPU）
 
@@ -163,8 +163,8 @@ DeepSeek 场景为 15 ms（手工冒烟，见 `artifacts/logs/ui-session-smoke-o
 
 ### 覆盖率基线（不是 100% 达标声明）
 
-全量 `pytest --cov=llm_robot` 结果：**409 passed, 1 failed，80.19%**（12946 statements，
-2565 missing；`benchmarks/robodojo.py`、`vision/video_compression.py` 均 91%，
+全量 `pytest --cov=llm_robot` 结果：**412 passed, 1 failed，80.19%**（12966 statements，
+2568 missing；`benchmarks/robodojo.py`、`vision/video_compression.py` 均 91%，
 `vision/visual_context.py` 97%，`core/real_robot.py` 90%、`agent/real_prompts.py` 94%、
 `agent/orchestrator.py` 86%、`agent/retry_runner.py` 87%）。1 个 failed 为
 Genesis/OpenGL 清理 flake（`glBindFramebuffer`），单独重跑 1 passed；耗时 6:56。
@@ -192,9 +192,9 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests\test_live_deepseek.py -q
 ```
 
-当前实测：**410 项收集；409 passed, 1 failed, 40 warnings in 415.71s**（有 key、覆盖率开启；
+当前实测：**413 项收集；412 passed, 1 failed, 40 warnings in 400.43s**（有 key、覆盖率开启；
 1 个 failed 为 OpenGL 清理 flake，单独重跑通过）；最新完整日志
-`artifacts/logs/pytest-llm-playbook-final.log`；
+`artifacts/logs/pytest-transfer-final.log`；
 覆盖率 HTML/JSON：`artifacts/coverage/`。
 
 ## 6. 尚未对齐与建议优先级

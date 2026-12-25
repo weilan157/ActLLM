@@ -1,4 +1,4 @@
-﻿# 真机对齐的多模态 LLM 输入
+# 真机对齐的多模态 LLM 输入
 
 **目标**：让 System-2 LLM 只使用真机能够提供的信息——RGB 相机图像、关节位置/速度、
 夹爪开合、由正运动学得到的 TCP 位姿、时间、工作空间安全边界——规划与复核任务；
@@ -193,14 +193,14 @@ LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
 - `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
 - 2026-12-25 拉取最新后：此前 298 项 + 新模块（runtime/safety/policies/motion/depth/RAP）
-  104 项 + 本轮任务重试 6 项 + UI 重试/重置 2 项 = **410 项全量收集**。
-- **全量回归（有 key、覆盖率开启）**：**409 passed, 1 failed, 40 warnings in 415.71s**；
+  104 项 + 本轮任务重试 6 项 + UI 重试/重置 2 项 + 迁移基准 3 项 = **413 项全量收集**。
+- **全量回归（有 key、覆盖率开启）**：**412 passed, 1 failed, 40 warnings in 400.43s**；
   1 个 failed 为 OpenGL 清理 flake（单独重跑 1 passed，`test_real_robot_input.py`
-  整文件单独 42 passed）。全仓行覆盖 **80.19%**（12946 statements；
+  整文件单独 42 passed）。全仓行覆盖 **80.19%**（12966 statements；
   `core/real_robot.py` 90%、`agent/real_prompts.py` 94%、`agent/real_parser.py` 73%、
   `agent/deepseek_planner.py` 87%、`agent/executor.py` 80%、`agent/orchestrator.py` 86%、
   `agent/retry_runner.py` 87%、`vision/visual_context.py` 97%）。日志：
-  `artifacts/logs/pytest-llm-playbook-final.log`。
+  `artifacts/logs/pytest-transfer-final.log`。
 - 拉取后兼容性修复：离线/oracle 路径在未显式指定执行模式时恢复 learned expert
   （`use_deepseek=False`），修复 `test_stack_place_rests_on_support_instead_of_dropping`
   的回归；真实多模态路径默认仍是 `llm_ik`。
@@ -397,6 +397,10 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   阈值/冻结选择。规划与反思都看到最近 8 轮 `outcome ledger`（成功/失败、steps、replans、
   对齐修正、仿真时间）；由 LLM 判断何时保留成功配方、何时改方案、成功后如何减少步骤/修正/
   时间。详见同文档 §7。
+- 迁移：`DemoController.export_memory()/import_memory()` 只传 LLM 语义记忆（playbook、技能规则、
+  lessons），不传坐标/target/conversation/outcome；`benchmarks/transfer_learning_bench.py`
+  做源学习 + 其他机械臂/夹爪 scratch vs transfer A/B 与速度/精度/轨迹统计，见
+  [TRANSFER_LEARNING_BENCH.md](TRANSFER_LEARNING_BENCH.md)。
 - 真实 `pick_place/franka` 试点：attempt 1 失败（互锁 24.3mm veto，重复 -y 修正抖落）→
   反思出 3 条 refined skill → attempt 2 **`task_success=True`**；`reflection_helped=True`。
   stack/franka 在本地 fast-alignment 覆盖下 attempt 1 `task_success=True`（4 steps）。
@@ -448,7 +452,9 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 | `vision/visual_context.py` | `VisualContextCompressor`：original/astra 帧重建、文章 token 模型、PSNR/PNG 统计 |
 | `benchmarks/visual_context_ab.py` | 真实 VLM QA + real-robot A/B（usage、token、PNG、PSNR） |
 | `tests/test_visual_context.py` | 视觉上下文 A/B 5 项单测 |
-| `tests/test_retry_runner.py` | 任务级重试/记忆保留/外部失败反思 5 项单测 |
+| `tests/test_retry_runner.py` | 任务级重试/记忆保留/外部失败反思、LLM playbook/outcome ledger、语义记忆导出导入 6 项单测 |
+| `tests/test_transfer_learning_metrics.py` | 迁移基准纯指标 3 项单测（几何堆叠误差、轨迹/jerk、arm:gripper） |
+| `benchmarks/transfer_learning_bench.py` | 多轮源学习→语义记忆→其他机械臂/夹爪 scratch/transfer A/B |
 | `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 30 + 1 项测试 |
 | `artifacts/logs/real_robot_pick_place_smoke.{log,json}` | 真实 API + DexSuite 成功烟测 |
 | `artifacts/logs/real_robot_reach_smoke.log` | 真实 reach 坐标移动（视觉复核判定未达成） |
@@ -459,6 +465,7 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 | `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` | 视觉压缩 A/B 数据与差异图 |
 | `artifacts/retry_matrix/pilot_pick_place_franka.json`、`pilot_stack_franka_retry8.json` | 反思后成功 / stack 首次成功真实结果 |
 | `artifacts/retry_matrix/{compat_stack_arms,compat_all_arms}` | compat 矩阵结果（stack×16、reach×16） |
+| `artifacts/learning_transfer/transfer_pilot_1225`、`transfer_pilot2_playbook_only` | 源学习曲线与两轮迁移 pilot 的逐轮结果/SUMMARY |
 
 运行：
 

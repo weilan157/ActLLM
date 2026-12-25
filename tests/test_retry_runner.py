@@ -353,3 +353,39 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     rendered = format_outcome_ledger(ledger)
     assert "round 6: failure" in rendered and "round 7: success" in rendered
     assert "steps=2" in rendered and "sim_time=10.9s" in rendered
+
+    # Semantic memory transfer: playbook/rules/lessons only, never coordinates,
+    # targets, conversation or outcome ledger from the source embodiment.
+    controller.sim = SimpleNamespace(env_name="stack")
+    controller.manipulator = "franka"
+    controller.gripper = "robotiq"
+    controller._instruction = "stack red on blue"
+    controller.playbook = pb
+    controller.skill_refinements = [
+        {
+            "round": 7,
+            "skill": "place",
+            "trigger": "after firm pick",
+            "check": "red cube centered over blue",
+            "action": "hover high and release promptly",
+        }
+    ]
+    controller.lessons = ["hover high; do not nudge repeatedly"]
+    controller.transfer_source = ""
+    memory = controller.export_memory()
+    assert memory["playbook"]["decision"] == "speed_optimize"
+    assert memory["skill_refinements"][0]["skill"] == "place"
+    assert memory["lessons"]
+    assert not ({"targets", "conversation", "round_history", "tcp_trace"} & set(memory))
+
+    target = object.__new__(DemoController)
+    target.max_lessons = 6
+    target.playbook = {}
+    target.skill_refinements = []
+    target.lessons = []
+    target.transfer_source = ""
+    counts = target.import_memory(memory, source="stack/franka+robotiq")
+    assert counts == {"playbook": len(pb), "skill_refinements": 1, "lessons": 1}
+    assert target.playbook["decision"] == "speed_optimize"
+    assert target.skill_refinements[0]["action"] == "hover high and release promptly"
+    assert target.transfer_source == "stack/franka+robotiq"
