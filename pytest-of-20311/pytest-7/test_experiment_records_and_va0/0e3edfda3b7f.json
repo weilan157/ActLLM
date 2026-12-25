@@ -1,0 +1,28 @@
+{
+  "experiment_id": "0e3edfda3b7f",
+  "created_at": "2026-12-25T12:53:54Z",
+  "task": {
+    "instruction": "pick cube and place at goal",
+    "task_id": "pick_place",
+    "env": "pick_place"
+  },
+  "robot": {
+    "manipulator": "franka",
+    "gripper": "robotiq"
+  },
+  "dataset_version": "",
+  "checkpoint": "",
+  "model_variant": "flow_matching",
+  "seed": 0,
+  "result": {
+    "success": true,
+    "failure_reason": "",
+    "duration_s": 0.0,
+    "inference_latency_ms": 2.0,
+    "chunk_consistency": 0.0,
+    "recovery_rate": 0.0,
+    "metrics": {}
+  },
+  "trace": [],
+  "extra": {}
+}

@@ -1,0 +1,99 @@
+{
+  "codebase_version": "v3.0",
+  "fps": 20,
+  "features": {
+    "observation.state": {
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "names": [
+        "joint_0.pos",
+        "joint_1.pos",
+        "joint_2.pos",
+        "joint_0.vel",
+        "joint_1.vel",
+        "joint_2.vel",
+        "gripper.closedness"
+      ],
+      "fps": 20
+    },
+    "observation.q_target": {
+      "dtype": "float32",
+      "shape": [
+        3
+      ],
+      "names": [
+        "joint_0.pos",
+        "joint_1.pos",
+        "joint_2.pos"
+      ],
+      "fps": 20
+    },
+    "action": {
+      "dtype": "float32",
+      "shape": [
+        4
+      ],
+      "names": [
+        "joint_0.pos",
+        "joint_1.pos",
+        "joint_2.pos",
+        "gripper.closedness"
+      ],
+      "fps": 20
+    },
+    "timestamp": {
+      "dtype": "float32",
+      "shape": [
+        1
+      ],
+      "names": null,
+      "fps": 20
+    },
+    "frame_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ],
+      "names": null,
+      "fps": 20
+    },
+    "episode_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ],
+      "names": null,
+      "fps": 20
+    },
+    "index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ],
+      "names": null,
+      "fps": 20
+    },
+    "task_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ],
+      "names": null,
+      "fps": 20
+    }
+  },
+  "total_episodes": 4,
+  "total_frames": 16,
+  "total_tasks": 1,
+  "chunks_size": 1000,
+  "data_files_size_in_mb": 100,
+  "video_files_size_in_mb": 200,
+  "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+  "video_path": null,
+  "robot_type": "actllm_planar3",
+  "splits": {
+    "train": "0:4"
+  }
+}

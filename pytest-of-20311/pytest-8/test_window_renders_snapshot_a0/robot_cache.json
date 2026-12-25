@@ -1,0 +1,9 @@
+{
+  "last_env": "reach",
+  "envs": {
+    "reach": {
+      "manipulator": "franka",
+      "gripper": "robotiq"
+    }
+  }
+}

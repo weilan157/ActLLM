@@ -1,0 +1,9 @@
+{
+  "last_env": "pick_place",
+  "envs": {
+    "pick_place": {
+      "manipulator": "ur10",
+      "gripper": "ability"
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "strategy": "astra",
+  "compression": 0.05,
+  "block_size": 32,
+  "frame_count": 2,
+  "pair_count": 1,
+  "total_tokens": 86,
+  "baseline_tokens": 152,
+  "saved_tokens": 66,
+  "compression_ratio": 1.7674418604651163,
+  "quality": {
+    "frames": 2,
+    "exact_frames": 1,
+    "mse": 10.1348876953125,
+    "mean_abs_error": 0.281524658203125,
+    "max_abs_error": 36.0,
+    "psnr_db": 38.07261420229243,
+    "per_frame_psnr_db": [
+      null,
+      35.062314245652615
+    ]
+  },
+  "plan": {
+    "strategy": "astra",
+    "compression": 0.05,
+    "block_size": 32,
+    "frame_count": 2,
+    "frame_shapes": [
+      [
+        256,
+        256
+      ],
+      [
+        256,
+        256
+      ]
+    ],
+    "pair_count": 1,
+    "total_tokens": 86,
+    "baseline_tokens": 152,
+    "saved_tokens": 66,
+    "compression_ratio": 1.7674418604651163,
+    "token_model": "T(m) = floor(6*m/5) = floor(1.2*m) per frame; full frame = T(N)",
+    "frames": [
+      {
+        "frame_index": 0,
+        "mode": "full",
+        "reference_index": null,
+        "grid": {
+          "rows": 8,
+          "cols": 8,
+          "block_size": 32,
+          "total_blocks": 64
+        },
+        "kept_block_count": 64,
+        "tokens": 76,
+        "baseline_tokens": 76,
+        "saved_tokens": 0
+      },
+      {
+        "frame_index": 1,
+        "mode": "delta",
+        "reference_index": 0,
+        "grid": {
+          "rows": 8,
+          "cols": 8,
+          "block_size": 32,
+          "total_blocks": 64
+        },
+        "kept_block_count": 9,
+        "tokens": 10,
+        "baseline_tokens": 76,
+        "saved_tokens": 66,
+        "kept_blocks": [
+          0,
+          9,
+          10,
+          11,
+          17,
+          19,
+          25,
+          26,
+          63
+        ]
+      }
+    ]
+  }
+}

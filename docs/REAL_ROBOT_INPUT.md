@@ -193,14 +193,14 @@ LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
 - `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
 - 2026-12-25 拉取最新后：此前 298 项 + 新模块（runtime/safety/policies/motion/depth/RAP）
-  104 项 + 本轮任务重试 5 项 = **407 项全量收集**。
-- **全量回归（有 key、覆盖率开启）**：**405 passed, 2 failed, 40 warnings in 382.84s**；
+  104 项 + 本轮任务重试 5 项 + UI 重试/重置 2 项 = **409 项全量收集**。
+- **全量回归（有 key、覆盖率开启）**：**407 passed, 2 failed, 40 warnings in 460.68s**；
   2 个 failed 均为 OpenGL 清理 flake（单独重跑均 1 passed，`test_real_robot_input.py`
-  整文件单独 42 passed）。全仓行覆盖 **79.81%**（12784 statements；
+  整文件单独 42 passed）。全仓行覆盖 **79.93%**（12857 statements；
   `core/real_robot.py` 90%、`agent/real_prompts.py` 94%、`agent/real_parser.py` 73%、
   `agent/deepseek_planner.py` 87%、`agent/executor.py` 80%、`agent/orchestrator.py` 85%、
   `agent/retry_runner.py` 87%、`vision/visual_context.py` 97%）。日志：
-  `artifacts/logs/pytest-retry-reflection-final.log`。
+  `artifacts/logs/pytest-ui-retry-final2.log`。
 - 拉取后兼容性修复：离线/oracle 路径在未显式指定执行模式时恢复 learned expert
   （`use_deepseek=False`），修复 `test_stack_place_rests_on_support_instead_of_dropping`
   的回归；真实多模态路径默认仍是 `llm_ik`。
@@ -388,6 +388,10 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
   `--max-replans`（默认 3）仍是单轮步骤重规划，独立配置。
 - `DemoController.reset(keep_memory=True)` 保留 `lessons`/`skill_refinements`/`skill_memory`/
   `scene_memory`/`round_history`/`conversation`/`turn_count`；清空场景、runner 与 visual context。
+- UI 的“重置环境”走 `reset(keep_memory=True)`（`LLM_ROBOT_RESET_KEEP_MEMORY=1` 默认；0 清空）；
+  `AgentSession` 也按 `LLM_ROBOT_MAX_RETRIES` 自动失败反思重试，日志 `[retry]` / 状态
+  `重试 x/y`，`SessionSnapshot.retry_attempts/retry_max` 可读（详见
+  [RETRY_REFLECTION_BENCH.md](RETRY_REFLECTION_BENCH.md) §6）。
 - 真实 `pick_place/franka` 试点：attempt 1 失败（互锁 24.3mm veto，重复 -y 修正抖落）→
   反思出 3 条 refined skill → attempt 2 **`task_success=True`**；`reflection_helped=True`。
   stack/franka 在本地 fast-alignment 覆盖下 attempt 1 `task_success=True`（4 steps）。

@@ -128,12 +128,56 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 
 - `tests/test_retry_runner.py`：5 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
   外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset）。
+- `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
+  保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **407 项**；最近带覆盖率运行 **405 passed, 2 failed, 40 warnings in 382.84s**
-  （2 failed 为 OpenGL 清理 flake，单独重跑均通过；全仓 79.81%，`agent/retry_runner.py`
+- 全量收集 **409 项**；最近带覆盖率运行 **407 passed, 2 failed, 40 warnings in 460.68s**
+  （2 failed 为 OpenGL 清理 flake，单独重跑均通过；全仓 79.93%，`agent/retry_runner.py`
   87%、`agent/orchestrator.py` 85%）。新增 5 项重试单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
   修复旧 `stack_place` 回归（真实多模态默认仍 `llm_ik`）。
 - 完整 11×16×真实 API×50 重试在本机不可行（单 attempt 约 1–2 分钟，176 组合即使 1 次
   尝试也 >3 小时；50 次重试更久）；本文件如实区分 **compat 全矩阵**、**真实重试子集**与
   **默认 50 配置的 runner**。任何未实跑的格子不写成通过。
+
+## 6. UI（AgentSession）的“重置环境”与自动重试（2026-12-25 追加）
+
+### 6.1 为什么“第一次失败→重试成功；重置后再执行又失败”
+
+截图对应的一次成功（`stack`，红色方块叠到蓝色方块上，`t=13.30s`）在**同一轮内部**完成了
+`pick 失败 → feedback/replan 重试 → 最终成功`；轮末反思写入了 `pick` 精炼技能：
+“open the gripper, re-ground the pick on the cube's current centre pixel in wrist+front views,
+descend slightly lower before closing”。此前 UI 存在两个缺口：
+
+1. 旧 `AgentSession._handle_reset()` 调用 `controller.reset()`（`keep_memory=False`），
+   **清空** `lessons`、`skill_refinements`、`round_history`、`conversation`、`turn_count`，
+   因此刚学到的 pick 规则在“重置环境”时被丢掉；
+2. 之前的 `--retries` 默认 50 只接在 CLI/矩阵，**UI 的 AgentSession 没有任务级自动重试**，
+   只依赖单轮内 `--max-replans 3` 的步骤修正。
+
+所以重置后的“重新执行”从零开始，模型再次使用相近的错误 wrist 像素/初始抓取，耗尽步内
+replan 后失败；成功轮学到的倾向不会自动带过去。
+
+### 6.2 修复后的 UI 行为
+
+- **“重置环境”默认保留学习记忆**：`AgentSession._handle_reset` 现在调用
+  `controller.reset(keep_memory=True)`，状态栏会显示 `保留 N 条精炼技能记忆`；
+  切换环境/缓存复用的场景重建仍用普通 reset（清空经验，避免跨环境污染）。
+  需要彻底清空可设 `LLM_ROBOT_RESET_KEEP_MEMORY=0`。
+- **UI 也自动重试**：每轮失败（VLM 最终校验失败 / `failed_reason` / abort，且非
+  `task_success`）后，`AgentSession` 在 worker 线程里执行与 `run_with_retries` 等价的：
+  `reset(keep_memory=True)` → 同一指令重新 `start`；日志打印
+  `[retry] 第 x 次重试（上限 N）...保留 N 条技能记忆`，状态显示 `重试 x/y`；
+  重试上限取 `LLM_ROBOT_MAX_RETRIES`（默认 **50**；设 0 可关闭）。
+  成功时最终状态显示 `完成 ✓（重试 N 次后）`；预算耗尽显示
+  `失败（已重试 N 次）` 并打印 `已达最大重试次数`。
+  UI 里若仿真提供 `sim.task_success=True` 即停止重试（独立停止信号，**不进入 LLM 输入**）；
+  真实硬件无该标志时以 VLM `verified_success` 为判据。
+  `SessionSnapshot.retry_attempts` / `retry_max` 暴露当前重试计数。
+- 重置后下一轮是连续的第 N+1 轮（`turn_count` 保留），plan prompt 的
+  `Learned skill refinements` 会带上之前规则；如果仍失败，自动重试会继续带着记忆尝试。
+
+**注意**：当前桌面上打开的旧 UI 进程是在改动前启动的，需要重启 `llm-robot demo`
+（或重新 `uv run llm-robot demo`）才会加载新行为。`tests/test_session_retry.py` 用无网络
+fake controller 验证：失败→自动重试→成功、`reset(keep_memory=True)` 保留 1 条 skill、
+UI 重置后技能仍在、重试用尽后停止（2 项均通过）。

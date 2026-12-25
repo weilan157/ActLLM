@@ -67,6 +67,8 @@ class SessionSnapshot:
     busy: bool = False
     error: str = ""
     pending_instruction: str = ""
+    retry_attempts: int = 0
+    retry_max: int = 0
 
     def grippers_for(self, manipulator: str) -> tuple[str, ...]:
         """Grippers compatible with ``manipulator`` (static fallback if unknown)."""
@@ -220,6 +222,12 @@ class AgentSession:
         self._next_tick = 0.0
         self._paused = False
         self._started = False
+        # Task-level retry state (UI/worker thread only).  A failed real-mode
+        # round is reflected on, reset with learned memory preserved, and
+        # retried up to LLM_ROBOT_MAX_RETRIES (default 50) times.
+        self._retry_instruction = ""
+        self._retry_attempts = 0
+        self._retry_max = 0
 
         if auto_start:
             self.start()
@@ -396,6 +404,8 @@ class AgentSession:
             "plan_model": self._plan_model,
             "plan_thinking": self._plan_thinking,
             "metrics": dict(self._plan_metrics),
+            "retry_attempts": int(self._retry_attempts),
+            "retry_max": int(self._retry_max),
         }
         if state not in {"error", "failed"}:
             values["error"] = ""
@@ -509,6 +519,7 @@ class AgentSession:
 
     def _clear_display_state(self) -> None:
         """Reset per-turn presentation/memory (called from the worker thread)."""
+        self._clear_retry_state()
         self._paused = False
         self._run = None
         self._plan_text = ""
@@ -520,6 +531,11 @@ class AgentSession:
         self._log_lines = []
         self._seen_events = 0
         self._last_obs = None
+
+    def _clear_retry_state(self) -> None:
+        self._retry_instruction = ""
+        self._retry_attempts = 0
+        self._retry_max = 0
 
     def _close_controller(self, controller: Any) -> None:
         if controller is None:
@@ -752,6 +768,15 @@ class AgentSession:
             return
         if controller.is_running():
             return
+        self._clear_retry_state()
+        self._retry_instruction = req.instruction
+        if bool(getattr(controller, "real_mode_active", False)):
+            try:
+                from .retry_runner import resolve_max_retries
+
+                self._retry_max = resolve_max_retries()
+            except Exception:
+                self._retry_max = 0
         self._paused = False
         self._run = None
         self._seen_events = 0
@@ -780,6 +805,11 @@ class AgentSession:
         # New turn header is shown even if the plan has zero executable steps.
         self._turn_header = f"───── 第 {int(getattr(controller, 'turn_count', 0))} 轮 · 指令：{req.instruction} ─────"
         self._log_lines.append(self._turn_header)
+        if self._retry_max:
+            self._append_log(
+                "retry",
+                f"任务级重试上限 {self._retry_max} 次：失败后反思、保留记忆并同 seed 重置环境再试",
+            )
         self._append_events()
         (
             self._plan_text,
@@ -803,8 +833,22 @@ class AgentSession:
         controller = self._controller
         if controller is None:
             return
+        self._clear_retry_state()
         try:
-            controller.reset()
+            # "重置环境" means reset the scene/episode, not erase what the
+            # agent learned.  Keep refined skills, lessons and skill memory so
+            # the next execution starts from the same experience; env switches
+            # still use the plain reset (clear memory) path.
+            keep_memory = os.environ.get(
+                "LLM_ROBOT_RESET_KEEP_MEMORY", "1"
+            ).strip().lower() not in {"0", "false", "no", "off"}
+            if keep_memory:
+                try:
+                    controller.reset(keep_memory=True)
+                except TypeError:
+                    controller.reset()  # controller/test double without the kwarg
+            else:
+                controller.reset()
             self._run = None
             self._plan_text = ""
             self._plan_source = ""
@@ -817,11 +861,13 @@ class AgentSession:
             self._paused = False
             self._capture_images()
             self._last_obs = controller.sim.observe(capture_images=False)
+            kept = len(getattr(controller, "skill_refinements", []) or [])
             self._publish_current(
                 state="ready",
                 status=(
                     f"DexSuite 环境 {controller.env_name} 已重置"
                     f"（{controller.sim.manipulator}+{controller.gripper}）"
+                    + (f" · 保留 {kept} 条精炼技能记忆" if kept else "")
                 ),
                 paused=False,
                 busy=False,
@@ -914,17 +960,103 @@ class AgentSession:
         metrics = self._safe_metrics()
         self._plan_metrics = metrics
         run = self._run
-        failed = str(getattr(run, "failed_reason", "") or "") if run is not None else ""
+        failed_reason = str(
+            getattr(run, "failed_reason", "")
+            or getattr(controller.runner, "failed_reason", "")
+            or ""
+        )
+        verified = getattr(controller.runner, "verified_success", None)
+        sim_success = bool(getattr(getattr(controller, "sim", None), "task_success", False))
+        aborted = bool(getattr(controller.runner, "aborted", False))
+        # Simulator task_success is an independent stop signal here (never sent
+        # to the LLM); on hardware (no such flag) the VLM final verdict decides.
+        succeeded = sim_success or (verified is True and not failed_reason and not aborted)
+        failed = (not succeeded) and (
+            bool(failed_reason) or aborted or verified is False
+        )
+        if (
+            not succeeded
+            and failed
+            and self._retry_instruction
+            and self._retry_attempts < self._retry_max
+            and bool(getattr(controller, "real_mode_active", False))
+        ):
+            if self._begin_retry_attempt(failure_reason=failed_reason):
+                return
+        self._retry_instruction = ""
+        retries_done = int(self._retry_attempts)
+        if failed and retries_done and retries_done >= self._retry_max:
+            self._append_log(
+                "retry", f"已达最大重试次数 {self._retry_max}，停止重试"
+            )
         if failed:
-            state, status = "failed", f"结束（{failed}）"
+            state = "failed"
+            status = (
+                f"结束（{failed_reason or '任务未完成'}）"
+                if not retries_done
+                else f"失败（已重试 {retries_done} 次）: {failed_reason or '任务未完成'}"
+            )
         else:
             state = "completed"
             status = (
-                f"完成 ✓  steps={metrics.get('steps_succeeded', 0)}/{metrics.get('steps', 0)} "
+                f"完成 ✓"
+                + (f"（重试 {retries_done} 次后）" if retries_done else "")
+                + f"  steps={metrics.get('steps_succeeded', 0)}/{metrics.get('steps', 0)} "
                 f"chunks={metrics.get('chunks', 0)} t={float(metrics.get('simulation_time_s', 0.0)):.2f}s"
             )
         self._paused = False
         self._publish_current(state=state, status=status, busy=False, paused=False)
+
+    def _begin_retry_attempt(self, *, failure_reason: str = "") -> bool:
+        """Reflect already happened at round end; reset with memory and retry."""
+        controller = self._controller
+        if controller is None or not self._retry_instruction:
+            return False
+        attempt = int(self._retry_attempts) + 1
+        limit = int(self._retry_max)
+        kept = len(getattr(controller, "skill_refinements", []) or [])
+        self._append_log(
+            "retry",
+            (
+                f"第 {attempt} 次重试（上限 {limit}）：上一轮未通过"
+                f"（{failure_reason or '未完成'}）；已反思，保留 {kept} 条技能记忆，"
+                "保留记忆重置环境后重新规划"
+            ),
+        )
+        try:
+            controller.reset(keep_memory=True)
+            run = controller.start(self._retry_instruction)
+        except Exception as exc:
+            self._append_log("error", f"重试启动失败: {type(exc).__name__}: {exc}")
+            return False
+        self._retry_attempts = attempt
+        self._run = run
+        self._seen_events = 0
+        self._plan_text = ""
+        self._paused = False
+        turn = int(getattr(controller, "turn_count", 0) or 0)
+        self._turn_header = (
+            f"───── 第 {turn} 轮 · 重试 {attempt}/{limit} · 指令：{self._retry_instruction} ─────"
+        )
+        self._log_lines.append(self._turn_header)
+        self._append_events()
+        (
+            self._plan_text,
+            self._plan_source,
+            self._plan_model,
+            self._plan_thinking,
+        ) = _format_plan_text(controller, run, self._llm_settings)
+        self._plan_metrics = self._safe_metrics()
+        now = time.monotonic()
+        self._last_capture = now - self._camera_interval_s
+        self._next_tick = now
+        self._publish_current(
+            state="running",
+            status=f"执行中（重试 {attempt}/{limit} · 保留 {kept} 条技能记忆）…",
+            pending_instruction="",
+            paused=False,
+        )
+        return True
 
     def _wait_timeout(self) -> float:
         controller = self._controller
