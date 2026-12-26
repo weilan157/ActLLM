@@ -817,6 +817,8 @@ class DemoController:
                     "alignment_checks": item.get("alignment_checks"),
                     "alignment_corrections": item.get("alignment_corrections"),
                     "simulation_time_s": item.get("simulation_time_s"),
+                    "monitor_alerts": len(item.get("monitor_alerts") or []),
+                    "clean_success": item.get("clean_success"),
                     "lesson": str(reflection.get("lesson", "") or "")[:300],
                     "refined_action": action[:300],
                 }
@@ -1339,6 +1341,21 @@ class DemoController:
                 and any(abs(float(v)) > 1e-4 for v in item.get("corrections", []))
             ]
             confirmed_gate = any(bool(item.get("aligned")) for item in alignments)
+            monitor_alerts = [
+                str(event.get("message", ""))
+                for event in self.runner.events
+                if any(
+                    marker in str(event.get("message", ""))
+                    for marker in (
+                        "held_object_slipped",
+                        "gripper_empty_while_holding",
+                        "object_disappeared",
+                    )
+                )
+            ]
+            clean_success = bool(
+                verified is True and not forced_failure and not monitor_alerts
+            )
             stat_text = (
                 "; ".join(
                     f"{kind}: {value['confirmed']}/{value['total']} confirmed"
@@ -1364,6 +1381,19 @@ class DemoController:
                     " EXTERNAL COMPLETION CHECK: NOT achieved (binary retry signal only; "
                     "no simulator state or object coordinates were provided)."
                 )
+            if monitor_alerts:
+                summary += (
+                    " RELIABILITY WARNING: monitor recorded "
+                    + ", ".join(sorted({a[:120] for a in monitor_alerts})[:4])
+                    + " during this round."
+                )
+                if verified is True:
+                    summary += (
+                        " The final visual verdict is aligned, but the object slipped/"
+                        "was not held during the round: treat this as a LUCKY/PARTIAL "
+                        "recovery, not a clean execution; do NOT speed_optimize as if "
+                        "the recipe were clean."
+                    )
             reflection = self.planner.reflect_real(
                 self._instruction,
                 observation=robot_obs,
@@ -1454,6 +1484,8 @@ class DemoController:
                     "common_skills": copy.deepcopy(self.common_skills),
                     "abstract_principles": copy.deepcopy(self.abstract_principles),
                     "embodiment_profile": copy.deepcopy(self.embodiment_profile),
+                    "monitor_alerts": monitor_alerts,
+                    "clean_success": clean_success,
                     "spatial_memory": copy.deepcopy(self.spatial_memory),
                     "avoid_actions": copy.deepcopy(self.avoid_actions),
                     "external_completion_check": bool(forced_failure),
@@ -1487,6 +1519,8 @@ class DemoController:
                 "replans": round_replans,
                 "simulation_time_s": round_sim_time,
                 "external_completion_check": bool(forced_failure),
+                "monitor_alerts": monitor_alerts,
+                "clean_success": clean_success,
                 "lesson": lesson,
                 "next_time": next_time,
                 "skill_tips": reflection.get("skill_tips", {}),

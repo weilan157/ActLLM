@@ -574,6 +574,9 @@ def _normalize_spatial_memory(raw: Any) -> list[dict[str, Any]]:
             "kind": kind,
             "object": str(item.get("object", item.get("label", "")) or "").strip()[:80],
         }
+        surface = str(item.get("surface", "") or "").strip().lower()[:24]
+        if surface:
+            entry["surface"] = surface
         xyz = item.get("target_xyz")
         if xyz is not None:
             try:

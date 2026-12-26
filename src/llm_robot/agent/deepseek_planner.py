@@ -111,6 +111,108 @@ def _plan_repeats_avoided(
     return None
 
 
+_SPATIAL_STOPWORDS = {
+    "cube", "cubes", "top", "face", "surface", "final", "stack", "stacked",
+    "on", "the", "current", "after", "round", "slip", "slipped", "object",
+    "target", "point", "centre", "center", "base", "side", "and", "of",
+}
+
+
+def _object_tokens(text: Any) -> set[str]:
+    import re
+
+    words = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    return {w for w in words if w not in _SPATIAL_STOPWORDS}
+
+
+def _objects_match(label: Any, memory_object: Any) -> bool:
+    a, b = _object_tokens(label), _object_tokens(memory_object)
+    if not a or not b:
+        return False
+    return bool(a & b)
+
+
+def _spatial_anchor_conflict(
+    plan: DemoPlan, spatial_memory: Optional[list[dict[str, Any]]]
+) -> Optional[dict[str, Any]]:
+    """Reject a fresh target that contradicts a high-confidence verified anchor.
+
+    This is a sanity check against the LLM's own spatial memory, not an oracle:
+    * a place target z far below a verified top-face anchor is a base/side click;
+    * a pick target z far above a verified grasp anchor is an air click.
+    The planner gets the concrete conflict and repairs/re-grounds the click.
+    """
+    for index, step in enumerate(list(getattr(plan, "steps", []) or [])):
+        step_type = str(getattr(step, "type", ""))
+        if step_type not in {"pick", "place"}:
+            continue
+        params = dict(getattr(step, "params", {}) or {})
+        xyz = params.get("target_xyz")
+        if xyz is None:
+            continue
+        try:
+            target = np.asarray(xyz, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            continue
+        if target.size < 3 or not np.all(np.isfinite(target[:3])):
+            continue
+        label = params.get("label", "")
+        for memory in spatial_memory or []:
+            if not isinstance(memory, dict):
+                continue
+            try:
+                confidence = float(memory.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            mem_xyz = memory.get("target_xyz")
+            if mem_xyz is None or not _objects_match(label, memory.get("object")):
+                continue
+            try:
+                mem = np.asarray(mem_xyz, dtype=float).reshape(-1)
+            except (TypeError, ValueError):
+                continue
+            if mem.size < 3:
+                continue
+            kind = str(memory.get("kind", "")).lower()
+            surface = str(memory.get("surface", "")).lower()
+            if (
+                step_type == "place"
+                and kind == "place"
+                and confidence >= 0.8
+                and surface not in {"base", "side", "center"}
+                and float(target[2]) < float(mem[2]) - 0.018
+            ):
+                return {
+                    "step_index": index,
+                    "type": "place",
+                    "object": label,
+                    "target_xyz": [round(float(v), 4) for v in target[:3]],
+                    "anchor": dict(memory),
+                    "reason": (
+                        "place target z is >1.8 cm below the verified top-face "
+                        "anchor; likely a base/side click"
+                    ),
+                }
+            if (
+                step_type == "pick"
+                and kind == "grasp"
+                and confidence >= 0.85
+                and float(target[2]) > float(mem[2]) + 0.04
+            ):
+                return {
+                    "step_index": index,
+                    "type": "pick",
+                    "object": label,
+                    "target_xyz": [round(float(v), 4) for v in target[:3]],
+                    "anchor": dict(memory),
+                    "reason": (
+                        "pick target z is >4 cm above the verified grasp anchor; "
+                        "likely an air/table click"
+                    ),
+                }
+    return None
+
+
 class DexSuitePlanner:
     """DeepSeek-backed stage-1 planner for DexSuite environments with rule fallback.
 
@@ -290,6 +392,11 @@ class DexSuitePlanner:
                             "previous round of this same scene: "
                             + str(repeated)
                         )
+                    anchor_conflict = _spatial_anchor_conflict(plan, spatial_memory)
+                    if anchor_conflict:
+                        raise ValueError(
+                            "spatial anchor conflict: " + str(anchor_conflict)
+                        )
                     plan.source = "deepseek"
                     plan.model = str(settings.model)
                     plan.thinking = bool(settings.thinking)
@@ -316,6 +423,16 @@ class DexSuitePlanner:
                             "Do not reuse its target_xyz, relative delta, or camera-pixel pair: "
                             "re-ground from the CURRENT images, choose a different pixel pair/"
                             "view/depth/approach, or use a different target point."
+                        )
+                    if "spatial anchor conflict" in str(exc):
+                        repair += (
+                            " Your place/pick target contradicts a high-confidence spatial "
+                            "memory anchor from the LLM's own earlier successful action "
+                            "(e.g. place z is far below the verified top-face anchor, or "
+                            "pick z is far above the verified grasp anchor). Re-ground the "
+                            "TOP FACE / object centre from the CURRENT images; do not use "
+                            "a base/side pixel or a hand-typed air height. Keep the verified "
+                            "top-face anchor when fresh clicks disagree."
                         )
                     messages = messages + [
                         {"role": "assistant", "content": raw},

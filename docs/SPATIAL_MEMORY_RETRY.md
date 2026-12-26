@@ -1,4 +1,4 @@
-# 为什么“多次重试没学到空间位置” + 空间记忆/重复失败/对齐振荡修复（2026-12-26）
+﻿# 为什么“多次重试没学到空间位置” + 空间记忆/重复失败/对齐振荡修复（2026-12-26）
 
 ## 1. 用户 UI 日志的诊断（第 2 轮起，33 次重试，最终 402）
 
@@ -112,12 +112,79 @@
 
 ## 5. 验证
 
-- 全量 **414 项收集；412 passed / 2 failed**：2 个失败均为已知 Genesis/OpenGL 清理 flake
-  （`test_failed_step_reports...`、`test_llm_raise_then_release...`，分别单独重跑 25.96s / 30.41s
-  通过），覆盖率 **79.65%**（13508 statements）；日志 `artifacts/logs/pytest-spatial-final.log`。
+- 全量 **414 项收集；413 passed / 1 failed**：1 个失败为已知 Genesis/OpenGL 清理 flake
+  （`test_llm_abort_decision_keeps_gripper_closed_and_replans`，单独重跑 23.71s 通过），
+  覆盖率 **79.79%**（13581 statements）；日志 `artifacts/logs/pytest-spatial2-final.log`。
 - `tests/test_retry_runner.py` 新增 `test_spatial_avoid_matcher_and_retry_loop_guards`（空间避让
   匹配、402 立即停止、相同计划停滞停止）；`test_runtime_modules.py` 增加“几何 residual 覆盖视觉
   delta / 振荡断路器不放过非零 LLM 修正”断言；`test_real_robot_input.py` 的 scripted 反思带
   `spatial_memory`，断言下一轮 plan prompt 含 `SPATIAL MEMORY` 与记录的 target_xyz、reset keep_memory
   保留空间记忆。`test_safety_and_skill_memory.py` 的
   `test_geometry_overrides_llm_guessed_metric_correction` 更新为新的“实测几何优先”契约。
+
+## 6. 第 9/10 轮日志复盘：为什么还是没有“越来越好”（2026-12-26 晚）
+
+用户新日志（空间记忆已生效）：
+
+- 第 9 轮：pick 成功；place 顶面锚点 `z≈0.0488`；对齐门第一次实测几何差只有 **5mm**，
+  施加 5mm 修正后几何误差却变成 **32.9mm 且方向反号** → 振荡断路器中止重规划。
+  LLM 随后用 wrist `[120,185]` 重新接地（z 降到 `0.0267`，再次降到 `0.0051`），实际点到了
+  **蓝块底部/桌面**而不是顶面；把夹持方块压到旁边，滑脱失败。此时空间记忆里明明还有
+  `place blue cube top face [0.6,0.095,0.049] conf=0.94`，同时也有
+  `object blue cube [0.604,0.099,0.009] conf=0.85`（z≈base）——两个冲突锚点没有 surface
+  语义，LLM 选错了。
+- 第 10 轮：复用正确的 grasp 锚点；place 目标 `z≈0.0487`；几何先报 36mm、修正后剩 7mm，
+  对齐通过；但下降时 `held_object_slipped`（closedness 0.54→0，held object 消失/滑脱），
+  方块**碰巧掉在蓝块上**，最终校验判 aligned，被记为成功，并立刻 `speed_optimize`。
+  这一轮用了 4 steps / 1 replan / 2 corrections / 12.75s，而之前 3–8 轮多次是
+  2 steps / 0 replan / 1 correction / ~10.5s。
+
+### 6.1 根因（为什么不是单调变好）
+
+1. **几何 residual 本身会抖动/跳变**：5mm→修正 5mm→32.9mm 反号，说明 `object_pixel`/目标测量
+   不稳定。断路器阻止了继续 ±y ping-pong，这是对的；但它只给“重规划”，没有阻止 LLM 接着用
+   **低层 base-level 像素**覆盖已验证的顶面锚点。
+2. **空间记忆缺少“表面角色”**：`place` 顶面锚点（z≈0.049）、`object` 中心/base 点（z≈0.009）、
+   `final_stack` 顶（z≈0.127）都存成 `target_xyz`；没有 `surface` 字段和“place 必须用 top face”
+   的硬一致性检查，模型重新看 wrist 图时容易被蓝块底部/侧面像素带偏。
+3. **“滑脱后碰巧成功”被当干净成功**：最终状态达标 ≠ 过程可靠。第 10 轮是 `held_object_slipped`
+   后恰好落上去，监控已报 slip，但成功标签没有区分 clean vs lucky；LLM 随后选择
+   `speed_optimize`，可能去优化一个靠偶然滑脱的脆弱流程。
+4. **单轮波动被当成趋势**：3–8 轮多次成功，第 9 轮失败，第 10 轮恢复但更慢；这是闭环控制里的
+   感知/接触方差，不是“学习完全没效果”。但没有“干净成功率 / 首次成功 / 滚动均值”的统计，
+   用单轮看好坏会得到“时好时坏、没有越来越好”的体感。
+5. **空间记忆条目冲突且未清理**：第 9 轮结束仍有 6 条（正确 top 锚点 0.94、base 对象 0.85、
+   slip 后红块 0.6、final stack 0.9 等）；缺少“哪条是放置锚点、哪条是历史/当前对象”的权威排序。
+6. **速度目标在失败后回退**：第 9 轮失败触发 raise/re-ground，第 10 轮多花 steps/replans；
+   这属于失败恢复成本，不能被理解为“学习越学越慢”。
+
+### 6.2 本轮追加的修复
+
+- **`spatial_memory.surface`**：`top | center | base | side | final_stack`。prompt 强制
+  `place` 必须是 `surface="top"`；`object` 一般记录 center（z≈中高），base/side 不能拿去做 place；
+  冲突/过期条目降置信度或删掉。
+- **空间锚点一致性校验（`_spatial_anchor_conflict`，规划校验阶段）**：
+  - 若 **place target z 比高置信（≥0.8）的已验证顶面锚点低 >1.8cm** → 判为 base/side 点击，
+    进入 3 次规划修复循环，要求重新点顶面/保留已验证锚点；
+  - 若 **pick target z 比高置信（≥0.85）的 grasp 锚点高 >4cm** → 判为空气/桌面点击，同样修复。
+  - 这是用 **LLM 自己写下的已验证锚点** 做一致性检查，不读取仿真 target；对旧日志里的
+    `[120,185]`、`z=0.0267/0.0051` 这类重新接地会在执行前被拦下要求改点。
+- **干净成功 vs 幸运成功**：reflection summary 增加 `RELIABILITY WARNING`（若本轮出现
+  `held_object_slipped` / `gripper_empty_while_holding` / `object_disappeared` 而最终却
+  aligned），明确要求把它当 LUCKY/PARTIAL，不要 `speed_optimize`；`round_history` 与
+  outcome ledger 新增 `clean_success`、`monitor_alerts` 供跨轮趋势判断。
+- **对齐提示词**：明确“5mm 修正后 residual 跳到 >25mm 属于测量不一致”，不要再追着反号 residual
+  点 base/side；先 raise + 保留/重读 verified top-face 锚点；同时重述 geometry 优先与振荡中止。
+- **跨轮趋势**：outcome ledger 现在带 clean_success 与 monitor_alerts；prompt 要求用多轮趋势
+  判断，不能因单轮失败就丢掉已验证顶面锚点，也不能因滑脱成功就宣告干净配方。
+
+### 6.3 现在应如何判断“越来越好”
+
+- 不要用单轮“成功/失败”看：第 9 轮失败→第 10 轮成功是重试机制在工作；需要看
+  **干净成功率（clean_success）/ 首次成功轮 / 滚动 steps、replans、corrections、sim time**。
+- 第 10 轮应记为 **lucky/partial**（有 slip），不是 clean；下一轮应优先把下降/释放做得更稳，
+  再谈 `speed_optimize`。
+- 修复后建议重启 UI 重跑同一 seed 多轮；预期第 9 轮类场景不会再拿 base-level z 去覆盖
+  top-face 锚点（会在 plan 修复阶段被要求重新接地），第 10 轮类滑脱会被标成非干净成功。
+- 仍未验证：这轮修复没有重新跑用户的 33 轮 UI seed（目标/种子未知且需真实重试预算）；
+  下一轮真实运行后才能给出 clean_success 的 A/B 数字。
