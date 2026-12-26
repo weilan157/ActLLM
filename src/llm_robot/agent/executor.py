@@ -1221,17 +1221,6 @@ class ActionChunkRunner:
             max_correction_m=float(self.max_align_correction_m),
         )
         geometry = self._alignment_geometry(step, obs, raw, get)
-        previous_xy_error = None
-        for previous in reversed(self.alignment_history):
-            if int(previous.get("step_index", -1)) != int(step_index):
-                continue
-            previous_geometry = previous.get("geometry") or {}
-            if previous_geometry.get("xy_error_m") is not None:
-                try:
-                    previous_xy_error = float(previous_geometry["xy_error_m"])
-                except (TypeError, ValueError):
-                    previous_xy_error = None
-                break
         outcome = evaluate_alignment(
             aligned=aligned,
             action=action,
@@ -1244,7 +1233,6 @@ class ActionChunkRunner:
             budget=budget,
             perceived_hold=self._perceived_hold(obs),
             last_correction=self._last_align_correction_xy(),
-            last_xy_error_m=previous_xy_error,
             raise_dz=float(get("raise_dz", 0.04) or 0.04),
             reason=reason,
         )

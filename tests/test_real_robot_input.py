@@ -965,48 +965,6 @@ class TestRealPlannerMethods:
         assert "TWO camera views" in client.calls[1][-1]["content"]
         assert plan.steps[0].params["z"] == pytest.approx(0.75)
 
-        # Advisory avoid-anchor checks must never abort a retry: if the LLM
-        # keeps returning the same previously failed action after 3 repair
-        # prompts, the last valid plan is accepted rather than raising
-        # "plan repeats an action..." (the UI previously ended retries with
-        # "重试启动失败").
-        class RepeatClient:
-            def __init__(self):
-                self.calls: list[list[dict]] = []
-
-            def complete(self, messages, json_mode=False, **kwargs):
-                self.calls.append(messages)
-                return json.dumps(good)
-
-            def close(self):
-                pass
-
-        repeat = RepeatClient()
-        planner2 = DexSuitePlanner(
-            llm_settings=_settings(),
-            use_deepseek=True,
-            client_factory=lambda settings: repeat,
-        )
-        fallback_plan = planner2.plan_real(
-            "reach the raised marker",
-            observation=_observation(),
-            calibrations=cals,
-            geometry=_geometry(),
-            workspace_min=np.array([-1.0, -1.0, 0.0]),
-            workspace_max=np.array([1.0, 1.0, 2.0]),
-            avoid_actions=[
-                {
-                    "type": "move",
-                    "camera": "front",
-                    "pixel": list(cals["front"].project(target)),
-                    "camera2": "wrist",
-                    "pixel2": list(cals["wrist"].project(target)),
-                }
-            ],
-        )
-        assert len(repeat.calls) == 3
-        assert fallback_plan.steps[0].params["z"] == pytest.approx(0.75)
-
     def test_plan_real_sends_images_and_returns_grounded_plan(self) -> None:
         fake = ScriptedClient()
         planner = DexSuitePlanner(

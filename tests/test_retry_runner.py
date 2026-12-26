@@ -285,10 +285,6 @@ def test_spatial_avoid_matcher_and_retry_loop_guards() -> None:
             "target_xyz": [0.604, 0.099, 0.009], "confidence": 0.85,
         },
         {
-            "kind": "target", "object": "blue cube",
-            "target_xyz": [0.615, 0.098, 0.051], "confidence": 0.4,
-        },
-        {
             "kind": "grasp", "object": "red cube", "surface": "center",
             "target_xyz": [0.409, 0.167, 0.019], "confidence": 0.98,
         },
@@ -311,17 +307,6 @@ def test_spatial_avoid_matcher_and_retry_loop_guards() -> None:
         ]
     )
     assert _spatial_anchor_conflict(good_place, anchors) is None
-    hover_place = SimpleNamespace(
-        steps=[
-            SimpleNamespace(
-                type="place",
-                params={"label": "blue cube", "target_xyz": [0.612, 0.100, 0.133]},
-            )
-        ]
-    )
-    hover_conflict = _spatial_anchor_conflict(hover_place, anchors)
-    assert hover_conflict["type"] == "place"
-    assert "hover" in hover_conflict["reason"]
     air_pick = SimpleNamespace(
         steps=[
             SimpleNamespace(

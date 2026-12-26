@@ -1438,37 +1438,17 @@ class DemoController:
                 ][-6:]
             spatial_updates = reflection.get("spatial_memory")
             if isinstance(spatial_updates, list) and spatial_updates:
-                def _spatial_key(item: dict[str, Any]) -> tuple[Any, ...]:
-                    xyz = item.get("target_xyz")
-                    z_key: Any = None
-                    try:
-                        arr = np.asarray(xyz, dtype=float).reshape(-1)
-                        if arr.size >= 3 and np.isfinite(arr[2]):
-                            z_key = round(float(arr[2]), 2)
-                    except (TypeError, ValueError):
-                        pass
-                    return (
-                        str(item.get("kind", "")),
-                        str(item.get("object", "")),
-                        str(item.get("surface", "")),
-                        z_key,
-                    )
-
-                # Keep conflicting z anchors side by side (e.g. a previously
-                # verified top-face z≈0.051 and a newly clicked hover z≈0.133)
-                # so the anchor-consistency guard can reject the hover/base
-                # target; only identical (kind/object/surface/z) entries are
-                # refreshed.
-                merged: dict[tuple[Any, ...], dict[str, Any]] = {
-                    _spatial_key(item): dict(item)
+                merged: dict[tuple[str, str], dict[str, Any]] = {
+                    (str(item.get("kind", "")), str(item.get("object", ""))): dict(item)
                     for item in self.spatial_memory
                     if isinstance(item, dict)
                 }
                 for item in spatial_updates:
                     if not isinstance(item, dict):
                         continue
-                    merged[_spatial_key(item)] = dict(item)
-                self.spatial_memory = list(merged.values())[-12:]
+                    key = (str(item.get("kind", "")), str(item.get("object", "")))
+                    merged[key] = dict(item)
+                self.spatial_memory = list(merged.values())[-10:]
                 if self.spatial_memory:
                     self.spatial_memory_seed = self.seed
             # Remember the exact actions of a failed round so the next planner
