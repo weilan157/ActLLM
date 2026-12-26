@@ -1,4 +1,4 @@
-# 最终校验误判修复：思考模式 + 确定性证据裁决（2026-12-26）
+﻿# 最终校验误判修复：思考模式 + 确定性证据裁决（2026-12-26）
 
 ## 1. 用户截图/日志里的误判
 
@@ -113,10 +113,10 @@ probe4 round2 4/4 步成功也都有），既污染 reflection 的 `clean_succes
   place 对齐失败（outcome false、Watcher fail）但 VLM 返回 `aligned=True` →
   控制器强制 `verified_success=False`、`failed_reason` 含 `DETERMINISTIC FINAL VERIFY OVERRIDE`、
   verify prompt 含确定性证据；旧场景保持通过。
-- 全量：**414 项；413 passed / 1 个 OpenGL 渲染/清理 flake**
-  （`test_real_mode_controller_with_scripted_vision_client`，单独重跑 32.65s 通过）；
-  覆盖率 **79.97%**（13715 statements）；耗时 534.54s；
-  日志 `artifacts/logs/pytest-final-verify-thinking2.log`。
+- 全量：**414 项；412 passed / 2 个 OpenGL 渲染/清理 flake**
+  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`，单独重跑 64.26s 通过）；
+  覆盖率 **79.95%**（13738 statements）；耗时 526.64s；
+  日志 `artifacts/logs/pytest-grip-hold-final.log`。
 - 现在恒常 step 失败但 `sim.task_success=True` 的 scripted 成功测试不否决（sim flag 确认终态）；
   用户场景 `sim.task_success=False` 仍否决。
 

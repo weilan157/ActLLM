@@ -871,6 +871,25 @@ class TestGroundingAndParsing:
         assert phases[2].waypoints[-1] == pytest.approx(phases[2].target_xyz)
         assert phases[2].gripper == 1.0 and phases[4].gripper == 0.0
         assert phases[3].duration_s > 0 and phases[5].duration_s > 0
+        # Holding phases must hold the measured grasp closedness (~0.57), not
+        # re-command 1.0 and keep squeezing the cube out during carry/descent.
+        from llm_robot.agent.executor import ActionChunkRunner, _Phase
+
+        holder = type("H", (), {})()
+        holder._hold_grip_target = 0.57
+        holder._current_step = type("S", (), {"type": "place"})()
+        assert ActionChunkRunner._effective_grip_target(
+            holder, _Phase("descend", "move", gripper=1.0)
+        ) == pytest.approx(0.57)
+        assert ActionChunkRunner._hold_grip_command(0.57) == pytest.approx(0.69)
+        holder._current_step = type("S", (), {"type": "push"})()
+        assert ActionChunkRunner._effective_grip_target(
+            holder, _Phase("push_contact", "move", gripper=1.0)
+        ) == pytest.approx(1.0)
+        holder._hold_grip_target = None
+        assert ActionChunkRunner._effective_grip_target(
+            holder, _Phase("open", "grip", gripper=0.0)
+        ) == pytest.approx(0.0)
 
     def test_alignment_parser_fails_closed_and_clamps_corrections(self) -> None:
         decision = parse_real_align_response(

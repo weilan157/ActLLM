@@ -44,6 +44,10 @@ MAX_COMMAND_RATE_RAD_S = 4.0
 # keeps the original -0.010 behaviour for backward compatibility.
 GRASP_DEPTH_OFFSET = -0.010
 REAL_GRASP_DEPTH_OFFSET = -0.012
+# Holding command margin above the measured grasp closedness.  Enough force to
+# keep the cube from sliding, without re-commanding fully closed 1.0 (which
+# slowly squeezes it out during carry/align/slow descent).
+HOLD_SQUEEZE_MARGIN = 0.12
 # Bound on the residual the demo action expert may add over the joint-space
 # interpolation baseline. The demo expert is trained on a small synthetic set, so
 # its residual is clamped tightly: this keeps contact-rich grasp/place phases
@@ -570,6 +574,11 @@ class ActionChunkRunner:
         self._cursor = 0
         self._q_ref = self.capability_read("arm.state")
         self._grip_target = self.capability_read("hand.state")
+        # Closedness measured when the pick close phase completes.  Holding
+        # phases must maintain THIS value instead of re-commanding fully closed
+        # (1.0); continuing to squeeze a grasped cube makes it creep/slip out
+        # during carry/align/descent.
+        self._hold_grip_target: Optional[float] = None
         self._last_command = self.capability_read("arm.state")
         self._resolved_move_xyz: Optional[np.ndarray] = None
         self._pick_target_pos: Optional[np.ndarray] = None
@@ -756,6 +765,7 @@ class ActionChunkRunner:
         self._slow_hold = 0
         self._q_ref = self.capability_read("arm.state")
         self._grip_target = self.capability_read("hand.state")
+        self._hold_grip_target = None
         self._last_command = self.capability_read("arm.state")
         self._phase_stall_time = 0.0
         self._phase_progress_tcp = None
@@ -916,6 +926,42 @@ class ActionChunkRunner:
         self._log("skill", f"执行 {step.type} {step.params}")
         return self._begin_phase(obs)
 
+    def _effective_grip_target(self, phase: _Phase) -> Optional[float]:
+        """Gripper command for a phase: hold the measured grasp, never re-clamp.
+
+        A pick's ``close`` phase commands 1.0 until the fingers seat around the
+        cube (closedness ~0.55-0.65).  All subsequent pick/place holding phases
+        used to command 1.0 again, so the fingers kept closing and squeezed the
+        cube out during carry/align/slow descent (closedness drifting 0.57 ->
+        1.00, then a slip).  While a pick/place is holding, a phase that asks
+        for "closed" instead holds the closedness measured at the end of close
+        plus a small relative squeeze margin (so grip force is not lost).
+        """
+        if phase.gripper is None:
+            return None
+        raw = float(np.clip(phase.gripper, 0.0, 1.0))
+        step = self._current_step
+        if (
+            raw >= 0.99
+            and self._hold_grip_target is not None
+            and step is not None
+            and str(getattr(step, "type", "")) in {"pick", "place"}
+        ):
+            return float(np.clip(self._hold_grip_target, 0.0, 1.0))
+        return raw
+
+    @staticmethod
+    def _hold_grip_command(measured_closedness: float) -> float:
+        """Holding command: measured grasp + small relative squeeze margin.
+
+        The margin is relative to the gripper's own normalised closedness (not
+        an absolute success threshold): it keeps enough force to hold a cube
+        without commanding the fully-closed 1.0 that keeps squeezing it out.
+        """
+        return float(
+            np.clip(float(measured_closedness) + HOLD_SQUEEZE_MARGIN, 0.0, 1.0)
+        )
+
     def _begin_phase(self, obs: Any) -> bool:
         if self._phase_index >= len(self._phases):
             return False
@@ -947,7 +993,14 @@ class ActionChunkRunner:
         self._waypoint_index = 0
         self._waypoint_complete = False
         if phase.gripper is not None:
-            self._grip_target = float(np.clip(phase.gripper, 0.0, 1.0))
+            effective = self._effective_grip_target(phase)
+            self._grip_target = (
+                float(effective)
+                if effective is not None
+                else float(np.clip(phase.gripper, 0.0, 1.0))
+            )
+            if float(phase.gripper) <= 0.01:
+                self._hold_grip_target = None
         if phase.kind == "move":
             ik_target = None
             if phase.q_reference is not None:
@@ -1076,6 +1129,16 @@ class ActionChunkRunner:
             if self._phase_index < len(self._phases)
             else None
         )
+        if finished is not None and self._current_step is not None:
+            if finished.name == "close" and self._current_step.type == "pick":
+                # Capture the actual grasp closedness BEFORE the lift/carry
+                # phases.  They will hold this value instead of commanding 1.0.
+                self._hold_grip_target = self._hold_grip_command(
+                    float(getattr(obs, "gripper", 0.0))
+                )
+                self._grip_target = self._hold_grip_target
+            elif finished.name == "open":
+                self._hold_grip_target = None
         if self.phase_history:
             last = self.phase_history[-1]
             if last.get("t_end") is None and last.get("phase") == str(

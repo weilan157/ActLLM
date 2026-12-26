@@ -112,9 +112,9 @@
 
 ## 5. 验证
 
-- 全量 **414 项收集；413 passed / 1 failed**：1 个失败为已知 Genesis/OpenGL 清理 flake
-  （`test_real_mode_controller_with_scripted_vision_client`，单独重跑 32.65s 通过），
-  覆盖率 **79.97%**（13715 statements）；日志 `artifacts/logs/pytest-final-verify-thinking2.log`。
+- 全量 **414 项收集；412 passed / 2 failed**：2 个失败为已知 Genesis/OpenGL 清理 flake
+  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`，单独重跑 64.26s 通过），
+  覆盖率 **79.95%**（13738 statements）；日志 `artifacts/logs/pytest-grip-hold-final.log`。
 - `tests/test_retry_runner.py` 新增 `test_spatial_avoid_matcher_and_retry_loop_guards`（空间避让
   匹配、402 立即停止、相同计划停滞停止）；`test_runtime_modules.py` 增加“几何 residual 覆盖视觉
   delta / 振荡断路器不放过非零 LLM 修正”断言；`test_real_robot_input.py` 的 scripted 反思带
