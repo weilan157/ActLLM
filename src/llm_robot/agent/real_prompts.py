@@ -538,6 +538,83 @@ def format_failure_process(process: Optional[Sequence[dict[str, Any]]] | dict[st
     return "\n".join(lines)
 
 
+def format_deterministic_evidence(evidence: Optional[Mapping[str, Any]]) -> str:
+    """Render controller-side execution evidence for the final adjudication.
+
+    This is intentionally not a visual opinion: it summarizes the deterministic
+    step outcome, Watcher verdict and slip/empty-hold monitor events.  The
+    final VLM must reconcile its visual reading with this evidence instead of
+    declaring a stack formed only because the cube slipped during descent.
+    """
+    if not isinstance(evidence, Mapping) or not evidence:
+        return ""
+    lines = [
+        "DETERMINISTIC EXECUTION EVIDENCE (from the controller's watcher/monitor/"
+        "step metrics; not a visual opinion — treat it as strong evidence):"
+    ]
+    last = evidence.get("last_skill")
+    if isinstance(last, Mapping):
+        lines.append(
+            "- last skill: "
+            f"{last.get('type', '?')} | step outcome_success="
+            f"{last.get('outcome_success')} | reason="
+            f"{str(last.get('outcome_reason', '') or 'none')[:240]}"
+        )
+    watcher = evidence.get("watcher")
+    if isinstance(watcher, Mapping):
+        lines.append(
+            "- Watcher verdict: "
+            f"{watcher.get('verdict', 'unknown')} | "
+            f"{str(watcher.get('evidence', '') or '')[:240]}"
+        )
+    monitor = evidence.get("monitor_events") or []
+    if monitor:
+        rendered = []
+        for event in list(monitor)[:8]:
+            if isinstance(event, Mapping):
+                kind = str(event.get("kind", "") or "?")
+                detail = str(event.get("detail", "") or "")[:120]
+                rendered.append(kind + (f": {detail}" if detail else ""))
+            else:
+                rendered.append(str(event))
+        lines.append("- Monitor events: " + ", ".join(rendered))
+    else:
+        lines.append("- Monitor events: none")
+    if "steps_succeeded" in evidence or "steps" in evidence:
+        lines.append(
+            f"- Step metrics: steps_succeeded={evidence.get('steps_succeeded', '?')}/"
+            f"{evidence.get('steps', '?')}"
+        )
+    lines.append(
+        "- FINAL ADJUDICATION RULES FOR THIS VERIFICATION:\n"
+        "  * PRIMARY deterministic signal: the last pick/place/push step "
+        "outcome_success. If it is false, the controller's physical placement "
+        "check says the final placement failed — return aligned=false even if a "
+        "close-up makes the cubes look overlapping. A stack formed only after the "
+        "cube slipped/lost support is a LUCKY/PARTIAL recovery, not clean success.\n"
+        "  * Watcher verdict is supporting evidence only, not a standalone veto: "
+        "verify_place can false-fail when the LLM's target_xyz z is a base/table "
+        "pixel rather than the target's top-face height.\n"
+        "  * Monitor caveat: object_moved / object_disappeared and the step-end "
+        "held_object_slipped event can be normal release bookkeeping (the object "
+        "leaves the held state when the gripper opens). Only "
+        "gripper_empty_while_holding while the gripper is still closed before "
+        "release, or closedness reaching ~1.0 before descent, is a slip signal. "
+        "Do NOT veto solely because of Watcher=fail or step-end held_object_slipped.\n"
+        "  * For stacking, check actual 3-D support: the target cube's top face must "
+        "be covered by the upper cube's bottom face. If BOTH cubes' top faces are "
+        "visible, or one cube is behind/below the other on the tabletop, they are "
+        "NOT stacked. A higher screen position in the front view can be perspective "
+        "(a farther object), not higher z; partial overlap in a close-up wrist view "
+        "is not proof of support. Use both wrist and front views and do not infer "
+        "stacking from the task wording.\n"
+        "  * If the instruction is not genuinely achieved, or the primary step outcome "
+        "contradicts success, return success=false with a concise reason; otherwise "
+        "judge the actual 3-D support from both views."
+    )
+    return "\n".join(lines)
+
+
 def format_skill_refinements(refinements: Optional[Sequence[dict[str, Any]]]) -> str:
     """Render stored LLM-distilled skill rules (trigger -> check -> action)."""
     lines: list[str] = []
@@ -892,6 +969,7 @@ def build_real_verify_messages(
     trace: Optional[Sequence[str]] = None,
     history: Optional[Sequence[dict[str, Any]]] = None,
     failure_process: Optional[Any] = None,
+    deterministic_evidence: Optional[Mapping[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Build final verification messages from fresh images + real state only."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -905,6 +983,10 @@ def build_real_verify_messages(
     if failure_text:
         lines.append("DETAILED EXECUTION PROCESS of the failed skill(s) in this round:")
         lines.append(failure_text)
+    evidence_text = format_deterministic_evidence(deterministic_evidence)
+    if evidence_text:
+        lines.append("")
+        lines.append(evidence_text)
     lines.append("")
     lines.append("Inspect the CURRENT images and robot state, then verify the instruction.")
     lines.append(f"Instruction: {instruction}")

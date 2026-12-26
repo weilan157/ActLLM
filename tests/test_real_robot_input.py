@@ -404,6 +404,103 @@ class TestRealPrompts:
         vtext = _joined_text(verify)
         assert "Executed skills" in vtext and "task_success" not in vtext
         assert len([p for p in _user_parts(verify) if p.get("type") == "image_url"]) == 3
+        evidence = {
+            "last_skill": {
+                "type": "place",
+                "outcome_success": False,
+                "outcome_reason": "object landed behind the target",
+            },
+            "watcher": {"verdict": "fail", "evidence": "3-D support height + release"},
+            "monitor_events": [
+                {"kind": "held_object_slipped", "detail": "object left the gripper"},
+                {"kind": "object_moved", "detail": "moved 7.0 cm"},
+            ],
+            "steps_succeeded": 1,
+            "steps": 2,
+        }
+        verify_with_evidence = build_real_verify_messages(
+            "pick the cube and place it at the goal",
+            observation=_observation(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            trace=["place -> executed; physical result must be judged from the images"],
+            deterministic_evidence=evidence,
+        )
+        etext = _joined_text(verify_with_evidence)
+        assert "DETERMINISTIC EXECUTION EVIDENCE" in etext
+        assert "Watcher verdict: fail" in etext
+        assert "held_object_slipped" in etext
+        assert "steps_succeeded=1/2" in etext
+        assert "LUCKY/PARTIAL" in etext and "return aligned=false" in etext
+        assert "BOTH cubes' top faces are visible" in etext
+        assert "task_success" not in etext
+
+        # Deterministic conflicts must reject a VLM-only "aligned" when the
+        # executor's final pick/place/push outcome failed.  Watcher=fail and
+        # monitor held_object_slipped are supporting-only (Watcher can
+        # false-fail on a base-z target; held_object_slipped is emitted on
+        # normal release); they must not veto a successful step.
+        from llm_robot.agent.orchestrator import DemoController
+
+        place_step = type("S", (), {"type": "place", "params": {}})()
+        failed_outcome = type("O", (), {"success": False, "reason": "landed behind target"})()
+        clean_outcome = type("O", (), {"success": True, "reason": ""})()
+        conflicts = DemoController._final_verify_conflicts(
+            place_step,
+            failed_outcome,
+            {"verdict": "fail", "evidence": "3-D support height + release"},
+            [
+                {"kind": "held_object_slipped", "detail": "normal step-end release"},
+                {"kind": "gripper_empty_while_holding", "detail": "empty while closed"},
+            ],
+        )
+        assert any("outcome_success=false" in item for item in conflicts)
+        assert any("gripper_empty_while_holding" in item for item in conflicts)
+        assert not any("Watcher" in item for item in conflicts)
+        assert DemoController._final_verify_conflicts(
+            place_step,
+            clean_outcome,
+            {"verdict": "fail", "evidence": "3-D support height + release"},
+            [
+                {"kind": "object_moved"},
+                {"kind": "object_disappeared"},
+                {"kind": "held_object_slipped", "detail": "normal release artifact"},
+            ],
+        ) == []
+
+        # Wiring: verify_completion_real must use the thinking verify settings
+        # even when the base robot planner setting is thinking=False.
+        captured_settings: list[LLMSettings] = []
+
+        class VerifyClient:
+            def complete(self, messages, json_mode=False, **kwargs):
+                return json.dumps({"aligned": True, "reason": "supported", "steps": []})
+
+            def close(self):
+                pass
+
+        def verify_factory(settings):
+            captured_settings.append(settings)
+            return VerifyClient()
+
+        verify_planner = DexSuitePlanner(
+            llm_settings=_settings(thinking=False),
+            use_deepseek=True,
+            client_factory=verify_factory,
+        )
+        decision = verify_planner.verify_completion_real(
+            "pick the cube and place it at the goal",
+            observation=_observation(),
+            calibrations=_calibrations(),
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            trace=["place -> executed"],
+            deterministic_evidence=evidence,
+        )
+        assert decision.success is True
+        assert decision.thinking is True
+        assert captured_settings and captured_settings[0].thinking is True
 
     def test_alignment_and_reflection_prompts_use_current_images_no_oracle(self) -> None:
         from llm_robot.agent.schemas import DemoPlanStep
@@ -920,6 +1017,16 @@ class TestRealPlannerMethods:
         assert align.max_tokens >= 4096
         monkeypatch.setenv("LLM_ROBOT_ALIGN_THINKING", "0")
         assert planner._robot_align_llm_settings().thinking is False
+        # Final success adjudication is also 3-D reasoning: thinking ON by
+        # default, with a longer timeout; env can explicitly disable it.
+        monkeypatch.delenv("LLM_ROBOT_VERIFY_THINKING", raising=False)
+        monkeypatch.delenv("LLM_ROBOT_VERIFY_TIMEOUT_S", raising=False)
+        verify = planner._robot_verify_llm_settings()
+        assert verify.thinking is True
+        assert verify.max_tokens >= 4096
+        assert verify.timeout_s >= 60.0
+        monkeypatch.setenv("LLM_ROBOT_VERIFY_THINKING", "0")
+        assert planner._robot_verify_llm_settings().thinking is False
 
     def test_alignment_gate_has_a_bounded_timeout(self, monkeypatch) -> None:
         """The gate runs synchronously inside the control loop: a hung
@@ -1374,6 +1481,59 @@ def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
         )
     finally:
         controller.close()
+
+    # Second scenario: the VLM final verifier wrongly says "aligned" after a
+    # place that deterministically failed (e.g. a close-up perspective made a
+    # slipped cube beside the target look stacked).  Thinking-mode verification
+    # receives the deterministic evidence, and the controller must reject the
+    # VLM-only success when step outcome / Watcher / slip monitor contradict it.
+    scripted_false_positive = ScriptedClient(
+        alignment={
+            "aligned": False,
+            "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+            "reason": "target top face occluded; place aborted",
+            "confidence": 0.4,
+            "evidence": "wrist view ambiguous",
+        },
+        feedback={"success": True, "reason": "cube is held in the images", "steps": []},
+        verify={
+            "aligned": True,
+            "reason": "looks stacked in the close-up view",
+            "steps": [],
+        },
+    )
+    controller2 = DemoController(
+        "pick_place",
+        llm_settings=_settings(),
+        use_deepseek=True,
+        camera_size=240,
+        seed=0,
+        max_replans=0,
+        llm_client_factory=lambda settings: scripted_false_positive,
+    )
+    try:
+        run2 = controller2.start("pick the cube and place it at the goal")
+        ticks = 0
+        while controller2.tick(1) and ticks < 4000:
+            ticks += 1
+        assert controller2.runner.verified_success is False
+        assert "DETERMINISTIC FINAL VERIFY OVERRIDE" in controller2.runner.failed_reason
+        assert any(
+            "最终校验裁决" in event.get("message", "")
+            for event in controller2.runner.events
+        )
+        verify_calls2 = [
+            call
+            for call in scripted_false_positive.calls
+            if "FINAL verification" in _joined_text(call)
+        ]
+        assert verify_calls2
+        verify_text2 = _joined_text(verify_calls2[-1])
+        assert "DETERMINISTIC EXECUTION EVIDENCE" in verify_text2
+        assert "outcome_success=False" in verify_text2
+        assert "return aligned=false" in verify_text2
+    finally:
+        controller2.close()
 
 
 

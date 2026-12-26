@@ -319,6 +319,32 @@ class DexSuitePlanner:
             max_retries=max(0, align_retries),
         )
 
+    def _robot_verify_llm_settings(self) -> LLMSettings:
+        """Settings for the final success adjudication.
+
+        Final verification is a 3-D support/slip judgement: whether the top
+        cube really rests on the target top face, or only appears to overlap it
+        from a wrist perspective.  It therefore runs in thinking mode by
+        default, with a longer timeout than ordinary planning.  Set
+        ``LLM_ROBOT_VERIFY_THINKING=0`` to force non-thinking, or
+        ``LLM_ROBOT_VERIFY_TIMEOUT_S`` to tune the timeout.
+        """
+        base = self._robot_llm_settings()
+        raw = os.environ.get("LLM_ROBOT_VERIFY_THINKING", "1").strip().lower()
+        thinking = raw not in {"0", "false", "no", "off"}
+        try:
+            verify_timeout = float(os.environ.get("LLM_ROBOT_VERIFY_TIMEOUT_S", "60"))
+        except ValueError:
+            verify_timeout = 60.0
+        timeout_s = max(float(base.timeout_s), max(10.0, verify_timeout))
+        return replace(
+            base,
+            thinking=thinking,
+            reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
+            max_tokens=max(int(base.max_tokens), 4096),
+            timeout_s=timeout_s,
+        )
+
     # ------------------------------------------------------------------
     # Real-robot multimodal path: images + joint state/TCP/gripper only.
     # The legacy oracle-state path above stays available for offline rules,
@@ -577,6 +603,7 @@ class DexSuitePlanner:
         trace: Optional[list[str]] = None,
         history: Optional[list[dict[str, Any]]] = None,
         failure_process: Optional[Any] = None,
+        deterministic_evidence: Optional[Mapping[str, Any]] = None,
     ) -> FeedbackDecision:
         """Final visual verification; on failure returns a conservative non-success."""
         if not self._deepseek_ready:
@@ -586,7 +613,7 @@ class DexSuitePlanner:
                 steps=[],
                 source="rules(fallback)",
             )
-        settings = self._robot_llm_settings()
+        settings = self._robot_verify_llm_settings()
         client = self._stage.client(settings)
         started = time.perf_counter()
         try:
@@ -598,6 +625,7 @@ class DexSuitePlanner:
                 trace=trace,
                 history=history,
                 failure_process=failure_process,
+                deterministic_evidence=deterministic_evidence,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             decision = parse_real_verify_response(

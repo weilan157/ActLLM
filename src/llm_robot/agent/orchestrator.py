@@ -1710,6 +1710,7 @@ class DemoController:
         calibrations: dict[str, CameraCalibration],
         *,
         failure_process: Optional[dict[str, Any]] = None,
+        deterministic_evidence: Optional[dict[str, Any]] = None,
     ) -> Any:
         return self.planner.verify_completion_real(
             self._instruction,
@@ -1721,7 +1722,50 @@ class DemoController:
             trace=self._real_plan_trace(),
             history=list(self.conversation),
             failure_process=failure_process,
+            deterministic_evidence=deterministic_evidence,
         )
+
+    @staticmethod
+    def _final_verify_conflicts(
+        step: Any,
+        outcome: Any,
+        watcher: Optional[dict[str, Any]],
+        monitor_events: Optional[Sequence[dict[str, Any]]],
+    ) -> list[str]:
+        """Deterministic evidence that contradicts a final VLM 'aligned'.
+
+        A step can be visually mistaken for a stack when the cubes overlap in a
+        close-up wrist view (e.g. the red cube slipped and fell behind the blue
+        cube on the tabletop).  The final pick/place/push ``outcome.success`` is
+        the reliable executor-side 3-D placement check (the UI shows it as
+        ``steps_succeeded/steps``); if it is false, the visual verifier must not
+        declare task success on its own.  Watcher=fail is only supporting
+        evidence (verify_place can false-fail when target_xyz z is a base pixel),
+        and step-end held_object_slipped is a normal-release artifact, so neither
+        is used as a standalone veto.  ``gripper_empty_while_holding`` (empty
+        fully-closed gripper before release) remains a direct slip signal.
+        """
+        conflicts: list[str] = []
+        step_type = str(getattr(step, "type", ""))
+        if step_type in {"pick", "place", "push"}:
+            if not bool(getattr(outcome, "success", False)):
+                reason = str(getattr(outcome, "reason", "") or "no reason")
+                conflicts.append(f"{step_type} step outcome_success=false ({reason[:160]})")
+        for event in monitor_events or []:
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("kind", "") or "")
+            # ``held_object_slipped`` is emitted by SceneMonitor at the end of
+            # a normal place release unless expected_holding is cleared; it is
+            # NOT proof of a slip.  Only an empty fully-closed gripper while
+            # actually holding is a deterministic slip signal.  Watcher=fail
+            # is supporting evidence only (verify_place can false-fail when
+            # target_xyz z is a base pixel rather than the top-face height).
+            if kind == "gripper_empty_while_holding":
+                detail = str(event.get("detail", "") or "")
+                conflicts.append(f"monitor {kind}" + (f" ({detail[:140]})" if detail else ""))
+        # Keep order but avoid duplicate lines from repeated samples.
+        return list(dict.fromkeys(conflicts))
 
     def _on_step_finish_real(self, step: Any, outcome: Any, obs: Any) -> Optional[list[Any]]:
         """Real-robot feedback loop: fresh images + state, no oracle targets/success."""
@@ -1762,9 +1806,11 @@ class DemoController:
         watcher = self._watch_step(step, obs, robot_obs)
         state_line += f" · Watcher={watcher.get('verdict', 'unknown')}"
         # Monitor (SceneMonitor): slip/drop/move changes since the last sample.
-        monitor_events = self._monitor_scene(
-            obs, expected_holding=bool(step.type == "place")
-        )
+        # At step completion a place has already opened/released the object;
+        # expecting it to still be held here would flag every normal release
+        # as held_object_slipped.  Slip detection while holding happens at the
+        # alignment-gate samples (check_alignment_real, expected_holding=True).
+        monitor_events = self._monitor_scene(obs, expected_holding=False)
         if monitor_events:
             kinds = ", ".join(str(e.get("kind", "")) for e in monitor_events)
             state_line += f" · Monitor=[{kinds}]"
@@ -1837,9 +1883,71 @@ class DemoController:
             failure_process = current_process or None
         final_check = bool(is_last)
         if final_check:
+            metrics_now = self.runner.metrics()
+            deterministic_evidence = {
+                "last_skill": {
+                    "type": str(getattr(step, "type", "")),
+                    "outcome_success": bool(getattr(outcome, "success", False)),
+                    "outcome_reason": str(getattr(outcome, "reason", "") or "")[:240],
+                },
+                "watcher": {
+                    "verdict": str(watcher.get("verdict", "unknown")),
+                    "evidence": str(watcher.get("evidence", "") or "")[:240],
+                },
+                "monitor_events": [
+                    {
+                        "kind": str(item.get("kind", "")),
+                        "detail": str(item.get("detail", "") or "")[:160],
+                    }
+                    for item in (monitor_events or [])
+                    if isinstance(item, dict)
+                ],
+                "steps_succeeded": int(metrics_now.get("steps_succeeded", 0) or 0),
+                "steps": int(metrics_now.get("steps", 0) or 0),
+            }
             decision = self._final_verify_real(
-                robot_obs, calibrations, failure_process=failure_process
+                robot_obs,
+                calibrations,
+                failure_process=failure_process,
+                deterministic_evidence=deterministic_evidence,
             )
+            conflicts = self._final_verify_conflicts(
+                step, outcome, watcher, monitor_events
+            )
+            # If the simulator's independent task-success flag already confirms
+            # the final goal state (e.g. scripted tests where step-level target
+            # approximations fail but the stack is physically achieved), do not
+            # let a step-outcome mismatch veto the VLM success.  On real-robot
+            # backends without such a flag, and in the user's false-positive
+            # case (sim task_success=False), the deterministic conflict stands.
+            sim_confirms = bool(getattr(self.sim, "task_success", False))
+            if bool(decision.success) and conflicts and not sim_confirms:
+                original_reason = str(decision.reason or "")
+                decision.success = False
+                decision.reason = (
+                    "DETERMINISTIC FINAL VERIFY OVERRIDE: the visual verifier said "
+                    "aligned, but deterministic evidence says the final placement is "
+                    "not a clean success ("
+                    + "; ".join(conflicts)
+                    + "). "
+                    + (f"VLM reason: {original_reason}" if original_reason else "")
+                )
+                self.runner.log(
+                    "warn",
+                    "最终校验裁决: VLM=一致，但确定性证据冲突 → 判未完成（lucky/partial），"
+                    "进入失败反思/重试: " + "; ".join(conflicts),
+                )
+                if not self.runner.failed_reason:
+                    self.runner.failed_reason = (
+                        "deterministic final verification rejected VLM success: "
+                        + "; ".join(conflicts)
+                    )
+            elif bool(decision.success):
+                self.runner.log(
+                    "learn",
+                    "最终校验裁决: 思考模式 VLM=一致，且确定性证据无冲突"
+                    "（step/Watcher/monitor）",
+                )
         else:
             remaining = list(plan.steps[self.runner._step_index:])
             decision = self.planner.decide_from_feedback_real(
