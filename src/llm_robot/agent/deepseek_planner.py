@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -342,6 +342,7 @@ class DexSuitePlanner:
         embodiment_profile: Optional[dict[str, Any]] = None,
         spatial_memory: Optional[list[dict[str, Any]]] = None,
         avoid_actions: Optional[list[dict[str, Any]]] = None,
+        previous_round_images: Optional[Mapping[str, Any]] = None,
     ) -> DemoPlan:
         """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
         if not self._deepseek_ready:
@@ -367,6 +368,7 @@ class DexSuitePlanner:
                 embodiment_profile=embodiment_profile,
                 spatial_memory=spatial_memory,
                 avoid_actions=avoid_actions,
+                previous_round_images=previous_round_images,
             )
             # Deterministic validation can reject a grounded plan (e.g. a
             # single-view move, a pixel outside the workspace or a two-view
@@ -374,6 +376,7 @@ class DexSuitePlanner:
             # error once and let it repair its own JSON before failing.
             for attempt in range(3):
                 raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+                plan = None
                 try:
                     plan = parse_real_plan_response(
                         raw,
@@ -403,6 +406,23 @@ class DexSuitePlanner:
                     return plan
                 except Exception as exc:
                     if attempt >= 2:
+                        # Advisory guards (avoid exact failed action / spatial
+                        # anchor conflict) must not abort a retry: if the last
+                        # JSON parsed but the LLM could not repair the conflict,
+                        # accept that plan and let the stagnation cap decide.
+                        soft_conflict = (
+                            "repeats an action that already failed" in str(exc)
+                            or "spatial anchor conflict" in str(exc)
+                        )
+                        if plan is not None and soft_conflict:
+                            plan.source = "deepseek"
+                            plan.model = str(settings.model)
+                            plan.thinking = bool(settings.thinking)
+                            try:
+                                setattr(plan, "validation_warnings", [str(exc)])
+                            except Exception:
+                                pass
+                            return plan
                         raise
                     repair = (
                         "The previous JSON plan failed deterministic validation: "

@@ -169,6 +169,14 @@ class DemoController:
         # Exact actions that failed in the previous round of this scene; the
         # planner must re-ground instead of repeating them verbatim.
         self.avoid_actions: list[dict[str, Any]] = []
+        # Previous-round multi-view frames actually sent to the model (round
+        # start plan views + round end observation views).  Re-attached as
+        # clearly-labelled HISTORICAL input to the next plan so the LLM can
+        # compare multi-view geometry across rounds.  Never used as current
+        # state and never exported/transferred.
+        self.previous_round_images: dict[str, Any] = {}
+        self.previous_round_seed: Optional[int] = None
+        self._current_round_start_images: dict[str, Any] = {}
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -355,6 +363,16 @@ class DemoController:
         if self.real_mode_active:
             plan = self._plan_from_real_inputs(instruction, history)
             plan = self.runner.start(instruction, history=history, plan=plan)
+            if self.previous_round_images:
+                prev = self.previous_round_images
+                start_names = list((prev.get("start") or {}).keys())
+                end_names = list((prev.get("end") or {}).keys())
+                self.runner.log(
+                    "plan",
+                    "上一轮多视角历史图像已附入本轮 plan 输入："
+                    f"round {prev.get('round')} start={start_names} "
+                    f"end={end_names}（仅作历史对照，当前图优先）",
+                )
         else:
             plan = self.runner.start(instruction, history=history)
             obs_now = self.sim.observe()
@@ -427,6 +445,33 @@ class DemoController:
             arm_contact_force_norm_n=getattr(obs, "arm_contact_force_norm_n", None),
         )
 
+    def _remember_round_images(self, final_robot_obs: RobotObservation) -> None:
+        """Store the multi-view frames that this round sent to the model.
+
+        ``start`` is the processed plan observation of this round; ``end`` is
+        the processed observation sent to the round reflection.  These frames
+        are attached to the next round's plan prompt only as labelled historical
+        context (never as the current state and never exported).
+        """
+        end_frames = {
+            str(name): np.array(frame, copy=True)
+            for name, frame in (final_robot_obs.images or {}).items()
+            if hasattr(frame, "shape")
+        }
+        start_frames = {
+            str(name): np.array(frame, copy=True)
+            for name, frame in (self._current_round_start_images or {}).items()
+            if hasattr(frame, "shape")
+        }
+        if not start_frames and not end_frames:
+            return
+        self.previous_round_images = {
+            "round": int(self.turn_count),
+            "start": start_frames,
+            "end": end_frames,
+        }
+        self.previous_round_seed = int(self.seed)
+
     def visual_summary(self) -> dict[str, Any]:
         """A/B visual-context accounting for this controller session."""
         return self.visual_context.summary()
@@ -491,6 +536,11 @@ class DemoController:
     def _plan_from_real_inputs(self, instruction: str, history: list[dict[str, str]]) -> DemoPlan:
         obs = self.sim.observe(capture_images=True)
         robot_obs = self._robot_observation(obs, capture_images=False)
+        self._current_round_start_images = {
+            str(name): np.array(frame, copy=True)
+            for name, frame in (robot_obs.images or {}).items()
+            if hasattr(frame, "shape")
+        }
         calibrations = self.sim.camera_calibrations()
         # LLM owns recipe selection, convergence and speed optimization.  Give
         # it the full recent rules, its own prior playbook, and a compact
@@ -523,7 +573,7 @@ class DemoController:
                     "guidance_only": True,
                 }
             )
-        return self.planner.plan_real(
+        plan = self.planner.plan_real(
             instruction,
             observation=robot_obs,
             calibrations=calibrations,
@@ -539,7 +589,9 @@ class DemoController:
             embodiment_profile=dict(self.embodiment_profile) if self.embodiment_profile else None,
             spatial_memory=list(self.spatial_memory),
             avoid_actions=list(self.avoid_actions),
+            previous_round_images=self.previous_round_images,
         )
+        return plan
 
     def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
         """LLM motion proposal for ``llm_ik`` (mode A) at a skill phase boundary.
@@ -1327,6 +1379,7 @@ class DemoController:
         try:
             obs = self.sim.observe(capture_images=True)
             robot_obs = self._robot_observation(obs, capture_images=False)
+            self._remember_round_images(robot_obs)
             verified = False if forced_failure else self.runner.verified_success
             stats = self._supervisor_stats()
             metrics = self.runner.metrics()
@@ -2158,6 +2211,8 @@ class DemoController:
                 "spatial_memory",
                 "spatial_memory_seed",
                 "avoid_actions",
+                "previous_round_images",
+                "previous_round_seed",
                 "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
@@ -2178,6 +2233,9 @@ class DemoController:
         self.spatial_memory = []
         self.spatial_memory_seed = None
         self.avoid_actions = []
+        self.previous_round_images = {}
+        self.previous_round_seed = None
+        self._current_round_start_images = {}
         self.transfer_source = ""
         self.round_history = []
         self._round_active = False
@@ -2209,6 +2267,13 @@ class DemoController:
                 # invalid, while general skills/lessons still transfer.
                 self.spatial_memory = []
                 self.avoid_actions = []
+            if (
+                self.previous_round_seed is not None
+                and int(self.previous_round_seed) != int(target_seed)
+            ):
+                # Previous-round images belong to the old scene/seed as well.
+                self.previous_round_images = {}
+                self.previous_round_seed = None
             self.spatial_memory_seed = target_seed
             self._trim_conversation()
 

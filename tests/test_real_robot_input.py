@@ -333,6 +333,33 @@ class TestRealPrompts:
         for skill_hint in ("push", "camera2", "pixel2", "EMPTY grasp"):
             assert skill_hint in text
         assert "Instruction:" in text
+        # Previous-round multi-view frames are attached as labelled historical
+        # context after the CURRENT views; no view name or target is hardcoded.
+        obs = _observation()
+        previous = {
+            "round": 7,
+            "start": {name: np.array(frame, copy=True) for name, frame in obs.images.items()},
+            "end": {name: np.array(frame, copy=True) for name, frame in obs.images.items()},
+        }
+        with_previous = build_real_plan_messages(
+            "pick the cube and place it at the goal",
+            observation=obs,
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            previous_round_images=previous,
+        )
+        prev_content = _user_parts(with_previous)
+        prev_images = [part for part in prev_content if part.get("type") == "image_url"]
+        assert len(prev_images) == len(image_parts) * 3
+        prev_text = _joined_text(with_previous)
+        assert "PREVIOUS ROUND MULTI-VIEW IMAGES from round 7" in prev_text
+        assert "start of the previous round" in prev_text
+        assert "end of the previous round" in prev_text
+        assert prev_text.count("PREVIOUS ROUND camera image:") == len(image_parts) * 2
+        assert "HISTORICAL CONTEXT ONLY, NOT THE CURRENT STATE" in prev_text
+        assert prev_text.index("Camera image: wrist") < prev_text.index(
+            "PREVIOUS ROUND MULTI-VIEW IMAGES from round 7"
+        )
 
     def test_history_is_included_without_images(self) -> None:
         history = [
@@ -965,6 +992,46 @@ class TestRealPlannerMethods:
         assert "TWO camera views" in client.calls[1][-1]["content"]
         assert plan.steps[0].params["z"] == pytest.approx(0.75)
 
+        # Advisory avoid-action checks must not abort a retry: if the LLM
+        # keeps returning the same previously failed action after 3 repair
+        # prompts, the last valid plan is accepted rather than raising.
+        class RepeatClient:
+            def __init__(self):
+                self.calls: list[list[dict]] = []
+
+            def complete(self, messages, json_mode=False, **kwargs):
+                self.calls.append(messages)
+                return json.dumps(good)
+
+            def close(self):
+                pass
+
+        repeat = RepeatClient()
+        planner2 = DexSuitePlanner(
+            llm_settings=_settings(),
+            use_deepseek=True,
+            client_factory=lambda settings: repeat,
+        )
+        fallback_plan = planner2.plan_real(
+            "reach the raised marker",
+            observation=_observation(),
+            calibrations=cals,
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            avoid_actions=[
+                {
+                    "type": "move",
+                    "camera": "front",
+                    "pixel": list(cals["front"].project(target)),
+                    "camera2": "wrist",
+                    "pixel2": list(cals["wrist"].project(target)),
+                }
+            ],
+        )
+        assert len(repeat.calls) == 3
+        assert fallback_plan.steps[0].params["z"] == pytest.approx(0.75)
+
     def test_plan_real_sends_images_and_returns_grounded_plan(self) -> None:
         fake = ScriptedClient()
         planner = DexSuitePlanner(
@@ -973,6 +1040,18 @@ class TestRealPlannerMethods:
             client_factory=lambda settings: fake,
         )
         cal = _calibrations()["wrist"]
+        obs_for_previous = _observation()
+        previous = {
+            "round": 4,
+            "start": {
+                name: np.array(frame, copy=True)
+                for name, frame in obs_for_previous.images.items()
+            },
+            "end": {
+                name: np.array(frame, copy=True)
+                for name, frame in obs_for_previous.images.items()
+            },
+        }
         plan = planner.plan_real(
             "pick the cube and place it at the goal",
             observation=_observation(),
@@ -980,6 +1059,7 @@ class TestRealPlannerMethods:
             geometry=_geometry(),
             workspace_min=np.array([-1.0, -1.0, 0.0]),
             workspace_max=np.array([1.0, 1.0, 2.0]),
+            previous_round_images=previous,
         )
         assert plan.source == "deepseek" and plan.model == "fake-vl"
         assert [step.type for step in plan.steps] == ["pick", "place"]
@@ -989,7 +1069,8 @@ class TestRealPlannerMethods:
         messages = fake.calls[0]
         assert "cube_pos" not in _joined_text(messages)
         assert "task_success" not in _joined_text(messages)
-        assert len([p for p in _user_parts(messages) if p.get("type") == "image_url"]) == 3
+        assert len([p for p in _user_parts(messages) if p.get("type") == "image_url"]) == 9
+        assert "PREVIOUS ROUND MULTI-VIEW IMAGES from round 4" in _joined_text(messages)
         # The scripted pixels ground to points on the calibrated planes.
         pixel = plan.steps[0].params["pixel"]
         expected = cal.unproject_to_plane(pixel, 0.525)
@@ -1584,6 +1665,31 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             for call in scripted.calls
         )
         assert any("playbook" in item.get("content", "") for item in controller.conversation)
+        # Round 2's plan must carry the multi-view frames actually sent in
+        # round 1 (start + end) as labelled historical images, after the
+        # CURRENT views. No view/object/target is hardcoded by the prompt.
+        plan_calls = [
+            call
+            for call in scripted.calls
+            if "Convergence and speed are YOUR decision" in _joined_text(call)
+        ]
+        assert len(plan_calls) >= 2
+        first_images = [
+            p for p in _user_parts(plan_calls[0]) if p.get("type") == "image_url"
+        ]
+        second_images = [
+            p for p in _user_parts(plan_calls[1]) if p.get("type") == "image_url"
+        ]
+        assert len(second_images) == len(first_images) * 3
+        second_text = _joined_text(plan_calls[1])
+        assert "PREVIOUS ROUND MULTI-VIEW IMAGES from round 1" in second_text
+        assert "start of the previous round" in second_text
+        assert "end of the previous round" in second_text
+        assert "PREVIOUS ROUND camera image:" in second_text
+        assert "HISTORICAL CONTEXT ONLY, NOT THE CURRENT STATE" in second_text
+        assert controller.previous_round_images["round"] == 2
+        assert controller.previous_round_images["start"]
+        assert controller.previous_round_images["end"]
         # A retry reset must clear the scene/episode but preserve learned rules.
         saved_refinements = [dict(item) for item in controller.skill_refinements]
         saved_lessons = list(controller.lessons)
@@ -1592,6 +1698,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         saved_common = [dict(item) for item in controller.common_skills]
         saved_abstract = [dict(item) for item in controller.abstract_principles]
         saved_spatial = [dict(item) for item in controller.spatial_memory]
+        saved_previous_round = controller.previous_round_images["round"]
         saved_turns = controller.turn_count
         controller.reset(keep_memory=True)
         assert controller.skill_refinements == saved_refinements
@@ -1601,8 +1708,13 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         assert controller.common_skills == saved_common
         assert controller.abstract_principles == saved_abstract
         assert controller.spatial_memory == saved_spatial
+        assert controller.previous_round_images["round"] == saved_previous_round
+        assert controller.previous_round_images["start"]
         assert controller.turn_count == saved_turns
         assert controller.runner.plan is None and controller.runner.verified_success is None
+        controller.reset(keep_memory=True, seed=123)
+        assert controller.previous_round_images == {}
+        assert controller.spatial_memory == []
     finally:
         controller.close()
 

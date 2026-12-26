@@ -366,19 +366,96 @@ def _force_torque_text(observation: RobotObservation) -> str:
     return "\n".join(lines)
 
 
-def _image_parts(observation: RobotObservation) -> list[dict[str, Any]]:
+def _frame_image_parts(
+    frames: Mapping[str, Any], *, label_prefix: str = "Camera image"
+) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
-    names = list(observation.images)
-    for name in names:
-        frame = observation.images[name]
+    for name in list(frames):
+        frame = frames[name]
+        if not hasattr(frame, "shape") or len(getattr(frame, "shape", ())) < 2:
+            continue
         height, width = int(frame.shape[0]), int(frame.shape[1])
-        parts.append({"type": "text", "text": f"Camera image: {name} ({width}x{height} pixels)"})
+        parts.append(
+            {
+                "type": "text",
+                "text": f"{label_prefix}: {name} ({width}x{height} pixels)",
+            }
+        )
         parts.append(
             {
                 "type": "image_url",
                 "image_url": {"url": _encode_png_data_url(frame), "detail": "high"},
             }
         )
+    return parts
+
+
+def _image_parts(observation: RobotObservation) -> list[dict[str, Any]]:
+    return _frame_image_parts(observation.images)
+
+
+def _previous_round_image_parts(previous_round_images: Any) -> list[dict[str, Any]]:
+    """Render last round's sent multi-view frames as labelled historical input.
+
+    The controller stores the frames that were actually sent during the
+    previous round (the initial plan observation and the final observation).
+    No view name, object, pixel or coordinate is hardcoded here: whatever
+    cameras the previous observation contained are re-attached.  Labels make
+    clear these are historical and that the CURRENT images are authoritative.
+    """
+    if not isinstance(previous_round_images, Mapping) or not previous_round_images:
+        return []
+    sets: list[tuple[str, Mapping[str, Any]]] = []
+    round_no = previous_round_images.get("round")
+    for key, label in (
+        ("start", "start of the previous round (its initial plan views)"),
+        ("end", "end of the previous round (its last observation views)"),
+    ):
+        frames = previous_round_images.get(key)
+        if isinstance(frames, Mapping) and frames:
+            sets.append((label, frames))
+    if not sets:
+        # Compatibility: allow a plain {camera: frame} mapping.
+        frames = {
+            str(name): frame
+            for name, frame in previous_round_images.items()
+            if hasattr(frame, "shape")
+        }
+        if not frames:
+            return []
+        sets.append(("previous round views", frames))
+    round_text = f" from round {round_no}" if round_no is not None else ""
+    parts: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                "PREVIOUS ROUND MULTI-VIEW IMAGES"
+                + round_text
+                + " — HISTORICAL CONTEXT ONLY, NOT THE CURRENT STATE. "
+                "The CURRENT camera images earlier in this message are authoritative "
+                "for all current positions and actions. These are the multi-view frames "
+                "that were sent to the model during the previous round; compare them "
+                "with the current views if useful for 3-D understanding, object "
+                "identity, or seeing what changed. Never copy their pixels/coordinates "
+                "unless they still agree with the CURRENT views."
+            ),
+        }
+    ]
+    for label, frames in sets:
+        parts.append({"type": "text", "text": f"PREVIOUS ROUND — {label}:"})
+        parts.extend(
+            _frame_image_parts(frames, label_prefix="PREVIOUS ROUND camera image")
+        )
+    parts.append(
+        {
+            "type": "text",
+            "text": (
+                "END OF PREVIOUS ROUND IMAGES — the CURRENT views above remain the "
+                "only authority for the next action; use these earlier views only as "
+                "comparative visual context."
+            ),
+        }
+    )
     return parts
 
 
@@ -635,6 +712,7 @@ def build_real_plan_messages(
     embodiment_profile: Optional[Mapping[str, Any]] = None,
     spatial_memory: Optional[Sequence[dict[str, Any]]] = None,
     avoid_actions: Optional[Sequence[dict[str, Any]]] = None,
+    previous_round_images: Optional[Mapping[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -716,19 +794,21 @@ def build_real_plan_messages(
         "contradictory corrections. Decide explicitly in your next reflection playbook."
     )
     trailing = "\n\n".join(sections + [f"Instruction: {instruction}"])
-    messages.append(
-        {
-            "role": "user",
-            "content": _user_parts(
-                obs,
-                leading_text=(
-                    "The attached images are the current camera views. Use them for all "
-                    "object/target locations; do not assume any hidden coordinates."
-                ),
-                trailing_text=trailing,
-            ),
-        }
+    previous_parts = _previous_round_image_parts(previous_round_images)
+    leading = (
+        "The first attached camera images are the CURRENT camera views. Use them for all "
+        "object/target locations; do not assume any hidden coordinates."
     )
+    if previous_parts:
+        leading += (
+            " Later images explicitly labelled PREVIOUS ROUND are historical multi-view "
+            "frames from the previous round, not the current state."
+        )
+    user_parts = _user_parts(obs, leading_text=leading, trailing_text=trailing)
+    if previous_parts:
+        # Keep current images first, then historical views, then the instruction.
+        user_parts = user_parts[:-1] + previous_parts + [user_parts[-1]]
+    messages.append({"role": "user", "content": user_parts})
     return messages
 
 

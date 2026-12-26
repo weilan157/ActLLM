@@ -1,4 +1,4 @@
-# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
+﻿# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
 
 目标：把 `stack` 上 `franka+robotiq` 多轮学到的 **LLM 语义记忆** 迁移到其他机械臂/夹爪，并用
 逐轮指标回答：学到的经验到底让 **整体速度更快**、**精度更高**、还是 **轨迹更合理**；迁移是否成立。
@@ -521,8 +521,8 @@ UR10 scratch 首次成功提前但均值更差、transfer 0/5、fr3 仍 0/5。�
   common_skills/abstract_principles/rules/lessons，不含坐标/target/conversation/outcome）与
   common_skills/abstract_principles 解析、空间避让匹配与 402/停滞护栏。
 - 全量收集 **414 项**：**413 passed / 1 failed**（为已知 OpenGL 清理 flake；单独重跑
-  1 passed，23.71s），覆盖率 **79.79%**（13581 statements）；日志
-  `artifacts/logs/pytest-spatial2-final.log`。
+  1 passed，22.90s），覆盖率 **79.91%**（13647 statements）；日志
+  `artifacts/logs/pytest-prev-images2-final.log`。
 - 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles,transfer_pilot6_onboarding_breaker,transfer_pilot7_force_knowledge,transfer_probe8_force_stats}/SUMMARY.md`
   及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设
