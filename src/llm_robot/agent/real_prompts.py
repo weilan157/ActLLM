@@ -141,6 +141,15 @@ Rules:
    near-zero translation; the controller will keep the IK target.
 """
 
+REAL_ONBOARDING_SUFFIX = """
+
+You are doing a PRE-ACTION ONBOARDING / CALIBRATION of THIS robot arm + gripper + camera set before any motion. Inspect the current images and robot state, then report what you can actually see on this embodiment. Do NOT output executable robot actions or coordinates to reuse later; this is target-specific calibration memory only.
+
+Reply with ONE JSON object:
+{"robot_summary": "<short description of this arm/gripper as seen/known>", "gripper_summary": "<what the gripper looks like and how it likely holds a cube; no source-robot assumptions>", "views": {"front": {"red": "clear|partial|absent", "blue": "clear|partial|absent", "notes": "<occlusion, size, position>"}, "overhead": {...}, "wrist": {...}}, "recommended_pick_views": ["<camera A>", "<camera B>"], "recommended_place_views": ["<camera A>", "<camera B>"], "risks": ["<target-specific risk such as arm occluding overhead or wrist not seeing the cube>"], "calibration_notes": "<how to ground objects on THIS robot from now on>"}
+Use only camera names that exist in the images. recommended_pick_views / recommended_place_views should be an ordered pair of views where the relevant objects are BOTH clearly visible and likely to triangulate consistently; if only one view is clear, give one view and say so in calibration_notes. Do not copy views from another robot — this profile is measured on this target only.
+"""
+
 
 REAL_ALIGN_SUFFIX = """
 
@@ -430,6 +439,13 @@ def format_abstract_principles(
     return "\n".join(lines)
 
 
+def format_embodiment_profile(profile: Optional[Mapping[str, Any]]) -> str:
+    """Render target-specific onboarding/calibration memory (never transferred)."""
+    if not isinstance(profile, Mapping) or not profile:
+        return ""
+    return json.dumps(dict(profile), ensure_ascii=False, indent=2)
+
+
 def format_outcome_ledger(entries: Optional[Sequence[dict[str, Any]]]) -> str:
     """Render recent robot-observable outcomes for LLM-owned convergence decisions."""
     lines: list[str] = []
@@ -483,12 +499,21 @@ def build_real_plan_messages(
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
     abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
+    embodiment_profile: Optional[Mapping[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
     messages.extend(_normalize_history(history))
     sections: list[str] = []
+    profile_text = format_embodiment_profile(embodiment_profile)
+    if profile_text:
+        sections.append(
+            "TARGET-SPECIFIC ONBOARDING/CALIBRATION (measured on THIS arm/gripper "
+            "and its current camera geometry; NOT transferred from another robot. "
+            "Use it as a target prior and re-check the current images as objects move):\n"
+            + profile_text
+        )
     abstract_text = format_abstract_principles(abstract_principles)
     if abstract_text:
         sections.append(
@@ -807,6 +832,7 @@ def build_real_reflect_messages(
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
     abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
+    embodiment_profile: Optional[Mapping[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -817,6 +843,13 @@ def build_real_reflect_messages(
     lines = ["ROUND REVIEW — real observations from the round that just ended:"]
     if summary:
         lines.append(summary)
+    profile_text = format_embodiment_profile(embodiment_profile)
+    if profile_text:
+        lines.append(
+            "TARGET-SPECIFIC ONBOARDING/CALIBRATION (this target only; update your "
+            "behavior if observations contradict it):"
+        )
+        lines.append(profile_text)
     if external_note:
         lines.append(
             "EXTERNAL COMPLETION CHECK (binary retry signal only; no simulator state or object "
@@ -896,6 +929,40 @@ def build_real_reflect_messages(
     return messages
 
 
+def build_real_onboarding_messages(
+    instruction: str,
+    *,
+    observation: RobotObservation,
+    workspace_min: np.ndarray,
+    workspace_max: np.ndarray,
+    embodiment_name: str = "",
+) -> list[dict[str, Any]]:
+    """Build the target-specific pre-action onboarding/calibration request."""
+    obs = _with_workspace(observation, workspace_min, workspace_max)
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_ONBOARDING_SUFFIX,
+        }
+    ]
+    lines = [
+        "PRE-ACTION ONBOARDING / CALIBRATION — inspect this target's current views and state.",
+        f"Embodiment: {embodiment_name or 'current robot'}",
+        f"Instruction: {instruction}",
+    ]
+    messages.append(
+        {
+            "role": "user",
+            "content": _user_parts(
+                obs,
+                leading_text="The attached images are THIS target's current camera views.",
+                trailing_text="\n".join(lines),
+            ),
+        }
+    )
+    return messages
+
+
 def _with_workspace(
     observation: RobotObservation,
     workspace_min: np.ndarray,
@@ -924,4 +991,5 @@ __all__ = [
     "build_real_verify_messages",
     "build_real_align_messages",
     "build_real_reflect_messages",
+    "build_real_onboarding_messages",
 ]

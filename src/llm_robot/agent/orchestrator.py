@@ -161,6 +161,7 @@ class DemoController:
         self.transfer_source = ""
         self.common_skills: list[dict[str, Any]] = []
         self.abstract_principles: list[dict[str, Any]] = []
+        self.embodiment_profile: dict[str, Any] = {}
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -282,6 +283,50 @@ class DemoController:
         limit = int(self.max_history_messages)
         if len(self.conversation) > limit:
             self.conversation = self.conversation[-limit:]
+
+    def onboard_embodiment(self, instruction: str = "") -> dict[str, Any]:
+        """Run a pre-action target-specific visual calibration (no motion).
+
+        This profile is measured on THIS arm/gripper/camera set and is never
+        exported or transferred from another robot.  It is used as a target
+        prior by planning/reflection; the LLM remains free to override it.
+        """
+        if not self.real_mode_active:
+            return {}
+        try:
+            obs = self.sim.observe(capture_images=True)
+            robot_obs = self._robot_observation(obs, capture_images=False)
+            embodiment_name = (
+                f"{getattr(self.sim, 'manipulator', '')}"
+                f"+{getattr(self.sim, 'gripper', '')}"
+            )
+            profile = self.planner.onboard_real(
+                str(instruction or self._instruction or ""),
+                observation=robot_obs,
+                workspace_min=self.sim.workspace_min,
+                workspace_max=self.sim.workspace_max,
+                embodiment_name=embodiment_name,
+            )
+            if isinstance(profile, dict) and profile:
+                self.embodiment_profile = dict(profile)
+                self.runner.log(
+                    "onboard",
+                    "目标校准: "
+                    f"pick视图={profile.get('recommended_pick_views', [])} "
+                    f"place视图={profile.get('recommended_place_views', [])} "
+                    f"风险={profile.get('risks', [])}",
+                )
+            return dict(self.embodiment_profile)
+        except Exception as exc:
+            try:
+                self.runner.log(
+                    "warn",
+                    f"目标 onboarding/校准失败（继续用当前图像规划）: "
+                    f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:
+                pass
+            return {}
 
     def start(self, instruction: str) -> DemoRun:
         self._instruction = str(instruction)
@@ -479,6 +524,7 @@ class DemoController:
             outcome_ledger=outcome_ledger,
             common_skills=list(self.common_skills),
             abstract_principles=list(self.abstract_principles),
+            embodiment_profile=dict(self.embodiment_profile) if self.embodiment_profile else None,
         )
 
     def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1257,6 +1303,7 @@ class DemoController:
                 outcome_ledger=self._outcome_ledger(),
                 common_skills=list(self.common_skills),
                 abstract_principles=list(self.abstract_principles),
+                embodiment_profile=dict(self.embodiment_profile) if self.embodiment_profile else None,
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
@@ -1306,6 +1353,7 @@ class DemoController:
                     "playbook": dict(playbook) if playbook else {},
                     "common_skills": copy.deepcopy(self.common_skills),
                     "abstract_principles": copy.deepcopy(self.abstract_principles),
+                    "embodiment_profile": copy.deepcopy(self.embodiment_profile),
                     "external_completion_check": bool(forced_failure),
                     "reflection": reflection,
                 }
@@ -1955,6 +2003,7 @@ class DemoController:
                 "playbook",
                 "common_skills",
                 "abstract_principles",
+                "embodiment_profile",
                 "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
@@ -1970,6 +2019,7 @@ class DemoController:
         self.playbook = {}
         self.common_skills = []
         self.abstract_principles = []
+        self.embodiment_profile = {}
         self.transfer_source = ""
         self.round_history = []
         self._round_active = False

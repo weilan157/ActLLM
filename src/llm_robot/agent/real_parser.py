@@ -866,6 +866,45 @@ def parse_real_motion_response(
     )
 
 
+def parse_real_onboarding_response(raw: str) -> dict[str, Any]:
+    """Parse the pre-action target-specific onboarding/calibration JSON."""
+    payload = _extract_json_object(raw)
+    if not isinstance(payload, Mapping):
+        raise ValueError("onboarding response is not a JSON object")
+    views_raw = payload.get("views")
+    views: dict[str, dict[str, str]] = {}
+    if isinstance(views_raw, Mapping):
+        for name, item in views_raw.items():
+            if isinstance(item, Mapping):
+                views[str(name)] = {
+                    str(k): str(v)[:300] for k, v in item.items()
+                }
+    def _names(key: str) -> list[str]:
+        raw_list = payload.get(key)
+        if not isinstance(raw_list, (list, tuple)):
+            return []
+        return [str(v).strip() for v in raw_list if str(v).strip()][:4]
+
+    risks_raw = payload.get("risks")
+    risks = (
+        [str(v)[:300] for v in risks_raw if str(v).strip()][:6]
+        if isinstance(risks_raw, (list, tuple))
+        else []
+    )
+    profile = {
+        "robot_summary": str(payload.get("robot_summary", "") or "")[:500],
+        "gripper_summary": str(payload.get("gripper_summary", "") or "")[:500],
+        "views": views,
+        "recommended_pick_views": _names("recommended_pick_views"),
+        "recommended_place_views": _names("recommended_place_views"),
+        "risks": risks,
+        "calibration_notes": str(payload.get("calibration_notes", "") or "")[:800],
+    }
+    if not (profile["calibration_notes"] or profile["views"] or profile["robot_summary"]):
+        raise ValueError("onboarding response has no usable calibration content")
+    return profile
+
+
 __all__ = [
     "validate_real_steps",
     "parse_real_plan_response",
@@ -874,5 +913,6 @@ __all__ = [
     "parse_real_align_response",
     "parse_real_motion_response",
     "parse_real_reflection_response",
+    "parse_real_onboarding_response",
     "MAX_ALIGN_CORRECTION_M",
 ]

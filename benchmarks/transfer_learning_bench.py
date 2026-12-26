@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 import traceback
@@ -351,7 +352,7 @@ def run_round(
                 [
                     e
                     for e in events
-                    if e.get("kind") in {"align", "warn", "error", "replan", "learn", "plan", "done"}
+                    if e.get("kind") in {"align", "warn", "error", "replan", "learn", "plan", "done", "onboard"}
                 ]
             ),
             "event_counters": _event_counters(events),
@@ -361,6 +362,9 @@ def run_round(
             ),
             "abstract_principles": _jsonable(
                 list(getattr(controller, "abstract_principles", []) or [])
+            ),
+            "embodiment_profile": _jsonable(
+                dict(getattr(controller, "embodiment_profile", {}) or {})
             ),
             "skill_refinements": _jsonable(
                 list(getattr(controller, "skill_refinements", []) or [])
@@ -582,6 +586,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--max-replans", type=int, default=3)
     parser.add_argument("--max-ticks", type=int, default=6000)
     parser.add_argument(
+        "--max-align-corrections",
+        type=int,
+        default=None,
+        help="loop-breaker budget per place (sets LLM_ROBOT_MAX_ALIGN_CORRECTIONS before controller creation)",
+    )
+    parser.add_argument(
+        "--max-align-raises",
+        type=int,
+        default=None,
+        help="loop-breaker raise budget per place (sets LLM_ROBOT_MAX_ALIGN_RAISES)",
+    )
+    parser.add_argument(
+        "--no-onboarding",
+        dest="onboarding",
+        action="store_false",
+        default=True,
+        help="skip the target-specific pre-action VLM onboarding/calibration profile",
+    )
+    parser.add_argument(
         "--no-external-failure-signal",
         dest="external_failure_signal",
         action="store_false",
@@ -591,6 +614,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--tag", default="")
     parser.add_argument("--out-dir", default=str(ROOT / "artifacts" / "learning_transfer"))
     args = parser.parse_args(argv)
+    if args.max_align_corrections is not None:
+        os.environ["LLM_ROBOT_MAX_ALIGN_CORRECTIONS"] = str(max(0, args.max_align_corrections))
+    if args.max_align_raises is not None:
+        os.environ["LLM_ROBOT_MAX_ALIGN_RAISES"] = str(max(0, args.max_align_raises))
 
     settings = Settings.load()
     if not settings.llm.configured:
@@ -618,6 +645,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             "camera_size": int(args.camera_size),
             "max_replans": int(args.max_replans),
             "external_failure_signal": bool(args.external_failure_signal),
+            "onboarding": bool(args.onboarding),
+            "max_align_corrections": args.max_align_corrections,
+            "max_align_raises": args.max_align_raises,
             "stack_xy_tolerance_mm": STACK_XY_TOL_MM,
             "stack_z_tolerance_mm": STACK_Z_TOL_MM,
             "note": "LLM receives only real observations, its semantic memory, playbook and outcome ledger; evaluation metrics are never sent to it.",
@@ -656,11 +686,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 seed=args.seed,
                 max_replans=args.max_replans,
             )
+            source_onboarding = (
+                controller.onboard_embodiment(args.instruction)
+                if args.onboarding
+                else {}
+            )
             rounds: list[dict[str, Any]] = []
             state["source"] = {
                 "env": args.source_env,
                 "manipulator": args.source_manipulator,
                 "gripper": args.source_gripper,
+                "onboarding": _jsonable(source_onboarding),
                 "rounds": rounds,
                 "note": "fresh controller; between rounds reset(keep_memory=True) so the LLM keeps learned memory",
             }
@@ -743,6 +779,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                         source=f"{args.source_env}/{args.source_manipulator}+{args.source_gripper}",
                     )
                     print(f"  imported memory: {imported}", flush=True)
+                if args.onboarding:
+                    onboarding = controller.onboard_embodiment(args.instruction)
+                    state.setdefault("onboarding", {}).setdefault(target_key, {})[
+                        condition
+                    ] = _jsonable(onboarding)
+                    print(
+                        f"  onboarding: pick_views={onboarding.get('recommended_pick_views')} "
+                        f"place_views={onboarding.get('recommended_place_views')} "
+                        f"risks={onboarding.get('risks')}",
+                        flush=True,
+                    )
                 rounds_out: list[dict[str, Any]] = []
                 state["targets"][target_key][condition] = rounds_out
                 for r in range(1, int(args.rounds) + 1):

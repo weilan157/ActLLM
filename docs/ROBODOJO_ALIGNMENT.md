@@ -1,4 +1,4 @@
-# RoboDojo / XR Harness 测试基准：严格对齐与完成情况审计
+﻿# RoboDojo / XR Harness 测试基准：严格对齐与完成情况审计
 
 **对标对象**：[XR Harness 页面](https://x2robot.com/en/pages/xr-harness) 上的
 **RoboDojo benchmark 表**（截图，2026-12-24 取自该页），以及其 42 个任务的
@@ -184,10 +184,10 @@ SR/Score 分母；聚合按 **task → dimension → overall** 宏平均，并�
 这意味着：**只要拿到真实 RoboDojo 逐 episode 结果，我们就可以不造假地计算上表中的口径**。
 
 **全量验证（2026-12-25 拉取最新 runtime/安全/运动策略模块与任务级重试后）**：`tests` 全量收集
-**413 项**；带覆盖率运行 **412 passed, 1 failed, 40 warnings in 541.43s**（1 个 OpenGL 清理 flake，单独重跑通过；
+**413 项**；带覆盖率运行 **411 passed, 2 failed, 40 warnings in 502.15s**（2 个 OpenGL 清理 flake，单独重跑通过；
 `llm_robot.benchmarks.robodojo` 行覆盖 91%，
-全仓 80.30%，13063 statements）；20 项 RoboDojo 测试全部通过，此前回归无失败。日志：
-`artifacts/logs/pytest-abstract-final.log`（最新）、
+全仓 79.80%，13136 statements）；20 项 RoboDojo 测试全部通过，此前回归无失败。日志：
+`artifacts/logs/pytest-onboarding-final.log`（最新）、
 `artifacts/logs/pytest-video-compression.log`、
 `artifacts/logs/pytest-robodojo-alignment.log`（RoboDojo 单独加入时）。
 

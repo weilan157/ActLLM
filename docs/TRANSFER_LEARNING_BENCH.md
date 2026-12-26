@@ -1,4 +1,4 @@
-﻿# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
+# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
 
 目标：把 `stack` 上 `franka+robotiq` 多轮学到的 **LLM 语义记忆** 迁移到其他机械臂/夹爪，并用
 逐轮指标回答：学到的经验到底让 **整体速度更快**、**精度更高**、还是 **轨迹更合理**；迁移是否成立。
@@ -313,18 +313,109 @@ stack 要 hover 足够高、fresh 目标中心、确认支撑才释放；miss/sl
 4. **先让目标 scratch 成功**（更多轮/校准/低层技能），再比较 transfer 的样本效率与精度；
    3 轮 1 seed 只是 pilot。当前结果支持“抽象公共知识提供先验，但不足以替代目标专属适应”。
 
+## 5.5 执行四条建议：目标 onboarding 校准 + 规划拒绝回灌 + 修正断路器 + 5 轮 adaptation（2026-12-26）
+
+### 5.5.1 实现了什么
+
+1. **目标专属 onboarding / 校准（`onboard_embodiment`）**：每个 controller 在任何动作之前做一次
+   纯视觉校准调用（不移动、不输出可执行步骤）；LLM 看当前图像 + 本体状态，返回目标专属
+   `embodiment_profile`：每个相机里红/蓝块是否 clear/partial/absent、推荐的 pick/place 视角对、
+   目标风险（遮挡/像素小/wrist 没看到方块）和校准备注。此 profile **只属于该目标，不导出、
+   不跨机器人迁移**；规划/反思 prompt 以 `TARGET-SPECIFIC ONBOARDING/CALIBRATION` 注入，作为
+   target prior。`--no-onboarding` 可关。
+2. **规划校验拒绝回灌**：`plan_real` 的确定性校验修复循环从 2 次尝试增到 **3 次**；把
+   `two-view pixels disagree` 等具体错误回给 LLM，并明确要求“不要重复被拒的相机对/像素；
+   换一组两视角都清楚看到物体的相机或单视角兜底；不要猜桌面/背景像素”。原实现只有 1 次修复
+   机会，fr3 曾两轮直接死在规划阶段。
+3. **对齐修正断路器**：新增基准参数 `--max-align-corrections` / `--max-align-raises`，在
+   controller 创建前写入 `LLM_ROBOT_MAX_ALIGN_CORRECTIONS/RAISES`；本轮两边都设为 **1/1**，
+   与 `ReleaseInterlock` 的每 place 预算联动：一次修正后仍不对齐就不能无限链式 nudge，LLM 只能
+   改走 raise/abort/replan。这是确定性安全预算，不替 LLM 选配方，防止“连续小修正→滑脱”。
+4. **更多目标 adaptation 轮次**：目标每条件从 3 轮增到 **5 轮**，先看目标 scratch 能否学会，
+   再比较 transfer 的首次成功轮次、成功率、精度与样本效率。
+
+pilot6 命令：`--source-rounds 3 --rounds 5 --targets ur10:robotiq franka_fr3:robotiq --memory-scope abstract --max-align-corrections 1 --max-align-raises 1 --tag transfer_pilot6_onboarding_breaker`。
+
+### 5.5.2 目标 onboarding 发现了什么（这个目标的真实约束）
+
+- **UR10**：`pick_views=['front'], place_views=['front']`；overhead 被机械臂遮挡、wrist 当前看不到
+  红/蓝块、front 里方块只有 ~10px，单视角像素误差会放大到数厘米。另一轮 onboarding 补充：
+  wrist 要等臂靠近后才可用、overhead 在某些姿态才可用。这正是之前“照搬 wrist+front / overhead”
+  会规划失败/点空的原因。
+- **fr3**：`pick_views=['front','wrist'], place_views=['front','wrist']`；overhead 被臂遮挡；
+  wrist 当前看不到红块、可能裁掉蓝块；front 方块同样只有 ~10px。
+- **源 franka+robotiq** 也有自己的 onboarding profile（不迁移）。onboarding 只提供当前目标先验，
+  不改变源抽象/公共技能的迁移范围。
+
+### 5.5.3 重测结果：目标第一次成功，transfer 持平但更省动作
+
+`artifacts/learning_transfer/transfer_pilot6_onboarding_breaker/`（`onboarding + repair×3 +
+max corrections/raises=1/1 + abstract + 5 target rounds`）。
+
+**源任务（onboarding + 断路器 + abstract，3 轮）**：
+
+| 源轮 | 成功 | steps | replans | 对齐修正 | sim(s) | XY(mm) | Z(mm) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **1/1** | 4 | 1 | 2 | 12.10 | 3.83 | −0.27 |
+| 2 | **1/1** | 2 | 0 | 1 | 10.70 | 2.23 | −0.24 |
+| 3 | **1/1** | 2 | 0 | 1 | 10.60 | 6.98 | −0.32 |
+
+源 **3/3 成功**，第 2 轮即 2 steps/0 replans/1 correction/10.7s/XY 2.2mm；onboarding 与断路器
+没有破坏源学习。
+
+**目标重测（每条件 5 轮）**：
+
+| 目标 | 条件 | n | 成功 | 首次成功轮 | 平均steps | 平均replans | 对齐修正 | sim(s) | 平均XY(mm) | TCP路径(m) | 多余横移(m) | 反转 | RMS jerk | 滑脱 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ur10:robotiq | scratch | 5 | **1/5** | **4** | 4.80 | 1.40 | 1.20 | 15.54 | 42.54 | 1.28 | 0.41 | 14.4 | 15.02 | 3.2 |
+| ur10:robotiq | transfer | 5 | **1/5** | **4** | **3.60** | **0.80** | **0.40** | **13.35** | 58.81 | **1.14** | **0.30** | 14.2 | 16.08 | **2.4** |
+| franka_fr3:robotiq | scratch | 5 | 0/5 | – | 7.00 | 2.40 | 0.00 | 19.80 | 226.36 | 5.92 | 3.79 | 16.4 | 70.74 | 4.0 |
+| franka_fr3:robotiq | transfer | 5 | 0/5 | – | 4.20 | 2.60 | 0.40 | 19.47 | 529.59 | 7.93 | 5.16 | 19.2 | 98.26 | 4.4 |
+
+逐轮 UR10：
+
+- scratch：r1 XY 50.1（VLM 假阳性→外部信号 revise）、r2 100.0、r3 29.2、**r4 成功
+  3.29mm（6 steps/2 replans/2 corrections/20.95s）**、r5 30.0。
+- transfer：r1 XY 50.3（假阳性→revise）、r2 91.0、r3 93.0、**r4 成功 5.91mm
+  （6 steps/2 replans/0 corrections/19.75s）**、r5 53.8（假阳性→revise）。
+- **首次成功轮都是第 4 轮**：transfer 没有提前样本效率；但 transfer 在成功轮**少 2 次对齐修正、
+  sim 略快 1.2s**；跨 5 轮均值 transfer 的动作/重规划/修正/仿真时间/路径/多余横移/滑脱都更低
+  （steps 3.6 vs 4.8、sim 13.35 vs 15.54s、路径 1.14 vs 1.28m、滑脱 2.4 vs 3.2），
+  但平均 XY 较差（58.8 vs 42.5mm，被 r2/r3/r5 拉高），成功率与首次成功轮持平。
+- **fr3 仍 0/5**：scratch 均值 XY 226mm、transfer 530mm；transfer 在第一轮把方块碰飞
+  （XY 1500mm），之后 135–495mm；transfer 的路径/横移/jerk 更差。onboarding 指出了 front 像素只有
+  ~10px、wrist 初始看不到红块、overhead 遮挡，但这已经是目标本身的感知/抓取难点。
+- **VLM 假阳性仍存在**：UR10 scratch r1、transfer r1/r5 都是 VLM 报成功但几何失败，外部二元信号
+  都成功触发了 `revise`；fr3 本轮没有假阳性。5 轮里没有出现无止境 nudge：每 place 的修正/抬升
+  预算受断路器限制（round 内 corrections 可>1 是多个 replan place 各一次）。
+
+### 5.5.4 四条建议的效果判断
+
+| 建议 | 结果 |
+|---|---|
+| 目标 onboarding / 校准 | **有效**：UR10 onboarding 直接指出“overhead 被遮挡、wrist 当前看不到红/蓝块、front 只有 ~10px”；这是之前盲目套 wrist+front 的根因。onboarding 后 UR10 首次成功（第4轮），fr3 也从之前必死变成 5 轮都能执行/更接近（但没成功）。 |
+| 规划校验拒绝回灌（3 次尝试） | 本轮 **0 个规划错误**（pilot5 fr3 有 1 个 55px 规划失败）；回灌减少了整轮浪费，但无法弥补像素本身点错。 |
+| 对齐修正断路器（1 correction / 1 raise） | 本轮 UR10 没有出现 pilot5 那种一轮 5 次连续 nudge 的失控；成功轮 transfer 0 修正；源 3/3 未受影响。 |
+| 更多 adaptation 轮次（5） | **必要**：UR10 直到第 4 轮才首次成功；3 轮不够。transfer 与 scratch 首次成功同轮，但 transfer 平均动作更少；fr3 5 轮仍 0 成功，说明该目标需要更长/更基础的校准。 |
+
+**本轮结论**：四条建议让**目标第一次真正学会成功**（UR10 第4轮，scratch 与 transfer 各 1/5），
+但 **transfer 尚未表现出样本效率或成功率的优势**；它表现为“动作更省、轨迹略好、精度均值更差”
+的局部信号。fr3 仍卡在目标感知/抓取本身。下一步应把 transfer 的正确定位从“零样本成功”改为
+“目标 adaptation 的先验/正则”，并继续做目标校准和低层抓取改进。
+
 ## 6. 局限与下一步
 
-- pilot1–4 每格 2 轮、pilot5 每格 3 轮，1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
+- pilot1–4 每格 2 轮、pilot5 每格 3 轮、pilot6 每格 5 轮，1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
 - 源 `stack` 成功判据是“红块在蓝块上”几何条件；与 env 自带 `sim_task_success` 并存但分开记录。
 - VLM 最终校验对 UR10 在 pilot1 4/4 假阳性、pilot3 scratch 仍 2/2 假阳性；仅加严“上层方块必须
   居中落在下层顶面”的 verify prompt 不足，必须用独立几何指标做外部分级验收（本轮已用）。
   `--external-failure-signal` 能把假成功转成失败反思（pilot4：playbook 从 speed_optimize 改 revise，
   下一轮 VLM 不再假阳性），但真实机器人需要独立视觉/夹爪/人类验收，不能把 `verified_success` 当成功。
-- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3** 且第 2 轮即 2 steps/10.85s；
-  abstract_principles 让 UR10 transfer 从规划失败变为 3/3 可执行、平均 XY 132.3→88.0mm，但
-  UR10/fr3 仍 0/3 成功。公共知识是必要条件，不是零样本充分条件；目标感知/夹爪校准、修正
-  断路器和更多 adaptation 轮次（3 轮不够）缺一不可。
+- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3**；abstract_principles 让
+  UR10 transfer 从规划失败变为可执行、XY 132.3→88.0mm；pilot6 加 onboarding/断路器/5 轮后，
+  UR10 **scratch 与 transfer 都在第 4 轮首次成功（各 1/5）**，transfer 动作更省但首次成功轮次
+  未提前、平均 XY 更差；fr3 仍 0/5。公共知识是必要条件，不是零样本充分条件；目标感知/夹爪
+  校准与更多 adaptation 仍是主瓶颈。
 - `ability` 多指手和 `umi` 1-DOF 的夹持物理不同；`ability` 0/2 且 transfer 更差；`umi` scratch
   0/2（路径 23m、反转57）且 transfer 两次 GLError 无效，不作为迁移结论。
 
@@ -335,9 +426,10 @@ stack 要 hover 足够高、fresh 目标中心、确认支撑才释放；miss/sl
 - `tests/test_retry_runner.py` 6 项含语义记忆 `export_memory()/import_memory()`（playbook/
   common_skills/abstract_principles/rules/lessons，不含坐标/target/conversation/outcome）与
   common_skills/abstract_principles 解析。
-- 全量收集 **413 项**：**412 passed / 1 failed**（已知 OpenGL 清理 flake；单独重跑 1 passed，
-  28.08s），覆盖率 **80.30%**（13063 statements）；日志 `artifacts/logs/pytest-abstract-final.log`。
-- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles}/SUMMARY.md`
+- 全量收集 **413 项**：**411 passed / 2 failed**（均为已知 OpenGL 清理 flake；分别单独重跑
+  1 passed，29.12s / 32.45s），覆盖率 **79.80%**（13136 statements）；日志
+  `artifacts/logs/pytest-onboarding-final.log`。
+- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles,transfer_pilot6_onboarding_breaker}/SUMMARY.md`
   及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设
   `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test`（仅测试/实验用途）。

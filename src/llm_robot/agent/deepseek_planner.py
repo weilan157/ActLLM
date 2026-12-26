@@ -25,6 +25,7 @@ from .real_parser import (
     parse_real_align_response,
     parse_real_feedback_response,
     parse_real_motion_response,
+    parse_real_onboarding_response,
     parse_real_plan_response,
     parse_real_reflection_response,
     parse_real_verify_response,
@@ -33,6 +34,7 @@ from .real_prompts import (
     build_real_align_messages,
     build_real_feedback_messages,
     build_real_motion_messages,
+    build_real_onboarding_messages,
     build_real_plan_messages,
     build_real_reflect_messages,
     build_real_verify_messages,
@@ -179,6 +181,7 @@ class DexSuitePlanner:
         outcome_ledger: Optional[list[dict[str, Any]]] = None,
         common_skills: Optional[list[dict[str, Any]]] = None,
         abstract_principles: Optional[list[dict[str, Any]]] = None,
+        embodiment_profile: Optional[dict[str, Any]] = None,
     ) -> DemoPlan:
         """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
         if not self._deepseek_ready:
@@ -201,12 +204,13 @@ class DexSuitePlanner:
                 outcome_ledger=outcome_ledger,
                 common_skills=common_skills,
                 abstract_principles=abstract_principles,
+                embodiment_profile=embodiment_profile,
             )
             # Deterministic validation can reject a grounded plan (e.g. a
             # single-view move, a pixel outside the workspace or a two-view
             # correspondence that disagrees).  Give the model the validator
             # error once and let it repair its own JSON before failing.
-            for attempt in range(2):
+            for attempt in range(3):
                 raw, latency_ms = self._stage.complete_json(client, messages, started=started)
                 try:
                     plan = parse_real_plan_response(
@@ -224,7 +228,7 @@ class DexSuitePlanner:
                     plan.thinking = bool(settings.thinking)
                     return plan
                 except Exception as exc:
-                    if attempt >= 1:
+                    if attempt >= 2:
                         raise
                     repair = (
                         "The previous JSON plan failed deterministic validation: "
@@ -232,7 +236,12 @@ class DexSuitePlanner:
                         "Correct the plan and return ONLY the JSON object. "
                         "A move to a visible point needs camera+pixel AND camera2+pixel2 "
                         "for the same 3D point; a push needs goal_camera+goal_pixel; "
-                        "all targets must stay inside the workspace. Do not repeat the rejected fields."
+                        "all targets must stay inside the workspace. Do not repeat the rejected "
+                        "fields or the rejected camera pair: re-read the CURRENT images, choose a "
+                        "different view pair where both views clearly show the same object (use the "
+                        "target onboarding's recommended views when they exist), or fall back to a "
+                        "single view only when the object is genuinely visible in one view. Never "
+                        "guess a second pixel on the table/background."
                     )
                     messages = messages + [
                         {"role": "assistant", "content": raw},
@@ -242,6 +251,39 @@ class DexSuitePlanner:
             raise RuntimeError(
                 f"real-robot vision planning failed: {type(exc).__name__}: {exc}"
             ) from exc
+        finally:
+            client.close()
+
+    def onboard_real(
+        self,
+        instruction: str,
+        *,
+        observation: RobotObservation,
+        workspace_min: np.ndarray,
+        workspace_max: np.ndarray,
+        embodiment_name: str = "",
+    ) -> dict[str, Any]:
+        """Ask the model for target-specific pre-action visual calibration."""
+        if not self._deepseek_ready:
+            return {}
+        settings = self._robot_llm_settings()
+        client = self._stage.client(settings)
+        started = time.perf_counter()
+        try:
+            messages = build_real_onboarding_messages(
+                instruction,
+                observation=observation,
+                workspace_min=workspace_min,
+                workspace_max=workspace_max,
+                embodiment_name=embodiment_name,
+            )
+            raw, latency_ms = self._stage.complete_json(
+                client, messages, started=started
+            )
+            profile = parse_real_onboarding_response(raw)
+            profile["latency_ms"] = round(float(latency_ms), 1)
+            profile["model"] = str(settings.model)
+            return profile
         finally:
             client.close()
 
@@ -559,6 +601,7 @@ class DexSuitePlanner:
         outcome_ledger: Optional[list[dict[str, Any]]] = None,
         common_skills: Optional[list[dict[str, Any]]] = None,
         abstract_principles: Optional[list[dict[str, Any]]] = None,
+        embodiment_profile: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
@@ -582,6 +625,7 @@ class DexSuitePlanner:
                 outcome_ledger=outcome_ledger,
                 common_skills=common_skills,
                 abstract_principles=abstract_principles,
+                embodiment_profile=embodiment_profile,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             reflection = parse_real_reflection_response(
