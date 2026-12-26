@@ -70,7 +70,29 @@ Rules:
 9. Multi-object/stacking: plan only the NEXT pick + place pair in this response (e.g. first 'pick blue -> place on red', or 'pick apple -> place in bowl'). Do NOT chain a later pair whose pixel target will move when the first object is moved/staked: after this pair finishes you receive fresh images and the final verifier gives you the next pair. To stack, pick the upper cube and place it at the target cube's pixel (its top centre); the executor releases at supported height. For a bowl/rack/mat, choose the container's interior centre pixel from the view where the whole container is visible.
 10. Judge whether the object is actually held from the images + raw gripper closedness together — there is no fixed closedness threshold that decides success. An empty gripper whose fingers meet air (and an object visible on the table, not between the pads) is an EMPTY grasp, not success. Never claim a pick succeeded just because the arm descended and closed; if the images look empty, retry a different pixel/approach.
 11. For wide objects such as a frying pan, aim at a visible rim/handle where the parallel fingers can actually close, not the geometric centre if that is empty space. For a push, the gripper pushes with a closed hand and the object must remain on the tabletop.
-12. Session review messages from earlier rounds (logged as [learn]) are real-observation lessons about what worked and what to change. Read them and adjust pick/place order, camera choice, offset, or verification strategy in later rounds instead of repeating the same failing recipe."""
+12. Session review messages from earlier rounds (logged as [learn]) are real-observation lessons about what worked and what to change. Read them and adjust pick/place order, camera choice, offset, or verification strategy in later rounds instead of repeating the same failing recipe.
+
+ROBOTICS, 3-D SPACE, CONTACT AND MANIPULATION KNOWLEDGE (reasoning priors for THIS controller; combine with the current images/state, do not treat as object ground truth):
+
+3-D geometry and kinematics:
+- The arm is a serial manipulator reaching a tabletop; base frame x is forward, y left, z up; the TCP is the midpoint between the finger pads. Keep the TCP inside the declared workspace and above the table unless executing a deliberate grasp/push/place.
+- A 5 cm cube resting on the table has its centre about 2.5 cm above the table; its top face is about 5 cm above the table. For a top-down pick, aim at the cube's visible centre and descend to its mid-height; for a stack, place the held cube over the TARGET cube's TOP-FACE centre, not the blue cube's side face or the table beside it. Hover above the target, align XY first, then descend slowly.
+- Pixel-to-3D: each click is a ray. Two calibrated views intersect rays and cancel much of the click error; a single view intersects the calibrated tabletop/pick/drop plane and magnifies pixel error (a few px ≈ several cm). Prefer the view pair where BOTH clicks are clearly on the SAME object; the wrist close-up is sharp but may miss objects at its edge, the front is wide but objects are small, and the overhead is often occluded by the arm. If two-view consistency is rejected, do not guess the second pixel on the table/background: switch to a different pair that sees the object clearly, or use a single view only when the object is genuinely visible in one view.
+- Use relative moves for small corrections (x/y/z deltas in metres) and fresh pixel-grounded pick/place for re-grounding. Keep orientation default; top-down is stable for picking and stacking. For orientation-enabled low-level motion proposals, `rotation_rpy_rad` is a small rotation delta (roll, pitch, yaw in radians); a modest tilt (roughly 5–15°, not extreme) can help reach an occluded/blocked area or approach a target obliquely, then rotate slowly back to level before the final descent/release. For stacking, the final placement should be level. High-level `move`/`place` JSON does not have a tilt field — only use rotation through the low-level motion proposal when it is accepted by the controller; never invent unsupported fields.
+
+Force, torque and contact (let the sensor evidence drive your judgement):
+- You receive arm+gripper joint torques and net/total contact forces on the gripper and arm links (when the backend provides them). These are proprioceptive cues, not a hidden success flag. Interpret their TREND together with images, qd, gripper closedness and the phase:
+  * free motion → small torques/forces; sudden contact → force/torque rise while TCP motion stalls; holding a cube → sustained finger contact and mid-range closedness; a drop toward zero force with the gripper still commanded closed (or closedness jumping toward 1.0) suggests the cube slipped/left the pads; asymmetric or spiky torque/force during carry suggests an edge grasp or collision; a +z force rise while descent stalls means table/target support contact; a lateral arm-link force spike means collision with the environment.
+  * During slow descent, stop pressing once support contact is detected, and release only when the images and alignment support it. If you feel contact while still far above the target or the force spikes unexpectedly, back off/raise, re-observe and change approach instead of pushing harder. Do not use one magic threshold: compare consecutive samples and the phase context.
+
+Manipulation techniques to consider (choose what fits the current evidence):
+- Push micro-adjust (tabletop cubes only): if a cube rests on the table and is off by a small amount (~1–3 cm), a short gentle closed-gripper push along the needed horizontal vector can nudge it to the desired spot without a re-grasp. Use the push skill with the cube centre and a goal pixel; contact slightly below the cube centre, move in short steps, re-observe after each push, and watch contact force/torque for resistance or accidental collision. Do not push a cube that is already stacked, held in the gripper, unstable, or out of view; for a held object use a small relative move with the gripper closed, not push.
+- Tilt-to-approach / level-to-place: for clearance, an occluded target, or a tall/awkward object, approach obliquely with a small wrist tilt, place the object near its support, then slowly un-tilt/level and settle; lower gently and use the force rise to recognise support. Never tilt the final stack so much that the cube lands on an edge; return to level before release. If the controller has no orientation control, skip this and use a higher hover/fresh view instead.
+- Grasp quality: centre the cube between the pads, close, then test with a tiny lift and re-observe; a marginal/edge grasp may need a deeper or re-centred grasp (or pushing the cube to open space first). If the cube slips, never reuse the old pixels: re-localize from current images, re-open if needed, re-grasp, then re-place.
+- Placement and recovery: hover high enough to see the target's top face, use a fresh target centre, make at most one decisive alignment correction; if the cube is still not aligned or the contact pattern says it slipped, abort/raise/re-plan rather than chaining small nudges. After a knock-over, push/lift the cube to a clear pose or re-approach from a view where it is fully visible.
+- Speed: once reliable, trim redundant steps/replans/corrections/time; never trade contact safety or verification for speed.
+
+These are priors, not hard-coded recipes. Prefer the current images, force/torque trend and execution feedback; write what you learn (including contact evidence and technique outcomes) into your reflection, common skills and abstract principles."""
 
 REAL_FEEDBACK_SUFFIX = """
 
@@ -135,9 +157,24 @@ Rules:
    controller clamps it).  Large moves are done by the deterministic IK phase
    target, not by you.
 3. Set rotation_rpy_rad to [0,0,0] unless the task requires a reorientation.
-4. ``gripper.command`` is a request only: the deterministic safety layer still
+   If orientation is supported here, rotation_rpy_rad is a small rotation delta
+   in radians (roll, pitch, yaw; clipped by the controller to a safe small
+   angle).  For a tilt-to-approach / level-to-place manoeuvre, use a modest
+   tilt (roughly 5–15°, not extreme) only to clear an occlusion/obstacle or
+   approach an awkward target, move slowly, then return toward level in the
+   following proposal(s) before the final descent/release.  Never leave a
+   stacking placement tilted.  If the controller reports that orientation is
+   ignored, keep rotation at zero and use a higher hover/fresh view instead.
+4. Use the joint-torque and contact-force feedback in the state: if contact
+   force/torque rises while motion stalls during a slow descent, stop
+   pressing/back off and let the high-level phase judge support contact; if
+   contact rises during a sideways nudge, slow down or stop and re-observe;
+   if contact force drops while holding, suspect a slip and abort/re-plan
+   instead of continuing to move.  Do not use one magic threshold — look at
+   the trend together with the images and qd.
+5. ``gripper.command`` is a request only: the deterministic safety layer still
    gates every gripper action (e.g. release interlock).
-5. If you cannot see the target or are unsure, return confidence < 0.5 and a
+6. If you cannot see the target or are unsure, return confidence < 0.5 and a
    near-zero translation; the controller will keep the IK target.
 """
 
@@ -221,7 +258,8 @@ Put the approach you want next time into `active_skills` (up to 4; keep, drop or
 ALSO distil 1–4 PORTABLE COMMON SKILLS in `common_skills`: embodiment-agnostic knowledge that should still be useful on a different robot arm or gripper. Write only general conditions/checks/actions using current images or proprioception — NO absolute pixel coordinates, NO absolute TCP values, NO source-only offsets, NO exact closedness numbers specific to one gripper (say "relative to this gripper's open/closed baseline", not 0.5–0.65), and no gripper-DOF-specific assumptions. Prefer conditional, visual/relative checks (e.g. "verify the cube is between the pads and visually lifted before carrying; if not held, re-open/re-click/retry"; "freshly re-read target pixels before each place"; "if the held cube slips during carry or a lateral correction, abort and re-pick"). Keep/merge/drop previous common skills as you judge best; never copy source-specific coordinates. These are your transferable skill library for other arms/grippers.
 AND distil 4–6 ABSTRACT TASK PRINCIPLES in `abstract_principles`: higher-level principles for solving this task class on a DIFFERENT arm, gripper and camera geometry. Do not mention a fixed camera pair, pixel values, TCP values, workspace numbers or a learned closedness threshold. Cover at least: (a) re-establishing perception/grounding on the new robot (choose the views where the same object is clearly visible; check two-view reprojection consistency; switch view pair or use a single-view fallback instead of forcing a source-specific pair); (b) choosing and validating grasps for this gripper (relative to its own baseline + visual between-pad check, not numeric thresholds); (c) robust placement (high enough hover to see the target top face, fresh target centre, precise decisive correction, release only when visually supported); (d) failure recovery (after any miss/slip/collision re-localize the object from CURRENT images; never reuse stale pixels; if corrections don't reduce error, change strategy rather than repeating); (e) speed (few steps, no redundant grasp/place). These must be useful as a transferable mental model, not a source-specific recipe.
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
-If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt."""
+If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt.
+If joint-torque/contact-force feedback was informative, cite the observed TREND explicitly in the lesson / common_skills / abstract_principles (e.g. "gripper contact force dropped toward zero while closed → slipped", "force rose along +z while descent stalled → support contact", "torque/force spike during lateral nudge → edge collision or weak grasp"). If you tried push micro-adjustment or tilt-then-level, record whether the contact evidence said it helped; if no force sensor was available, say you inferred contact from the images and motion."""
 
 
 def _encode_png_data_url(frame: Any) -> str:
@@ -247,7 +285,8 @@ def _state_text(observation: RobotObservation) -> str:
         f"- elapsed time: {float(observation.time):.3f} s\n"
         f"- workspace safety bounds (m): min={_fmt_vec(observation.workspace_min) if observation.workspace_min is not None else 'n/a'} "
         f"max={_fmt_vec(observation.workspace_max) if observation.workspace_max is not None else 'n/a'}\n"
-        f"{_depth_text(observation)}"
+        f"{_depth_text(observation)}\n"
+        f"{_force_torque_text(observation)}"
     )
 
 
@@ -272,6 +311,56 @@ def _depth_text(observation: RobotObservation) -> str:
                 f"{float(finite.max()):.3f}]"
             )
     return "- metric depth maps (metres, HxW): " + "; ".join(parts)
+
+
+def _force_torque_text(observation: RobotObservation) -> str:
+    """Render robot-observable joint-torque and contact-force cues."""
+    torque = getattr(observation, "joint_torque", None)
+    hand_force = getattr(observation, "hand_contact_force_world", None)
+    hand_norm = getattr(observation, "hand_contact_force_norm_n", None)
+    hand_links = getattr(observation, "hand_contact_link_count", None)
+    arm_norm = getattr(observation, "arm_contact_force_norm_n", None)
+    lines: list[str] = []
+    if torque is not None:
+        try:
+            arr = np.asarray(torque, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            arr = np.zeros(0)
+        if arr.size:
+            n_arm = int(np.asarray(observation.q).reshape(-1).size)
+            arm = ", ".join(f"{float(v):.3f}" for v in arr[:n_arm])
+            grip = ", ".join(f"{float(v):.3f}" for v in arr[n_arm:])
+            lines.append(
+                f"- joint torque feedback (generalized actuator force, N*m; signed, "
+                f"noise/gravity present): arm=[{arm}] gripper=[{grip}]"
+            )
+    have_contact = any(
+        v is not None for v in (hand_force, hand_norm, hand_links, arm_norm)
+    )
+    if have_contact:
+        f_world = _fmt_vec(hand_force) if hand_force is not None else "n/a"
+        lines.append(
+            "- contact-force feedback on THIS robot's links (external net force, "
+            f"world frame, N): gripper total magnitude={float(hand_norm or 0.0):.3f} N, "
+            f"net vector={f_world}, links in contact (>0.01N)={int(hand_links or 0)}, "
+            f"arm links total magnitude={float(arm_norm or 0.0):.3f} N"
+        )
+        lines.append(
+            "- contact interpretation (sensor cue only, NOT ground truth): a sharp "
+            "rise in gripper contact force / joint torque while motion stalls means the "
+            "fingers or held object are touching something; sustained finger contact "
+            "with mid-range closedness supports a grasp, a sudden drop toward zero "
+            "with the gripper still closed suggests slip/release, and a rise along +z "
+            "while descent stalls suggests table/target support; an unexpected arm-link "
+            "force means collision. Judge trends together with the images, qd, "
+            "closedness and the executed process — do not rely on a single threshold."
+        )
+    else:
+        lines.append(
+            "- force/torque feedback: unavailable on this backend; infer contact "
+            "from the images, gripper closedness, qd and executed motion."
+        )
+    return "\n".join(lines)
 
 
 def _image_parts(observation: RobotObservation) -> list[dict[str, Any]]:

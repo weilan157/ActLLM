@@ -50,6 +50,16 @@ class DexSuiteObservation:
     # target name -> (x, y, z) world size of the backing rigid body, graspable
     # targets only (used to plan touching/stacking offsets).
     target_sizes: dict[str, list[float]] = field(default_factory=dict)
+    # Proprioceptive/contact sensing exposed to the LLM (never object ground
+    # truth): arm+gripper generalized joint forces (N*m) and the net external
+    # contact force on the gripper hand links (world frame, N).  Contact
+    # fields are sampled lazily in observe() so the 100 Hz control path does
+    # not pay for contact queries every step.
+    joint_torque: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    hand_contact_force_world: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    hand_contact_force_norm_n: float = 0.0
+    hand_contact_link_count: int = 0
+    arm_contact_force_norm_n: float = 0.0
 
     def is_graspable(self, name: str) -> bool:
         return bool(self.target_graspable.get(str(name), False))
@@ -635,6 +645,13 @@ class DexSuiteSim:
         tcp_quat = _vec(grip["tcp_quat"])
         grip_q = _vec(grip["qpos"])
         gripper = self._gripper_closedness(grip_q)
+        arm_torque = _vec(manip.get("qtorque", []))
+        grip_torque = _vec(grip.get("qtorque", []))
+        joint_torque = (
+            np.concatenate([arm_torque, grip_torque])
+            if arm_torque.size or grip_torque.size
+            else np.zeros(0)
+        )
         targets: dict[str, np.ndarray] = {}
         target_colors: dict[str, str] = {}
         for key, value in (state.get("other") or {}).items():
@@ -683,7 +700,43 @@ class DexSuiteSim:
             target_colors=target_colors,
             target_graspable=target_graspable,
             target_sizes=target_sizes,
+            joint_torque=joint_torque,
         )
+
+    def _force_torque_snapshot(self) -> dict[str, Any]:
+        """Read contact-force sensors from the robot's rigid links."""
+        snap: dict[str, Any] = {
+            "hand_contact_force_world": np.zeros(3),
+            "hand_contact_force_norm_n": 0.0,
+            "hand_contact_link_count": 0,
+            "arm_contact_force_norm_n": 0.0,
+        }
+        try:
+            hand = getattr(self.robot, "hand_ent", None)
+            if hand is not None:
+                forces = np.asarray(
+                    hand.get_links_net_contact_force(), dtype=float
+                ).reshape(-1, 3)
+                if forces.size:
+                    norms = np.linalg.norm(forces, axis=1)
+                    snap["hand_contact_force_world"] = forces.sum(axis=0)
+                    snap["hand_contact_force_norm_n"] = float(norms.sum())
+                    snap["hand_contact_link_count"] = int(np.sum(norms > 0.01))
+        except Exception:
+            pass
+        try:
+            arm = getattr(self.robot, "arm_ent", None)
+            if arm is not None:
+                forces = np.asarray(
+                    arm.get_links_net_contact_force(), dtype=float
+                ).reshape(-1, 3)
+                if forces.size:
+                    snap["arm_contact_force_norm_n"] = float(
+                        np.linalg.norm(forces, axis=1).sum()
+                    )
+        except Exception:
+            pass
+        return snap
 
     def observe(
         self, capture_images: bool = False, capture_depth: Optional[bool] = None
@@ -692,7 +745,10 @@ class DexSuiteSim:
             self.capture_images(with_depth=capture_depth)
         elif capture_depth is None and self.depth_enabled and not self.depth_images:
             self.capture_images(with_depth=True)
-        return self._convert(self._raw_obs)
+        obs = self._convert(self._raw_obs)
+        for key, value in self._force_torque_snapshot().items():
+            setattr(obs, key, value)
+        return obs
 
     def qpos(self) -> np.ndarray:
         return self._arm_slice(_vec(self._raw_obs["state"]["manipulator"]["qpos"]))

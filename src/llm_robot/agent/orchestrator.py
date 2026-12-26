@@ -413,6 +413,11 @@ class DemoController:
             workspace_min=workspace_min,
             workspace_max=workspace_max,
             depth_images=depth_images,
+            joint_torque=getattr(obs, "joint_torque", None),
+            hand_contact_force_world=getattr(obs, "hand_contact_force_world", None),
+            hand_contact_force_norm_n=getattr(obs, "hand_contact_force_norm_n", None),
+            hand_contact_link_count=getattr(obs, "hand_contact_link_count", None),
+            arm_contact_force_norm_n=getattr(obs, "arm_contact_force_norm_n", None),
         )
 
     def visual_summary(self) -> dict[str, Any]:

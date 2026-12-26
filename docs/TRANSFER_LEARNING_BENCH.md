@@ -403,6 +403,101 @@ max corrections/raises=1/1 + abstract + 5 target rounds`）。
 的局部信号。fr3 仍卡在目标感知/抓取本身。下一步应把 transfer 的正确定位从“零样本成功”改为
 “目标 adaptation 的先验/正则”，并继续做目标校准和低层抓取改进。
 
+## 5.6 继续优化提示词：机器人/三维空间/操作技巧知识 + 力矩与接触反馈（2026-12-26）
+
+### 5.6.1 新增加的提示词知识
+
+`REAL_ROBOT_SYSTEM_PROMPT` 新增一整节 **ROBOTICS, 3-D SPACE, CONTACT AND MANIPULATION
+KNOWLEDGE**（所有规划/反馈/对齐/校验/反思/运动/onboarding 调用都会看到）：
+
+- **三维几何/运动学**：base 坐标系与 TCP 中点；5cm 方块中心≈桌面+2.5cm、顶面≈桌面+5cm；
+  pick 对准中心/中高，stack 对准目标**顶面中心**；像素是射线，单视角在平面上的像素误差会放大成
+  数厘米；双视角要保证两个像素落在同一个物体；wrist 近但会裁切、front 广但方块小、overhead 常被
+  机械臂遮挡；两视角不一致时换相机对，不要猜背景像素；相对小修正用 `move`；stack 最终要水平。
+- **力矩/接触解读**：明确给出 qtorque（臂+夹爪关节力矩，N·m，带符号/噪声/重力）与
+  gripper 各连杆净接触力世界向量、总接触力大小、接触连杆数、arm 连杆接触力；让 LLM 根据趋势判断：
+  自由运动接近零 → 接触/受阻时力/力矩突升且运动停滞；夹住时持续指端接触+中段 closedness；
+  夹爪仍闭合但接触力骤降/ closedness→1 提示滑脱；下降受阻且 +z 力升 → 桌面/目标支撑；
+  arm 连杆侧向力突升 → 碰撞。强调**不要用单一阈值**，要结合图像、qd、closedness 和执行过程。
+- **操作技巧**：
+  - **Push micro-adjust（推微调）**：桌面方块偏 1–3cm 时，闭合夹爪沿所需水平向量短推，接触点在方块
+    中心略下；分小步推、每步重看图、关注接触力/力矩；已叠好/已夹住/不稳定/看不见的方块不要推；
+    夹住后的微调用闭合相对 `move`，不是 push。
+  - **Tilt-to-approach / level-to-place（倾斜放置再慢慢归正）**：遮挡/净空不足/高物体时可小幅倾斜
+    （约 5–15°）接近，放到目标附近后**慢慢回正/调平**再释放；下降慢、靠接触力上升判支撑；stack
+    最终保持水平，不能斜着落到边缘；若控制器不支持姿态控制则跳过，用更高 hover/新视角代替。
+  - grasp quality（夹住后小抬升重看图，边缘浅抓→重抓/推离障碍）、placement/recovery、速度原则。
+- **低层 motion 的 rotation 真正可执行**：`LlmMotionPolicy` 之前解析 `rotation_rpy_rad` 但忽略它；
+  现在把小幅 RPY 增量（单次 ≤0.35rad）转成目标四元数，调用 `sim.solve_ik(..., orientation=quat)`；
+  姿态 IK 不可行时回退到位置/保持姿态 IK，不会让提案失效。高层 `move/place` JSON 没有 tilt 字段，
+  所以倾斜只能走低层 motion 提案；prompt 明确说不要发明不支持的字段。
+  - 低层 motion prompt 也说明 tilt/level 的使用与“接触力上升/运动停滞 → 停止下压/回退”的接触原则。
+- **反思要求**：若力矩/接触力提供了信息，lesson/common_skills/abstract_principles 要引用**趋势证据**
+  （如“夹爪闭合但接触力降到 0 → 滑脱”“下降停滞且 +z 力升 → 支撑接触”）；试过 push 微调/tilt 也要
+  记录接触证据是否支持。
+
+### 5.6.2 验证：力矩/接触反馈真的进入 LLM 输入且非零
+
+（由 pilot7 的 `force_torque_stats` 验证；见下）
+
+### 5.6.3 力矩/接触反馈确实进入 LLM 判断（pilot7 证据）
+
+- 直接 probe（`transfer_probe8_force_stats`，1 轮 UR10）的 `force_torque_stats`：
+  **gripper 接触力最大 192.5 N、4 个连杆接触、23 个非零采样**；arm 关节力矩峰值 124.4 N·m、
+  gripper 力矩峰值 5.49 N·m。验证了传感器不是恒零、采样也不是空字段。
+- LLM 在输出里明确引用了这些数值/趋势：
+  - UR10 scratch r4 对齐门：*“red cube is still held between the pads (wrist view, **closedness 1.000
+    with 154 N finger contact**), but … red cube on the table directly in FRONT of the blue cube”* →
+    判定不释放、请求修正（力 + closedness + 图像联合判断）。
+  - UR10 transfer r2：*“closedness 0.64, **98 N finger contact**, cube between pads in wrist view …
+    hovers beside the blue cube … small -y shift needed”* → 依据接触 + 图像请求一次对齐修正。
+  - UR10 transfer r4 反思：*“watch closedness and gripper contact force: a jump from mid-range toward
+    fully closed with the cube no longer between the pads means it slipped”*；另一条：
+    *“closedness jumped 0.64 -> 1.00 during the 0.6 s carry”*（夹爪接触丢失/滑脱）。
+  - fr3 多条反思：*“closedness near fully-closed value, **finger contact force stays at zero**,
+    and wrist image shows bare pads”* → 判空抓；*“mid-range closedness, finger contact”* → 判夹住。
+  说明“反馈力矩让 LLM 自己判断接触情况”这一条已经做到，不是只把传感器塞进日志。
+
+### 5.6.4 重测结果：接触推理变强了，但任务成功率没有提升
+
+`artifacts/learning_transfer/transfer_pilot7_force_knowledge/`（同 pilot6：abstract + onboarding +
+3 次规划修复 + 1/1 断路器 + 5 轮目标；新增 3D/机器人/操作技术知识 + 力矩/接触反馈 + tilt IK）。
+
+**源任务（3 轮）**：r1 成功 4 steps/14.55s/XY 1.02mm；r2 成功 8 steps/17.20s/XY 9.33mm；
+r3 首 pick `wrist+overhead` 两视角 23.9px 不一致、空抓失败（1 step/3.95s）。源 **2/3**（pilot6 3/3）。
+
+**目标（每条件 5 轮）**：
+
+| 目标 | 条件 | 成功 | 首次成功轮 | 平均steps | 平均replans | 对齐修正 | 平均sim(s) | 平均XY(mm) | 平均路径(m) | 平均多余横移(m) | 平均反转 | 平均jerk | 平均滑脱 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ur10:robotiq | scratch | **1/5** | **2** | 7.4 | 3.0 | 1.0 | 16.89 | 48.66 | 1.54 | 0.50 | 16.6 | 15.86 | 10.0 |
+| ur10:robotiq | transfer | 0/5 | – | 5.2 | 2.0 | 1.0 | 8.72 | 77.21 | 1.07 | 0.30 | 11.6 | 25.00 | 8.2 |
+| franka_fr3:robotiq | scratch | 0/5 | – | 6.6 | 3.0 | 0.4 | 26.27 | 172.97 | 7.53 | 5.11 | 21.2 | 75.27 | 4.0 |
+| franka_fr3:robotiq | transfer | 0/5 | – | 4.2 | 2.6 | 0.0 | 18.35 | 352.27 | 6.87 | 4.09 | 16.4 | 72.03 | 2.8 |
+
+读法：
+
+- **UR10 scratch 首次成功轮从 pilot6 的第 4 轮提前到第 2 轮**（r2：8 steps/3 replans/1 correction/
+  25.45s/XY 12.67mm；但 VLM 判 False，属假阴性）；可是 5 轮均值更差（slips 10 vs 3.2、
+  sim 16.89 vs 15.54、steps 7.4 vs 4.8）；**UR10 transfer 从 pilot6 的 1/5 变成 0/5**：
+  r2 XY 11.28mm 但 z 偏 +40mm（夹住/悬在目标上方，未真正叠上）、r5 视觉得验 JSONDecodeError
+  浪费一轮。
+- **fr3**：scratch/transfer 仍 0/5；scratch r2 XY 27.83mm 但 z +41mm；transfer 均值 XY 352mm，
+  仍卡在空抓/碰飞。相对 pilot6，fr3 的 XY 均值略好（scratch 226→173mm、transfer 530→352mm），
+  但成功率仍 0。
+- **VLM 假阳性本轮为 0**（pilot6 有 3 次 UR10 假阳性 + 外部信号修正）；pilot7 没有触发外部信号，
+  但出现 1 次假阴性（成功轮 verified=False）。说明更多接触/几何知识让视觉判断更保守，但不稳定。
+- **push 微调 / tilt 再归正**：本轮日志里没有观察到实际采用 `push` 或低层 rotation 的动作；虽然
+  提示词已经给出、tilt IK 已可执行（单次 RPY ≤0.35rad），但 LLM 在 stacking 任务中仍主要选择
+  pick→place→对齐修正。需要后续看 plan 级别是否明确允许/鼓励在“偏 1–3cm 的桌面方块/边缘目标”
+  场景下试 push/tilt，并记录是否采用。
+
+**结论**：展开提示词 + 真实力矩/接触反馈后，**LLM 的接触判断证据显著变强**（能引用 154N/98N/0N
+接触、closedness 跳变、空抓；对齐/反思更会按接触+图像联合决策）；但**任务成功率没有提升**：
+UR10 scratch 首次成功提前但均值更差、transfer 0/5、fr3 仍 0/5。问题不只是“提示词少了”，还包括
+目标相机的 10px 分辨率/遮挡、执行层的抓取/对齐动作，以及“力可以很大但物体在桌面/被挤压”这类
+接触语义校准；提示词是必要输入，但不能独自保证成功。
+
 ## 6. 局限与下一步
 
 - pilot1–4 每格 2 轮、pilot5 每格 3 轮、pilot6 每格 5 轮，1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
@@ -411,11 +506,10 @@ max corrections/raises=1/1 + abstract + 5 target rounds`）。
   居中落在下层顶面”的 verify prompt 不足，必须用独立几何指标做外部分级验收（本轮已用）。
   `--external-failure-signal` 能把假成功转成失败反思（pilot4：playbook 从 speed_optimize 改 revise，
   下一轮 VLM 不再假阳性），但真实机器人需要独立视觉/夹爪/人类验收，不能把 `verified_success` 当成功。
-- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3**；abstract_principles 让
-  UR10 transfer 从规划失败变为可执行、XY 132.3→88.0mm；pilot6 加 onboarding/断路器/5 轮后，
-  UR10 **scratch 与 transfer 都在第 4 轮首次成功（各 1/5）**，transfer 动作更省但首次成功轮次
-  未提前、平均 XY 更差；fr3 仍 0/5。公共知识是必要条件，不是零样本充分条件；目标感知/夹爪
-  校准与更多 adaptation 仍是主瓶颈。
+- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3**；pilot6 加 onboarding/断路器/
+  5 轮后 UR10 双条件首成（各 1/5，第4轮）；pilot7 加 3D/操作知识 + 力矩/接触反馈 + tilt IK 后
+  源 2/3、UR10 scratch 1/5（首次第2轮）但 transfer 0/5、fr3 0/5。接触推理证据变强，成功率未升。
+  公共知识/接触反馈是必要输入，不是充分条件；目标感知/夹爪校准、动作层与更多 adaptation 仍是瓶颈。
 - `ability` 多指手和 `umi` 1-DOF 的夹持物理不同；`ability` 0/2 且 transfer 更差；`umi` scratch
   0/2（路径 23m、反转57）且 transfer 两次 GLError 无效，不作为迁移结论。
 
@@ -426,10 +520,10 @@ max corrections/raises=1/1 + abstract + 5 target rounds`）。
 - `tests/test_retry_runner.py` 6 项含语义记忆 `export_memory()/import_memory()`（playbook/
   common_skills/abstract_principles/rules/lessons，不含坐标/target/conversation/outcome）与
   common_skills/abstract_principles 解析。
-- 全量收集 **413 项**：**411 passed / 2 failed**（均为已知 OpenGL 清理 flake；分别单独重跑
-  1 passed，29.12s / 32.45s），覆盖率 **79.80%**（13136 statements）；日志
-  `artifacts/logs/pytest-onboarding-final.log`。
-- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles,transfer_pilot6_onboarding_breaker}/SUMMARY.md`
+- 全量收集 **413 项**：**412 passed / 1 failed**（为已知 OpenGL 清理 flake；单独重跑
+  1 passed，27.22s），覆盖率 **79.79%**（13244 statements）；日志
+  `artifacts/logs/pytest-force-knowledge-final.log`。
+- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles,transfer_pilot6_onboarding_breaker,transfer_pilot7_force_knowledge,transfer_probe8_force_stats}/SUMMARY.md`
   及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设
   `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test`（仅测试/实验用途）。

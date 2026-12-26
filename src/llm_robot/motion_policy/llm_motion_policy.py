@@ -31,6 +31,9 @@ from .base import (
 # rest is reached by repeated closed-loop passes (same anti-jitter guard the
 # expert path applies to its residual).
 DEFAULT_MAX_STEP_M = 0.02
+# A single motion proposal may reorient the tool by at most this much (rad).
+# Tilts are meant for small approach/clearance adjustments, not flips.
+DEFAULT_MAX_ROTATION_RAD = 0.35
 
 
 @dataclass
@@ -272,6 +275,56 @@ class LlmMotionPolicy:
             return np.asarray(anchor, dtype=float).reshape(3) + delta
         return None
 
+    def _resolve_orientation(self, command: MotionCommand) -> Optional[np.ndarray]:
+        """Convert a small relative RPY delta into an absolute wxyz quaternion.
+
+        Returns None when there is no rotation request (keep current
+        orientation) or when the backend cannot report the current quat.
+        This is what makes a tilt-to-approach / level-to-place motion real
+        instead of prompt-only guidance.
+        """
+        rpy = command.rotation_rpy_rad
+        if rpy is None:
+            return None
+        arr = np.asarray(rpy, dtype=float).reshape(-1)
+        if arr.size < 3 or not np.all(np.isfinite(arr[:3])):
+            return None
+        angle = float(np.linalg.norm(arr[:3]))
+        if angle < 1e-6:
+            return None
+        limit = float(getattr(self, "max_rotation_rad", DEFAULT_MAX_ROTATION_RAD))
+        if limit > 0.0 and angle > limit:
+            arr = arr[:3] * (limit / angle)
+        getter = getattr(self.sim, "tcp_quat", None)
+        if getter is None:
+            return None
+        try:
+            quat = np.asarray(getter(), dtype=float).reshape(-1)[:4]
+        except Exception:
+            return None
+        if quat.size != 4 or not np.all(np.isfinite(quat)):
+            return None
+        norm = float(np.linalg.norm(quat))
+        if norm < 1e-9:
+            return None
+        w, x, y, z = quat / norm
+        try:
+            from scipy.spatial.transform import Rotation
+
+            current = Rotation.from_quat([x, y, z, w])  # scipy uses xyzw
+            delta = Rotation.from_euler("XYZ", arr[:3])
+            frame = str(command.frame or "").strip().lower()
+            target = (
+                current * delta
+                if frame in {"tcp", "relative_tcp", "tool", "ee", "end_effector"}
+                else delta * current
+            )
+            qx, qy, qz, qw = target.as_quat()
+            out = np.asarray([qw, qx, qy, qz], dtype=float)
+            return out / max(1e-12, float(np.linalg.norm(out)))
+        except Exception:
+            return None
+
     def _tcp_rotation(self) -> Optional[np.ndarray]:
         """3x3 rotation of the TCP in the base frame (from the sim, if known)."""
         getter = getattr(self.sim, "tcp_quat", None)
@@ -307,7 +360,12 @@ class LlmMotionPolicy:
             return None
 
     # ---- IK ---------------------------------------------------------
-    def _solve(self, target_xyz: np.ndarray, q_init: np.ndarray) -> Optional[np.ndarray]:
+    def _solve(
+        self,
+        target_xyz: np.ndarray,
+        q_init: np.ndarray,
+        orientation: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
         if target_xyz is None:
             return None
         target = np.asarray(target_xyz, dtype=float).reshape(3)
@@ -322,9 +380,22 @@ class LlmMotionPolicy:
         if self.sim is None or not hasattr(self.sim, "solve_ik"):
             return None
         try:
-            q_sol = self.sim.solve_ik(target, q_init=q_init)
+            if orientation is not None:
+                q_sol = self.sim.solve_ik(
+                    target, q_init=q_init, orientation=orientation
+                )
+            else:
+                q_sol = self.sim.solve_ik(target, q_init=q_init)
         except Exception:
-            return None
+            if orientation is None:
+                return None
+            # Orientation IK can be infeasible on low-DoF arms; fall back to
+            # the position-only/hold-orientation solution rather than dropping
+            # the whole proposal.
+            try:
+                q_sol = self.sim.solve_ik(target, q_init=q_init)
+            except Exception:
+                return None
         q_sol = np.asarray(q_sol, dtype=float).reshape(-1)
         if not np.all(np.isfinite(q_sol)):
             return None
@@ -376,7 +447,8 @@ class LlmMotionPolicy:
         if command is not None:
             resolved = self._resolve_target(command, q_target, tcp)
             if resolved is not None:
-                solved = self._solve(resolved, q)
+                orientation = self._resolve_orientation(command)
+                solved = self._solve(resolved, q, orientation=orientation)
                 if solved is not None and solved.size == q.size:
                     joint_target = solved
                     applied = True
@@ -394,6 +466,12 @@ class LlmMotionPolicy:
             "policy": self.name,
             "mode": self.mode.value,
             "proposal_applied": bool(applied),
+            "orientation_requested": bool(
+                command is not None
+                and command.rotation_rpy_rad is not None
+                and float(np.linalg.norm(np.asarray(command.rotation_rpy_rad, dtype=float)))
+                > 1e-6
+            ),
             "command": None if command is None else command.as_dict(),
         }
         return ActionChunk(

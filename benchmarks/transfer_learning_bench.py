@@ -293,6 +293,44 @@ def run_round(
     record: dict[str, Any] = {"error": "", "instruction": instruction}
     tcp_trace: list[list[float]] = []
     t_trace: list[float] = []
+    force_stats: dict[str, Any] = {
+        "hand_contact_force_max_n": 0.0,
+        "hand_contact_links_max": 0,
+        "arm_contact_force_max_n": 0.0,
+        "arm_torque_max_nm": 0.0,
+        "gripper_torque_max_nm": 0.0,
+        "hand_contact_nonzero_samples": 0,
+    }
+
+    def _sample_force(observation: Any) -> None:
+        try:
+            hf = float(getattr(observation, "hand_contact_force_norm_n", 0.0) or 0.0)
+            af = float(getattr(observation, "arm_contact_force_norm_n", 0.0) or 0.0)
+            hl = int(getattr(observation, "hand_contact_link_count", 0) or 0)
+            torque_raw = getattr(observation, "joint_torque", None)
+            torque = (
+                np.asarray(torque_raw, dtype=float).reshape(-1)
+                if torque_raw is not None
+                else np.zeros(0)
+            )
+            q_raw = getattr(observation, "q", None)
+            n_arm = (
+                int(np.asarray(q_raw, dtype=float).reshape(-1).size)
+                if q_raw is not None
+                else 0
+            )
+            arm_t = float(np.max(np.abs(torque[:n_arm]))) if n_arm and torque.size >= n_arm else 0.0
+            grip_t = float(np.max(np.abs(torque[n_arm:]))) if torque.size > n_arm else 0.0
+            force_stats["hand_contact_force_max_n"] = max(force_stats["hand_contact_force_max_n"], hf)
+            force_stats["arm_contact_force_max_n"] = max(force_stats["arm_contact_force_max_n"], af)
+            force_stats["hand_contact_links_max"] = max(force_stats["hand_contact_links_max"], hl)
+            force_stats["arm_torque_max_nm"] = max(force_stats["arm_torque_max_nm"], arm_t)
+            force_stats["gripper_torque_max_nm"] = max(force_stats["gripper_torque_max_nm"], grip_t)
+            if hf > 0.01:
+                force_stats["hand_contact_nonzero_samples"] += 1
+        except Exception:
+            pass
+
     ticks = 0
     run = None
     try:
@@ -305,6 +343,11 @@ def run_round(
                 pass
             still_running = controller.tick(1)
             ticks += 1
+            if ticks % 5 == 0:
+                try:
+                    _sample_force(controller.sim.observe(capture_images=False))
+                except Exception:
+                    pass
             if not still_running or ticks >= int(max_ticks):
                 break
         try:
@@ -321,6 +364,7 @@ def run_round(
     obs = None
     try:
         obs = controller.sim.observe(capture_images=False)
+        _sample_force(obs)
     except Exception:
         pass
     stack = _stack_metrics(obs) if obs is not None else {
@@ -348,6 +392,7 @@ def run_round(
             "metrics": _jsonable(metrics),
             "stack": _jsonable(stack),
             "trajectory": _jsonable(trajectory),
+            "force_torque_stats": _jsonable(force_stats),
             "events": _jsonable(
                 [
                     e

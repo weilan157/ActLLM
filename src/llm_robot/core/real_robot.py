@@ -245,6 +245,14 @@ class RobotObservation:
     # camera reports HxW float; the simulator renders the same shape.  When
     # absent the planner falls back to planar unprojection.
     depth_images: Optional[Mapping[str, np.ndarray]] = None
+    # Proprioceptive force/torque feedback (optional; real backends may not
+    # have sensors).  These are robot-observable contact cues, never object
+    # ground truth.  joint_torque concatenates arm joints then gripper joints.
+    joint_torque: Optional[np.ndarray] = None
+    hand_contact_force_world: Optional[np.ndarray] = None
+    hand_contact_force_norm_n: Optional[float] = None
+    hand_contact_link_count: Optional[int] = None
+    arm_contact_force_norm_n: Optional[float] = None
 
     def __post_init__(self) -> None:
         q_raw = np.asarray(self.q, dtype=float).reshape(-1)

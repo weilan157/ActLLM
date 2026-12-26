@@ -288,9 +288,9 @@ $env:PYTHONUTF8 = '1'
 当前共收集 **413** 个用例（2026-12-25 拉取最新后：此前 298 项 +
 System-1 runtime/safety/action policies/motion policy/depth/RAP 新增 104 项 +
 任务级重试/反思 6 项 + UI 重试/重置 2 项 + 迁移基准指标 3 项；原 84 项回归全部保留）。
-最近带覆盖率全量 **411 passed, 2 failed in 502.15s**（2 个 OpenGL 清理 flake，单独重跑通过；见 [tests/README.md](../tests/README.md)）。
-总行覆盖 **79.80%**
-（13136 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 86%）。
+最近带覆盖率全量 **412 passed, 1 failed in 524.76s**（1 个 OpenGL 清理 flake，单独重跑通过；见 [tests/README.md](../tests/README.md)）。
+总行覆盖 **79.79%**
+（13244 statements；`agent/retry_runner.py` 87%、`agent/orchestrator.py` 86%）。
 XR Harness 测试
 标准对照、已对齐项与剩余差距见 [XR_HARNESS_TEST_ALIGNMENT.md](XR_HARNESS_TEST_ALIGNMENT.md)；
 RoboDojo 基准的严格完成情况与 15 项差距清单见 [ROBODOJO_ALIGNMENT.md](ROBODOJO_ALIGNMENT.md)；
