@@ -12,10 +12,7 @@ from llm_robot.agent.retry_runner import (
     resolve_max_retries,
     run_with_retries,
 )
-from llm_robot.agent.deepseek_planner import (
-    _plan_repeats_avoided,
-    _spatial_anchor_conflict,
-)
+from llm_robot.agent.real_prompts import format_avoid_actions, format_spatial_memory
 
 pytestmark = pytest.mark.unit
 
@@ -260,63 +257,34 @@ def test_resolve_max_retries_defaults_50_and_validates(monkeypatch) -> None:
 
 
 def test_spatial_avoid_matcher_and_retry_loop_guards() -> None:
-    # 1) An exact repeated failed pick target is detected (within 4 mm).
-    plan = SimpleNamespace(
-        steps=[
-            SimpleNamespace(
-                type="pick", params={"target_xyz": [0.1001, 0.2, 0.03]}
-            )
+    # 1) Spatial memory / avoided actions are PROMPT guidance only now: no
+    # deterministic plan validation rejects them.  The rendered guidance still
+    # clearly carries the failed action and the top-face/surface anchor.
+    avoid_text = format_avoid_actions(
+        [{"type": "pick", "target_xyz": [0.1, 0.2, 0.03]}]
+    )
+    assert "pick" in avoid_text and "0.1" in avoid_text
+    spatial_text = format_spatial_memory(
+        [
+            {
+                "kind": "place",
+                "object": "blue cube top face",
+                "surface": "top",
+                "target_xyz": [0.6, 0.095, 0.049],
+                "confidence": 0.94,
+            },
+            {
+                "kind": "object",
+                "object": "blue cube",
+                "surface": "base",
+                "target_xyz": [0.604, 0.099, 0.009],
+                "confidence": 0.85,
+            },
         ]
     )
-    avoid = [{"type": "pick", "target_xyz": [0.1, 0.2, 0.03]}]
-    assert _plan_repeats_avoided(plan, avoid) == avoid[0]
-    assert _plan_repeats_avoided(plan, [{"type": "place", "target_xyz": [0.1, 0.2, 0.03]}]) is None
-
-    # 1b) Spatial memory protects the verified top-face anchor: a base-level
-    # place click (z 0.027 vs top z 0.049) is rejected, while the top point is
-    # accepted; an air-level pick (z 0.121 vs grasp anchor 0.019) is rejected.
-    anchors = [
-        {
-            "kind": "place", "object": "blue cube top face", "surface": "top",
-            "target_xyz": [0.6, 0.095, 0.049], "confidence": 0.94,
-        },
-        {
-            "kind": "object", "object": "blue cube", "surface": "base",
-            "target_xyz": [0.604, 0.099, 0.009], "confidence": 0.85,
-        },
-        {
-            "kind": "grasp", "object": "red cube", "surface": "center",
-            "target_xyz": [0.409, 0.167, 0.019], "confidence": 0.98,
-        },
-    ]
-    low_place = SimpleNamespace(
-        steps=[
-            SimpleNamespace(
-                type="place",
-                params={"label": "blue cube", "target_xyz": [0.566, 0.099, 0.027]},
-            )
-        ]
-    )
-    assert _spatial_anchor_conflict(low_place, anchors)["type"] == "place"
-    good_place = SimpleNamespace(
-        steps=[
-            SimpleNamespace(
-                type="place",
-                params={"label": "blue cube", "target_xyz": [0.600, 0.095, 0.049]},
-            )
-        ]
-    )
-    assert _spatial_anchor_conflict(good_place, anchors) is None
-    air_pick = SimpleNamespace(
-        steps=[
-            SimpleNamespace(
-                type="pick",
-                params={"label": "red cube", "target_xyz": [0.5637, -0.019, 0.121]},
-            )
-        ]
-    )
-    assert _spatial_anchor_conflict(air_pick, anchors)["type"] == "pick"
-    assert _spatial_anchor_conflict(good_place, anchors[:1]) is None
+    assert "surface=top" in spatial_text
+    assert "0.600" in spatial_text
+    assert "surface=base" in spatial_text
 
     # 2) HTTP 402 / Insufficient Balance must stop immediately, never retry.
     class FatalController(FakeController):

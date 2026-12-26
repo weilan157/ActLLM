@@ -107,9 +107,10 @@ Decide whether the just-finished skill achieved its intended physical effect:
 - grip/wait/stop: the requested gripper/wait/stop state was reached.
 
 Reply with a single JSON object:
-- If this skill succeeded: {"success": true, "reason": "<short visual/state reason>", "steps": [], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<condition to recognise next time>", "check": "<what to inspect>", "action": "<what worked, in one sentence>"}}. The controller will then execute any remaining planned steps listed below; do NOT repeat them. A success is also learning: record what worked so the next plan repeats it.
-- If this skill failed: {"success": false, "reason": "<what is wrong, based on the images/state>", "steps": [<at most 3 corrective skills>], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<failure signature>", "check": "<what to inspect>", "action": "<one-sentence change>"}}.
-When the recent skill failed, the user message also contains a DETAILED EXECUTION PROCESS section (per-skill outcomes, every executed phase with durations/TCP/gripper, alignment-gate verdicts, observed events). Use that whole process, not just the last line, to pick the corrective steps AND fill skill_refinement: distil the failure into one reusable trigger/check/action rule so the same mistake is not repeated. If the same skill already failed twice, do not repeat it; change the approach or stop. Every feedback reply (success or failure) should carry one distilled skill_refinement rule; the end-of-round reflection will confirm or replace it.
+- If this skill succeeded: {"success": true, "reason": "<short visual/state reason>", "steps": []}. The controller will then execute any remaining planned steps listed below; do NOT repeat them.
+- If this skill failed: {"success": false, "reason": "<what is wrong, based on the images/state>", "steps": [<at most 3 corrective skills>]}.
+When the recent skill failed, the user message also contains a DETAILED EXECUTION PROCESS section (per-skill outcomes, every executed phase with durations/TCP/gripper, alignment-gate verdicts, observed events). Use that whole process, not just the last line, to pick the corrective steps. If the same skill already failed twice, do not repeat it; change the approach or stop.
+Do NOT distil or record any long-term lesson / skill_refinement / reusable experience here: during execution your ONLY job is judging this step and choosing immediate corrective steps. ALL experience extraction (refined_skill, lessons, playbook, common_skills, abstract_principles, spatial_memory) happens once after the whole attempt finishes in the end-of-round reflection. Do not interrupt task execution to write experience.
 Corrective steps use the same schema as planning. Pick/place corrections must use camera+pixel from the CURRENT images. For small position corrections prefer a relative move (dx/dy/dz in metres). If the object was pushed away, dropped, or the same step already failed twice, do not repeat the identical skill; retry only if the images show a viable correction, otherwise reply success=false with steps=[] and explain.
 A place is judged from the final images: the held object should rest at the intended target (or at the requested horizontal offset beside it). A low object resting on the table is expected; a marker/pad is not a graspable object.
 If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Either send a corrective place (offset/pixel) or a small relative move while holding, so it can be aligned and released.
@@ -122,9 +123,10 @@ REAL_VERIFY_SUFFIX = """
 You are now doing the FINAL verification of the finished task, using the latest camera images and robot state. There is no simulator task-success flag and no object coordinate list. Judge from what is actually visible in the images and from the robot state. Use the executed steps below only as context, not as proof.
 
 Reply with a single JSON object:
-- {"aligned": true, "reason": "<short reason>", "steps": [], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<condition to recognise next time>", "check": "<what to inspect>", "action": "<what worked, in one sentence>"}} when the goal in the instruction is visibly satisfied.
-- {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>], "skill_refinement": {"skill": "pick|place|push|move", "trigger": "<failure signature>", "check": "<what to inspect>", "action": "<one-sentence change>"}} when it is not; use an empty list when this robot cannot fulfil the instruction.
-Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why. Even when the final verdict is aligned=true, distil one reusable skill_refinement rule from what succeeded (or from any failed step you can see in the detailed execution process).
+- {"aligned": true, "reason": "<short reason>", "steps": []} when the goal in the instruction is visibly satisfied.
+- {"aligned": false, "reason": "<what is still wrong>", "steps": [<at most 3 corrective skills>]} when it is not; use an empty list when this robot cannot fulfil the instruction.
+Compare object positions/relationships and gripper state to the instruction. A "beside/next to" placement is satisfied by the requested offset, not by overlapping the target. If the planner deliberately stopped because the instruction is impossible here, reply aligned=false with steps=[] and explain why.
+Do NOT distil or record any long-term lesson / skill_refinement / experience in this final verification reply; your only job is the final verdict and any immediate corrective steps. ALL experience extraction happens in the separate end-of-round reflection after this verdict.
 If the trace says a place was aborted by the alignment gate (gripper stayed closed, object NOT released), the object is STILL in the gripper: do NOT open the gripper or pick it again. Corrective steps must be a new place (with offset/pixel) or a small relative move while holding.
 For multi-object/stacking tasks, if some objects still need moving, reply aligned=false with only the NEXT pick+place pair re-grounded on the CURRENT images; do not chain later pairs whose targets will move. For a push, compare the object centre with the goal-marker centre: a cube beside or only partly overlapping the marker is NOT aligned; propose a corrective push. Large containers/targets should be located from the overhead or front view where the whole object is visible.
 For a stacking instruction (put the upper cube on the lower cube): aligned=true ONLY when the upper cube is visibly RESTING on the lower cube's top face and horizontally centred within about half a cube width. If the upper cube is beside/behind the target, resting on the table, or still held/hovering and not released on top, reply aligned=false and state the visible offset. Do not infer stacking success from an earlier step's label, gripper closedness, or a previous "success"; verify the actual support/overlap in at least two current views."""
@@ -815,18 +817,20 @@ def build_real_plan_messages(
             "Surface roles matter: a `place` entry with surface=top is the authoritative "
             "top-face drop anchor; NEVER place at a base/side/center point. After an "
             "alignment abort/reversal, prefer the verified top-face anchor over a fresh "
-            "wrist click that gives a z >2 cm lower (that is the base/side); the "
-            "controller will reject a place target far below a high-confidence top "
-            "anchor and ask you to re-ground:\n"
+            "wrist click that gives a z >2 cm lower (that is the base/side). You are the "
+            "sole decision maker for the next target — no deterministic plan check will "
+            "block or rewrite it; use the verified top-face anchor as a strong prior and "
+            "re-ground if the current images disagree:\n"
             + spatial_text
         )
     avoid_text = format_avoid_actions(avoid_actions)
     if avoid_text:
         sections.append(
             "FAILED ACTIONS TO AVOID — these exact actions failed in the previous "
-            "round of this same scene. Do NOT repeat the identical target_xyz / "
-            "relative delta / camera-pixel pair; re-ground from CURRENT images and "
-            "change the pixel pair, depth, approach or target point:\n"
+            "round of this same scene. This is guidance only, not a hard filter: you "
+            "decide. Repeating an identical target_xyz / relative delta / camera-pixel "
+            "pair is usually unwise — re-ground from CURRENT images and consider a "
+            "different pixel pair, depth, approach or target point:\n"
             + avoid_text
         )
     abstract_text = format_abstract_principles(abstract_principles)

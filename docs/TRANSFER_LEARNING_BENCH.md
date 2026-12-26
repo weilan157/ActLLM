@@ -520,9 +520,9 @@ UR10 scratch 首次成功提前但均值更差、transfer 0/5、fr3 仍 0/5。�
 - `tests/test_retry_runner.py` 7 项含语义记忆 `export_memory()/import_memory()`（playbook/
   common_skills/abstract_principles/rules/lessons，不含坐标/target/conversation/outcome）与
   common_skills/abstract_principles 解析、空间避让匹配与 402/停滞护栏。
-- 全量收集 **414 项**：**412 passed / 2 failed**（为已知 OpenGL 清理 flake；单独重跑
-  1 passed，64.26s），覆盖率 **79.95%**（13738 statements）；日志
-  `artifacts/logs/pytest-grip-hold-final.log`。
+- 全量收集 **414 项**：**413 passed / 1 failed**（为已知 OpenGL 清理 flake；单独重跑
+  1 passed，27.97s），覆盖率 **79.70%**（13658 statements）；日志
+  `artifacts/logs/pytest-llm-owned-final3.log`。
 - 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles,transfer_pilot6_onboarding_breaker,transfer_pilot7_force_knowledge,transfer_probe8_force_stats}/SUMMARY.md`
   及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设

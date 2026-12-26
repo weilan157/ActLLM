@@ -434,39 +434,13 @@ class TestRealPrompts:
         assert "LUCKY/PARTIAL" in etext and "return aligned=false" in etext
         assert "BOTH cubes' top faces are visible" in etext
         assert "task_success" not in etext
-
-        # Deterministic conflicts must reject a VLM-only "aligned" when the
-        # executor's final pick/place/push outcome failed.  Watcher=fail and
-        # monitor held_object_slipped are supporting-only (Watcher can
-        # false-fail on a base-z target; held_object_slipped is emitted on
-        # normal release); they must not veto a successful step.
-        from llm_robot.agent.orchestrator import DemoController
-
-        place_step = type("S", (), {"type": "place", "params": {}})()
-        failed_outcome = type("O", (), {"success": False, "reason": "landed behind target"})()
-        clean_outcome = type("O", (), {"success": True, "reason": ""})()
-        conflicts = DemoController._final_verify_conflicts(
-            place_step,
-            failed_outcome,
-            {"verdict": "fail", "evidence": "3-D support height + release"},
-            [
-                {"kind": "held_object_slipped", "detail": "normal step-end release"},
-                {"kind": "gripper_empty_while_holding", "detail": "empty while closed"},
-            ],
-        )
-        assert any("outcome_success=false" in item for item in conflicts)
-        assert any("gripper_empty_while_holding" in item for item in conflicts)
-        assert not any("Watcher" in item for item in conflicts)
-        assert DemoController._final_verify_conflicts(
-            place_step,
-            clean_outcome,
-            {"verdict": "fail", "evidence": "3-D support height + release"},
-            [
-                {"kind": "object_moved"},
-                {"kind": "object_disappeared"},
-                {"kind": "held_object_slipped", "detail": "normal release artifact"},
-            ],
-        ) == []
+        # Prompt-only learning discipline: execution feedback and final
+        # verification must NOT ask for (or record) long-term experience.
+        # All distillation is in the end-of-round reflection.
+        for prompt in (feedback, verify, verify_with_evidence):
+            text = _joined_text(prompt)
+            assert "Do NOT distil" in text
+            assert '"skill_refinement"' not in prompt[0]["content"]
 
         # Wiring: verify_completion_real must use the thinking verify settings
         # even when the base robot planner setting is thinking=False.
@@ -1046,6 +1020,16 @@ class TestRealPlannerMethods:
         assert verify.timeout_s >= 60.0
         monkeypatch.setenv("LLM_ROBOT_VERIFY_THINKING", "0")
         assert planner._robot_verify_llm_settings().thinking is False
+        # Per-step supervision thinking is a separate UI-selectable switch;
+        # absent env it follows the existing supervisor tier (off by default).
+        monkeypatch.delenv("LLM_ROBOT_FEEDBACK_THINKING", raising=False)
+        monkeypatch.delenv("LLM_ROBOT_FEEDBACK_TIMEOUT_S", raising=False)
+        assert planner._robot_feedback_llm_settings().thinking is False
+        monkeypatch.setenv("LLM_ROBOT_FEEDBACK_THINKING", "1")
+        feedback = planner._robot_feedback_llm_settings()
+        assert feedback.thinking is True
+        assert feedback.max_tokens >= 4096
+        assert feedback.timeout_s >= 60.0
 
     def test_alignment_gate_has_a_bounded_timeout(self, monkeypatch) -> None:
         """The gate runs synchronously inside the control loop: a hung
@@ -1118,9 +1102,9 @@ class TestRealPlannerMethods:
         assert "TWO camera views" in client.calls[1][-1]["content"]
         assert plan.steps[0].params["z"] == pytest.approx(0.75)
 
-        # Advisory avoid-action checks must not abort a retry: if the LLM
-        # keeps returning the same previously failed action after 3 repair
-        # prompts, the last valid plan is accepted rather than raising.
+        # Failed-action avoidance is PROMPT-ONLY: the prior failed action is
+        # shown as guidance, but no deterministic validation rejects or
+        # rewrites a repeated plan, and no extra repair call is made.
         class RepeatClient:
             def __init__(self):
                 self.calls: list[list[dict]] = []
@@ -1155,7 +1139,10 @@ class TestRealPlannerMethods:
                 }
             ],
         )
-        assert len(repeat.calls) == 3
+        assert len(repeat.calls) == 1
+        prompt_text = _joined_text(repeat.calls[0])
+        assert "FAILED ACTIONS TO AVOID" in prompt_text
+        assert "guidance only, not a hard filter" in prompt_text
         assert fallback_plan.steps[0].params["z"] == pytest.approx(0.75)
 
     def test_plan_real_sends_images_and_returns_grounded_plan(self) -> None:
@@ -1440,7 +1427,12 @@ def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
             "aligned": False,
             "reason": "green cube was never released",
             "steps": [],
-            "skill_refinement": {
+        },
+        reflection={
+            "outcome": "failure",
+            "lesson": "occlusion aborted the place; change the view next time",
+            "next_time": "change the view first",
+            "refined_skill": {
                 "skill": "place",
                 "trigger": "occlusion aborts the alignment gate",
                 "check": "all views blocked at hover",
@@ -1490,10 +1482,16 @@ def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
         # into the prompts (the planned target_xyz is planner context, not GT).
         assert "task_success" not in detail
         assert "cube_pos" not in detail
-        # The LLM's distilled rule was recorded and exposed for future rounds.
+        # Prompt-only learning: no skill_refinement is requested or recorded
+        # during execution; the end-of-round reflection is the only place that
+        # distils experience into skill_refinements.
+        assert "Do NOT distil" in _joined_text(feedback_calls[0])
+        assert '"skill_refinement"' not in feedback_calls[0][0]["content"]
+        assert '"skill_refinement"' not in verify_calls[0][0]["content"]
         assert controller.skill_refinements
         assert controller.skill_refinements[-1]["skill"] == "place"
         assert "occlusion" in controller.skill_refinements[-1]["trigger"].lower()
+        assert controller.skill_refinements[-1]["source"] == "reflection"
         assert any(
             "refined_skill" in item.get("content", "")
             for item in controller.conversation
@@ -1501,11 +1499,10 @@ def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
     finally:
         controller.close()
 
-    # Second scenario: the VLM final verifier wrongly says "aligned" after a
-    # place that deterministically failed (e.g. a close-up perspective made a
-    # slipped cube beside the target look stacked).  Thinking-mode verification
-    # receives the deterministic evidence, and the controller must reject the
-    # VLM-only success when step outcome / Watcher / slip monitor contradict it.
+    # Second scenario: final verdict is LLM-owned (prompt-only evidence).  The
+    # VLM receives deterministic step/Watcher/monitor evidence and says
+    # aligned; the controller must NOT hard-override it.  (The prompt itself
+    # instructs the model to weigh that evidence.)
     scripted_false_positive = ScriptedClient(
         alignment={
             "aligned": False,
@@ -1535,9 +1532,9 @@ def test_failed_step_reports_detailed_process_and_skill_refinement() -> None:
         ticks = 0
         while controller2.tick(1) and ticks < 4000:
             ticks += 1
-        assert controller2.runner.verified_success is False
-        assert "DETERMINISTIC FINAL VERIFY OVERRIDE" in controller2.runner.failed_reason
-        assert any(
+        assert controller2.runner.verified_success is True
+        assert "DETERMINISTIC FINAL VERIFY OVERRIDE" not in controller2.runner.failed_reason
+        assert not any(
             "最终校验裁决" in event.get("message", "")
             for event in controller2.runner.events
         )
@@ -1667,7 +1664,8 @@ def test_feedback_and_reflect_prompts_include_detailed_failure_process() -> None
     assert "object slipped during slow descent" in ftext
     assert "carry" in ftext and "settle" in ftext
     assert "target occluded by held cube" in ftext
-    assert "skill_refinement" in feedback[0]["content"]
+    assert "Do NOT distil" in feedback[0]["content"]
+    assert '"skill_refinement"' not in feedback[0]["content"]
     assert "task_success" not in ftext and "cube_pos" not in ftext
 
     reflect = build_real_reflect_messages(

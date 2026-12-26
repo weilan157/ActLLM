@@ -1,5 +1,11 @@
 ﻿# 最终校验误判修复：思考模式 + 确定性证据裁决（2026-12-26）
 
+> **2026-12-27 更新（按用户要求，已由 [LLM_OWNED_PIPELINE.md](LLM_OWNED_PIPELINE.md) 取代）：**
+> 最终裁决现在**完全由 LLM（思考模式 + 提示词证据）决定**：`_final_verify_conflicts` 与
+> `DETERMINISTIC FINAL VERIFY OVERRIDE` 已移除；确定性 step/Watcher/monitor 证据仍作为 **verify prompt
+> 的信息**传入，但不再由控制器硬编码否决。过程内 `skill_refinement` 提炼也已移除（只在轮末 reflection）。
+> 本文以下保留的是 12-26 当时的设计与探针记录，供历史对照。
+
 ## 1. 用户截图/日志里的误判
 
 用户截图（`stack`、第 2 轮）显示：
@@ -113,10 +119,10 @@ probe4 round2 4/4 步成功也都有），既污染 reflection 的 `clean_succes
   place 对齐失败（outcome false、Watcher fail）但 VLM 返回 `aligned=True` →
   控制器强制 `verified_success=False`、`failed_reason` 含 `DETERMINISTIC FINAL VERIFY OVERRIDE`、
   verify prompt 含确定性证据；旧场景保持通过。
-- 全量：**414 项；412 passed / 2 个 OpenGL 渲染/清理 flake**
-  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`，单独重跑 64.26s 通过）；
-  覆盖率 **79.95%**（13738 statements）；耗时 526.64s；
-  日志 `artifacts/logs/pytest-grip-hold-final.log`。
+- 全量：**414 项；413 passed / 1 个 OpenGL 渲染/清理 flake**
+  （`test_llm_raise_then_release_decision_is_executed`，单独重跑 27.97s 通过）；
+  覆盖率 **79.70%**（13658 statements）；耗时 451.56s；
+  日志 `artifacts/logs/pytest-llm-owned-final3.log`。
 - 现在恒常 step 失败但 `sim.task_success=True` 的 scripted 成功测试不否决（sim flag 确认终态）；
   用户场景 `sim.task_success=False` 仍否决。
 

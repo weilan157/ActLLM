@@ -977,11 +977,16 @@ class AgentSession:
         verified = getattr(controller.runner, "verified_success", None)
         sim_success = bool(getattr(getattr(controller, "sim", None), "task_success", False))
         aborted = bool(getattr(controller.runner, "aborted", False))
-        # Simulator task_success is an independent stop signal here (never sent
-        # to the LLM); on hardware (no such flag) the VLM final verdict decides.
-        succeeded = sim_success or (verified is True and not failed_reason and not aborted)
+        # In real-LLM mode the final task verdict is the LLM final verification
+        # (prompt-driven).  Do not let a hidden simulator task_success flag
+        # override the LLM's verdict.  Legacy/rules mode keeps the old fallback.
+        real_mode = bool(getattr(controller, "real_mode_active", False))
+        if real_mode:
+            succeeded = verified is True and not failed_reason and not aborted
+        else:
+            succeeded = sim_success or (verified is True and not failed_reason and not aborted)
         failed = (not succeeded) and (
-            bool(failed_reason) or aborted or verified is False
+            bool(failed_reason) or aborted or verified is False or real_mode
         )
         fatal_api = _is_fatal_api_error(failed_reason)
         try:

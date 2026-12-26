@@ -25,6 +25,13 @@ WINDOW_TITLE = "llm_robot — DeepSeek 规划 + 动作块 · DexSuite 环境演�
 _RUNTIME_STATES = {"ready", "completed", "failed"}
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return bool(default)
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 class DemoWindow(QtWidgets.QMainWindow):
     """DexSuite environment switcher, live camera view, planning and action-chunk log."""
 
@@ -179,6 +186,44 @@ class DemoWindow(QtWidgets.QMainWindow):
         self.manipulator_combo.currentTextChanged.connect(self._on_manipulator_changed)
         self._refresh_gripper_choices(self.manipulator_combo.currentText(), preferred=self._start_gripper)
 
+        thinking_row = QtWidgets.QHBoxLayout()
+        thinking_row.addWidget(QtWidgets.QLabel("思考模式："))
+        self.plan_thinking_check = QtWidgets.QCheckBox("规划/反思")
+        self.plan_thinking_check.setToolTip(
+            "规划、反思、onboarding 使用思考模式（LLM_ROBOT_THINKING）"
+        )
+        self.plan_thinking_check.setChecked(_env_flag("LLM_ROBOT_THINKING", False))
+        thinking_row.addWidget(self.plan_thinking_check)
+        self.process_thinking_check = QtWidgets.QCheckBox("过程监督/对齐")
+        self.process_thinking_check.setToolTip(
+            "逐技能状态反馈/重规划、motion proposal 与对齐门使用思考模式"
+            "（LLM_ROBOT_FEEDBACK_THINKING / LLM_ROBOT_ALIGN_THINKING）"
+        )
+        self.process_thinking_check.setChecked(
+            _env_flag(
+                "LLM_ROBOT_FEEDBACK_THINKING",
+                _env_flag("LLM_ROBOT_ALIGN_THINKING", False),
+            )
+        )
+        thinking_row.addWidget(self.process_thinking_check)
+        self.verify_thinking_check = QtWidgets.QCheckBox("最终校验")
+        self.verify_thinking_check.setToolTip(
+            "最终成功校验使用思考模式（LLM_ROBOT_VERIFY_THINKING）"
+        )
+        self.verify_thinking_check.setChecked(
+            _env_flag("LLM_ROBOT_VERIFY_THINKING", True)
+        )
+        thinking_row.addWidget(self.verify_thinking_check)
+        thinking_row.addStretch(1)
+        side.addLayout(thinking_row)
+        for check in (
+            self.plan_thinking_check,
+            self.process_thinking_check,
+            self.verify_thinking_check,
+        ):
+            check.toggled.connect(self._on_thinking_changed)
+        self._apply_thinking_options()
+
         row = QtWidgets.QHBoxLayout()
         self.input_edit = QtWidgets.QLineEdit()
         self.input_edit.setPlaceholderText("例如：pick cube and place at goal / move to (0.45, 0.1, 0.35)")
@@ -256,6 +301,21 @@ class DemoWindow(QtWidgets.QMainWindow):
         self.gripper_combo.setCurrentIndex(index)
         self.gripper_combo.blockSignals(False)
 
+    def _apply_thinking_options(self) -> None:
+        """Apply UI thinking checkboxes to the env vars read at each LLM call."""
+        process_on = bool(self.process_thinking_check.isChecked())
+        flags = {
+            "LLM_ROBOT_THINKING": bool(self.plan_thinking_check.isChecked()),
+            "LLM_ROBOT_FEEDBACK_THINKING": process_on,
+            "LLM_ROBOT_ALIGN_THINKING": process_on,
+            "LLM_ROBOT_VERIFY_THINKING": bool(self.verify_thinking_check.isChecked()),
+        }
+        for name, enabled in flags.items():
+            os.environ[name] = "1" if enabled else "0"
+
+    def _on_thinking_changed(self, *_args: Any) -> None:
+        self._apply_thinking_options()
+
     def _on_manipulator_changed(self, manipulator: str) -> None:
         self._refresh_gripper_choices(manipulator)
 
@@ -319,6 +379,12 @@ class DemoWindow(QtWidgets.QMainWindow):
         self.reset_button.setEnabled(state in {"ready", "completed", "failed", "paused"})
         self.pause_button.setEnabled(state in {"running", "paused"})
         self.pause_button.setText("继续" if state == "paused" else "暂停/继续")
+        for check in (
+            self.plan_thinking_check,
+            self.process_thinking_check,
+            self.verify_thinking_check,
+        ):
+            check.setEnabled(editable)
         # Keep busy state visible in the controls while a load/run is active.
         if state in {"loading", "planning", "running"}:
             self.run_button.setEnabled(False)

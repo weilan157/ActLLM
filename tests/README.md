@@ -25,8 +25,8 @@ $env:PYTHONUTF8 = '1'
 | 真实 API（带密钥，缺密钥自动 skip） | `pytest -q tests/test_live_deepseek.py` | `DeepSeekClient.connectivity_check`；真实 DeepSeek `plan → feedback → verify` 三层调用 |
 | 真实入口 e2e（无密钥） | `pytest -q tests/test_cli_e2e.py` | 已安装 `llm-robot.exe`：`--help`、`dataset export/inspect/validate`、损坏数据非零退出、离线 `run` 后独立读报告 |
 | 真实仿真/UI e2e（较慢，~70 s） | `pytest -q tests/test_session_integration.py tests/test_ui_e2e.py tests/test_record_demo_e2e.py` | 干净子进程：worker 线程真实 DexSuite、真实 Qt 窗口按钮→执行→完成、真实 `record-demo` 写出并重读 LeRobot 数据集 |
-| 全量回归 | `pytest -q` | 414 个用例；最近覆盖率全量 **412 passed / 2 failed**（2 个 OpenGL 清理 flake，单独重跑通过），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
-| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **79.95%**（13738 statements，2754 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
+| 全量回归 | `pytest -q` | 414 个用例；最近覆盖率全量 **413 passed / 1 failed**（1 个 OpenGL 清理 flake，单独重跑通过），无 key 时真实 API 的 3 项自动 skip（2 项 real 模式 integration 仍运行） |
+| 覆盖率门禁（全量，约 6 分钟） | `pytest -q --cov=llm_robot --cov-report=term-missing --cov-report=html:artifacts/coverage/html --cov-fail-under=70` | 当前基线 **79.70%**（13658 statements，2772 missing；CLI/UI 大部分路径在子进程，未计入覆盖率统计，所以是保守下界）；`[tool.coverage.report] fail_under=70` 作为回退门槛 |
 | 全环境真机 benchmark | `python benchmarks/real_robot_envs.py --tag final --camera-size 240` | 11 个 DexSuite 单臂环境、真实多模态 DeepSeek；结果含 plan/events/最终目标位置/`sim_task_success`，写 `artifacts/all_envs/<tag>/results.json` |
 | 视觉上下文压缩 A/B | `python benchmarks/visual_context_ab.py` | 真实 DeepSeek VLM QA（original vs Astra 重建）+ reach/pick_place 机器人 A/B；写 `artifacts/visual_context_ab/{qa_results,robot_results}.json`、`qa_difference.png` |
 | 任务级重试 + 反思技能 | `python benchmarks/retry_matrix_bench.py --envs all --manipulators all --retries 50`（默认 50 次重试；`--compat-only` 只扫描组合兼容性） | 环境×机械臂矩阵；失败→反思→保留 skill memory 的 reset→同一任务重试；写 `artifacts/retry_matrix/.../results.json` |
@@ -42,10 +42,10 @@ $env:PYTHONUTF8 = '1'
 同时属于 integration/e2e）、`live_api` **3**、`performance` **1**、`snapshot` **2**，
 另有未打标 93 项（含原始 84 项回归）。
 
-**最近一次全量覆盖率运行**（`artifacts/logs/pytest-grip-hold-final.log`）：
-**412 passed, 2 failed, 40 warnings in 526.64s**，总覆盖 **79.95%**（`agent/retry_runner.py`
+**最近一次全量覆盖率运行**（`artifacts/logs/pytest-llm-owned-final3.log`）：
+**413 passed, 1 failed, 42 warnings in 451.56s**，总覆盖 **79.70%**（`agent/retry_runner.py`
 87%、`agent/orchestrator.py` 86%、`core/real_robot.py` 90%、`vision/video_compression.py` 91%、
-`vision/visual_context.py` 97%）。**本轮 2 failed 为已知 Genesis/OpenGL 清理 flake（`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`）；单独重跑 1 passed（64.26s）**。
+`vision/visual_context.py` 97%）。**本轮 1 failed 为已知 Genesis/OpenGL 清理 flake（`test_llm_raise_then_release_decision_is_executed`）；单独重跑 1 passed（27.97s）**。
 `tests/test_retry_runner.py` 7 项全通过（含 LLM playbook / outcome ledger / 语义记忆导出导入 / 空间避让与 402/停滞护栏）；`tests/test_session_retry.py`
 2 项全通过（UI 自动重试与“重置环境保留技能”）；`tests/test_transfer_learning_metrics.py` 3 项全通过（几何堆叠
 成功/XY-Z 误差、TCP 路径/多余横移/方向反转/jerk、arm:gripper 解析）。桌面上同时运行另一个 UI 时，共享 `C:/quadrants_cache/qdcache`
@@ -61,7 +61,7 @@ $env:PYTHONUTF8 = '1'
 | `test_architecture.py` | 分层依赖、轻量 import、旧→新 facade 同一性 |
 | `test_recording.py` | `ActionChunkRunner.on_transition` → canonical 帧 → LeRobot episode |
 | `test_session.py` | 后台 `AgentSession` 命令/快照/暂停/重置/LRU 缓存（fake controller） |
-| `test_ui_window.py` + `_ui_window_suite.py` | Qt 窗口快照消费（fake session）；外层 wrapper 在干净进程运行 |
+| `test_ui_window.py` + `_ui_window_suite.py` | Qt 窗口快照消费（fake session）；外层 wrapper 在干净进程运行；**思考模式三复选框（规划/反思、过程监督/对齐、最终校验）→ env 联动** |
 | `test_session_integration.py` | 真实 DexSuite 在 worker 线程加载/执行/关闭（干净子进程） |
 | `test_ui_e2e.py` | 真实 `DemoWindow` + `AgentSession` + DexSuite 点击运行（干净子进程） |
 | `test_cli_e2e.py` | 真实 `llm-robot.exe` CLI 与外部产物校验 |
@@ -71,7 +71,7 @@ $env:PYTHONUTF8 = '1'
 | `test_snapshots.py` + `snapshots/rule_plans.json` | 规则规划 golden snapshot |
 | `test_robodojo_protocol.py` | RoboDojo/XR Harness 42 任务协议、252/6300 排程、SR/Score 聚合、缺口审计（20 项，无仿真/无网络） |
 | `test_video_compression.py` | Astra 成对块 SSIM 视觉 token 压缩 vs original 全帧基线（18 项：文章数值复现、贪心配对、局限、重建质量、CLI） |
-| `test_real_robot_input.py` | 真机对齐多模态 LLM 输入（28 unit + 2 integration）：图像+q/qd/gripper/TCP、无 oracle、像素反投影、两点三角化 move、push 解析/阶段、非 thinking 预算、校验失败自动修复、对齐门慢微调/消融、反思记忆、上一轮 start/end 多视角历史图像输入与 reset 生命周期、最终校验思考模式 + 确定性 step-outcome 否决、**holding 阶段保持实测 closedness（不再重发 1.0 夹紧）**、真实 DexSuite 标定/controller 冒烟 |
+| `test_real_robot_input.py` | 真机对齐多模态 LLM 输入（28 unit + 2 integration）：图像+q/qd/gripper/TCP、无 oracle、像素反投影、两点三角化 move、push 解析/阶段、非 thinking 预算、校验失败自动修复、对齐门慢微调/消融、反思记忆、上一轮 start/end 多视角历史图像输入与 reset 生命周期、最终校验思考模式 + 确定性证据入 prompt（**由 LLM 裁决、无硬否决**）、**过程中不提炼经验（feedback/verify 无 skill_refinement，仅轮末 reflection）**、plan avoid/spatial 仅提示词、holding 阶段保持实测 closedness、真实 DexSuite 标定/controller 冒烟 |
 | `test_visual_context.py` | Astra 视觉上下文 A/B（5 unit）：original 不变、首帧 full/后续 delta 重建、aligned-block 丢失 vs offset-block 边界保留、多相机 token 账本、reset/非法配置 |
 | `test_retry_runner.py` | 任务级重试/空间记忆（7 unit）：默认 50、`verified` 不读仿真、重试预算、外部二元失败反思、失败反思→成功、`keep_memory`、`reflection_helped`、空间避让匹配、402/停滞护栏 |
 | `test_session_retry.py` | UI `AgentSession` 任务级自动重试与“重置环境保留技能记忆”（2 unit，fake controller，无 DexSuite/网络） |
