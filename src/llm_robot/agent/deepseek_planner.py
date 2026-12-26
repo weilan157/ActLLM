@@ -421,6 +421,7 @@ class DexSuitePlanner:
             # error once and let it repair its own JSON before failing.
             for attempt in range(3):
                 raw, latency_ms = self._stage.complete_json(client, messages, started=started)
+                plan = None
                 try:
                     plan = parse_real_plan_response(
                         raw,
@@ -450,6 +451,25 @@ class DexSuitePlanner:
                     return plan
                 except Exception as exc:
                     if attempt >= 2:
+                        # Avoid-action / spatial-anchor checks are advisory
+                        # guards: never let them abort the whole retry loop
+                        # (the UI previously stopped with "重试启动失败" when
+                        # the LLM could not produce a different plan).  Accept
+                        # the last parsed plan; the stagnation cap / avoid
+                        # prompts still limit repeated failures.
+                        soft_conflict = (
+                            "repeats an action that already failed" in str(exc)
+                            or "spatial anchor conflict" in str(exc)
+                        )
+                        if plan is not None and soft_conflict:
+                            plan.source = "deepseek"
+                            plan.model = str(settings.model)
+                            plan.thinking = bool(settings.thinking)
+                            try:
+                                setattr(plan, "validation_warnings", [str(exc)])
+                            except Exception:
+                                pass
+                            return plan
                         raise
                     repair = (
                         "The previous JSON plan failed deterministic validation: "

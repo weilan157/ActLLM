@@ -194,12 +194,12 @@ LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
 - 2026-12-25 拉取最新后：此前 298 项 + 新模块（runtime/safety/policies/motion/depth/RAP）
   104 项 + 本轮任务重试/空间记忆 7 项 + UI 重试/重置 2 项 + 迁移基准 3 项 = **414 项全量收集**。
-- **全量回归（有 key、覆盖率开启）**：**413 passed, 1 failed, 40 warnings in 515.72s**；
-全仓行覆盖 **79.79%**（13615 statements；
+- **全量回归（有 key、覆盖率开启）**：**413 passed, 1 failed, 40 warnings in 410.98s**；
+全仓行覆盖 **79.86%**（13644 statements；
   `core/real_robot.py` 90%、`agent/real_prompts.py` 94%、`agent/real_parser.py` 73%、
   `agent/deepseek_planner.py` 87%、`agent/executor.py` 80%、`agent/orchestrator.py` 86%、
   `agent/retry_runner.py` 87%、`vision/visual_context.py` 97%）。日志：
-  `artifacts/logs/pytest-spatial3-final.log`；1 failed 为已知 OpenGL 清理 flake（`test_llm_abort_decision_keeps_gripper_closed_and_replans`），单独重跑 1 passed（25.54s）。
+  `artifacts/logs/pytest-spatial4-final.log`；1 failed 为已知 OpenGL 清理 flake（`test_llm_abort_decision_keeps_gripper_closed_and_replans`），单独重跑 1 passed（25.40s）。
 - 拉取后兼容性修复：离线/oracle 路径在未显式指定执行模式时恢复 learned expert
   （`use_deepseek=False`），修复 `test_stack_place_rests_on_support_instead_of_dropping`
   的回归；真实多模态路径默认仍是 `llm_ik`。

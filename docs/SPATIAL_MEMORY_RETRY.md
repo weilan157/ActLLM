@@ -113,8 +113,8 @@
 ## 5. 验证
 
 - 全量 **414 项收集；413 passed / 1 failed**：1 个失败为已知 Genesis/OpenGL 清理 flake
-  （`test_llm_abort_decision_keeps_gripper_closed_and_replans`，单独重跑 25.54s 通过），
-  覆盖率 **79.79%**（13615 statements）；日志 `artifacts/logs/pytest-spatial3-final.log`。
+  （`test_llm_abort_decision_keeps_gripper_closed_and_replans`，单独重跑 25.40s 通过），
+  覆盖率 **79.86%**（13644 statements）；日志 `artifacts/logs/pytest-spatial4-final.log`。
 - `tests/test_retry_runner.py` 新增 `test_spatial_avoid_matcher_and_retry_loop_guards`（空间避让
   匹配、402 立即停止、相同计划停滞停止）；`test_runtime_modules.py` 增加“几何 residual 覆盖视觉
   delta / 振荡断路器不放过非零 LLM 修正”断言；`test_real_robot_input.py` 的 scripted 反思带
@@ -235,4 +235,61 @@
 
 - 针对性：`test_retry_runner.py`、`test_runtime_modules.py`、`test_safety_and_skill_memory.py`、
   `test_transfer_learning_metrics.py` **59 passed**；新增 hover z 冲突、15mm 阈值、过冲/振荡
-  区分断言。全量结果见 `artifacts/logs/pytest-spatial3-final.log`。
+  区分断言。全量结果见 `artifacts/logs/pytest-spatial4-final.log`。
+
+## 8. 第三次 UI 日志复盘：为什么“彻底改坏了”（2026-12-26 晚）
+
+新日志：第 2/3 轮 place 仍失败，第 3 轮反思后下一次重试直接：
+
+```
+[error] 重试启动失败: RuntimeError: ... ValueError: plan repeats an action that
+already failed in the previous round of this same scene: {... place ...}
+```
+
+之后**重试循环结束**，不再有第 4 轮。这是本轮最严重的回归，另有振荡重启问题：
+
+### 8.1 根因
+
+1. **失败动作避让从“提示 + 修复”变成了硬失败，直接杀死重试**
+   - 第 3 轮 place 失败后，`_failed_action_entries` 把它写入 `avoid_actions`；
+   - 下一次重试的 LLM 仍给出同一动作（同 `target_xyz/pixel`）；`plan_real` 校验报
+     “plan repeats an action...”，3 次修复仍未改掉 → 第 3 次抛 `ValueError`；
+   - UI `_begin_retry_attempt` 捕获 start 异常，只打印“重试启动失败”并返回 False →
+     `_finish_run` 结束整个任务。**不是变慢，是重试启动不了。**
+   - 修复：`avoid_actions` 与 `spatial_anchor_conflict` 都改为**软约束**——先让 LLM 用具体冲突
+     修复（3 次）；若最后一次仍冲突且 JSON 已解析成功，**接受该计划继续执行**（不再抛异常），
+     由停滞上限/clean success/下一步反思来限制。硬校验（工作空间、双视角不一致等）仍然抛错。
+   - 新增测试：`test_plan_real_repairs_rejected_single_view_plan` 追加“连续 3 次都复用被禁动作 →
+     仍返回 plan、不抛异常、calls==3”。
+2. **15mm 小过冲豁免让小幅振荡重新变成“耗完预算”**
+   - 第 2 轮：12.4 → 8.3 → 13.2 → 13.2 mm，方向来回翻，4 次修正被用完；
+   - 第 3 轮：8.1 → 11.0 → 12.8 → 21.6 → 24.8 mm，残差越修越大仍继续；
+   - 原来的方向断路器对 <15mm 全放行，等于把 33 轮 ±y 的老问题缩小成“厘米级 ping-pong”。
+   - 修复：新增**收敛断路器**（`last_xy_error_m`）：
+     - 修正后残差比上次**增大 >15%** → 立即 abort；
+     - 修正后残差基本没下降（≥上次 -1.5mm，同向或反向）→ abort；
+     - 只有“反向但确实变小”（如 12.4→8.3）才按过冲允许；
+     - 大反向（≥15mm）仍由振荡断路器拦截。
+   - 上述 12→8→13、8→11 这类序列现在会在第 2 次 gate 就中止去 re-ground，不再耗满 4 次预算。
+3. **最终校验不可用 + 同一动作重试**：第 3 轮最终校验因 two-view reprojection 24.81px 失败，
+   回退规则报错；这不是重试被杀的根因，但会作为一轮失败进入反思/重试；避让软约束后下一轮
+   仍可启动。
+
+### 8.2 现在仍没解决的
+
+- **下降中滑脱**：第 2/3 轮再次出现“对齐通过后在 slow descent 里 closedness→1.0、
+  `held_object_slipped`”，这是当前成功率的主要瓶颈；下一步必须在 settle 前/下降中加
+  **夹持复核 + 立即中止**（closedness 近 1.0 或接触力近 0 → 不释放、保留夹爪、重新抓），
+  或提高抓取裕度。本轮没有修这个物理问题，不能再把它归因于对齐预算。
+- **空间记忆的 place 锚点 z 仍然可能记成 base**（第 3 轮日志 `place:blue cube z=0.01 conf=0.7`）；
+  之前的 1.8cm 下降 guard 只拦 conf≥0.8 的 place 锚点，conf=0.7 的 base 锚点可能漏过。
+  后续应让 `place` 锚点记录 **surface=top**，或从对齐/释放成功事件里自动补一条
+  verified top-face anchor（不读仿真 target）。
+- 不再通过“硬禁动作”保证不重复失败；避免重复现在依靠 prompt + 修复 + 停滞/clean 反思。
+  如果 LLM 一直复用同一失败动作，会由 UI 的相同失败计划上限（默认 4 次）停止。
+
+### 8.3 验证
+
+- 针对性：`test_runtime_modules.py` 新增收敛断路器断言（残差停滞/增大 abort，真正改善才放行）；
+  `test_retry_runner.py`/`test_safety_and_skill_memory.py`/`test_real_robot_input.py` 的修复测试
+  通过；全量见 `artifacts/logs/pytest-spatial4-final.log`。

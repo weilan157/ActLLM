@@ -513,6 +513,43 @@ class TestAlignmentDecision:
         assert small_overshoot.action == "correct"
         assert small_overshoot.oscillation_rejected is False
         assert np.asarray(small_overshoot.corrections)[0] == pytest.approx(0.01, abs=0.003)
+        # A small reverse residual that does NOT improve is still a stall:
+        # bypassing the old direction-only abort must not let 12mm→13mm→13mm
+        # loops burn the whole correction budget.
+        stalled = evaluate_alignment(
+            aligned=False,
+            action="correct",
+            corrections=np.zeros(3),
+            holding=True,
+            confidence=0.7,
+            evidence="no progress",
+            geometry=self._geometry(0.01),
+            interlock_evaluate=interlock.evaluate,
+            budget=AlignmentBudget(),
+            perceived_hold=True,
+            last_correction=[-0.02, 0.0],
+            last_xy_error_m=0.01,
+        )
+        assert stalled.action == "abort"
+        assert "did not shrink" in stalled.abort_reason
+        # Residual growth after a correction (21.6→29.4mm in the UI log) also
+        # aborts immediately instead of chaining a third nudge.
+        grew = evaluate_alignment(
+            aligned=False,
+            action="correct",
+            corrections=np.zeros(3),
+            holding=True,
+            confidence=0.7,
+            evidence="grew",
+            geometry=self._geometry(0.025),
+            interlock_evaluate=interlock.evaluate,
+            budget=AlignmentBudget(),
+            perceived_hold=True,
+            last_correction=[0.02, 0.0],
+            last_xy_error_m=0.02,
+        )
+        assert grew.action == "abort"
+        assert "did not shrink" in grew.abort_reason
 
     def test_evaluate_alignment_budget_exhaustion(self) -> None:
         from llm_robot.runtime.alignment import AlignmentBudget, evaluate_alignment

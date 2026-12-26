@@ -1,4 +1,4 @@
-﻿"""The XR-Harness "Cerebellum" half of the alignment gate.
+"""The XR-Harness "Cerebellum" half of the alignment gate.
 
 ``ActionChunkRunner._run_alignment_gate`` used to do five different jobs in
 one 340-line method: parse the LLM's raw reply, apply the deterministic
@@ -173,6 +173,7 @@ def evaluate_alignment(
     budget: AlignmentBudget,
     perceived_hold: Optional[bool],
     last_correction: Optional[Sequence[float]] = None,
+    last_xy_error_m: Optional[float] = None,
     raise_dz: float = 0.04,
     reason: str = "",
 ) -> AlignmentOutcome:
@@ -372,6 +373,44 @@ def evaluate_alignment(
             last_correction=last_correction,
             max_correction_m=budget.max_correction_m,
         )
+        residual_m = float(np.linalg.norm(
+            np.asarray(geometry.correction_xy, dtype=float).reshape(-1)[:2]
+        ))
+        if (
+            not oscillated
+            and last_xy_error_m is not None
+            and float(last_xy_error_m) >= 0.005
+            and residual_m >= 0.005
+        ):
+            previous_m = float(last_xy_error_m)
+            grew = residual_m > previous_m * 1.15 + 1e-4
+            stalled = residual_m >= previous_m - 0.0015
+            if grew or stalled:
+                return AlignmentOutcome(
+                    action=ACTION_ABORT,
+                    reason=reason,
+                    vetoed=vetoed,
+                    interlock=interlock_record,
+                    geometry_correction=False,
+                    oscillation_rejected=False,
+                    abort_reason=(
+                        "geometry residual did not shrink after the last correction "
+                        f"({previous_m * 1000:.1f} mm -> {residual_m * 1000:.1f} mm); "
+                        "abort to re-ground instead of burning the correction budget"
+                    ),
+                    log_lines=tuple(
+                        logs
+                        + [
+                            (
+                                "warn",
+                                "几何残差未收敛（上次 "
+                                f"{previous_m * 1000:.1f} mm → 本次 "
+                                f"{residual_m * 1000:.1f} mm），停止链式微调 "
+                                "→ 中止交由重规划（收敛断路器）",
+                            )
+                        ]
+                    ),
+                )
         if oscillated:
             return AlignmentOutcome(
                 action=ACTION_ABORT,
