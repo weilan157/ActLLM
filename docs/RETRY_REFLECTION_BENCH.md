@@ -1,4 +1,4 @@
-﻿# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
+# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
 
 > 2026-12-25。目标：重试次数可配置（默认 50）、失败后让 LLM 反思出
 > `refined_skill`，下一轮带着 skill memory 重试并成功；覆盖全部环境与机械臂，
@@ -126,15 +126,15 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 
 ## 5. 测试与限制
 
-- `tests/test_retry_runner.py`：6 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
+- `tests/test_retry_runner.py`：7 项单测（默认 50/校验、`verified` 不读仿真、重试预算、
   外部失败反思、失败反思→后续成功、`reflection_helped`、`keep_memory` reset、LLM playbook
-  保留/修订/提速决策与 outcome ledger 解析）。
+  保留/修订/提速决策与 outcome ledger 解析、空间避让匹配与 402/停滞护栏）。
 - `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
   保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **413 项**；最近带覆盖率运行 **412 passed, 1 failed, 40 warnings in 524.76s**
-  （1 failed 为已知 OpenGL 清理 flake，单独重跑通过；全仓 79.79%，`agent/retry_runner.py`
-  87%、`agent/orchestrator.py` 86%）。新增 6 项重试单测全通过。
+- 全量收集 **414 项**；最近带覆盖率运行 **412 passed, 2 failed, 40 warnings in 476.68s**
+  （2 failed 均为已知 OpenGL 清理 flake，分别单独重跑通过；全仓 79.65%，`agent/retry_runner.py`
+  87%、`agent/orchestrator.py` 86%）。重试/空间记忆 7 项单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
   修复旧 `stack_place` 回归（真实多模态默认仍 `llm_ik`）。
 - 完整 11×16×真实 API×50 重试在本机不可行（单 attempt 约 1–2 分钟，176 组合即使 1 次
@@ -219,4 +219,23 @@ UI 重置后技能仍在、重试用尽后停止（2 项均通过）。
 
 - `test_retry_runner.py`：解析 LLM playbook（decision/recipe/active_skills/speed_goal/reason、非法 decision 丢弃）、`_outcome_ledger()` 与 `format_outcome_ledger()`；不再有 PROVEN 成本/冻结测试。
 - `test_real_robot_input.py`：`test_every_round_reflects_and_refines_skill_even_on_success` 的 scripted reflection 带 playbook；断言 `controller.playbook` 保存、下一轮 plan 同时带 `YOUR LLM-AUTHORED PLAYBOOK` 与 `YOUR OUTCOME LEDGER`、`reset(keep_memory=True)` 保留 playbook；不再断言任何控制器硬选配方。
-- 全量收集 413 项；最近带覆盖率运行与耗时见 [tests/README.md](../../tests/README.md) 和 `artifacts/logs/`。
+- 全量收集 414 项；最近带覆盖率运行与耗时见 [tests/README.md](../../tests/README.md) 和 `artifacts/logs/`。
+
+### 7.4 空间记忆与重复失败/振荡护栏（2026-12-26）
+
+用户 33 次 UI 重试日志显示：**只有文字规则、没有同场景空间锚点**，同一 `pick target_xyz`
+被复用 20 轮，对齐方向在 wrist peek 的 ±y 间振荡，最后 DeepSeek HTTP 402 余额耗尽。
+
+- 新增 LLM 自写的 **`spatial_memory`**（grasp/place/target/object 的 `target_xyz`、camera+pixel、
+  confidence、evidence）：同 scene/seed 的 `keep_memory` 保留，换 seed 清空，**不导出/不跨构型迁移**；
+  plan/reflect prompt 均可见，可按失败修订/降置信度。
+- `avoid_actions`：只记录上一失败轮中**真正失败**的 pick/place/push/move 动作（target 4mm/
+  relative 4mm/pixel 2.5px），下一轮 prompt 禁止复用，并进入 `plan_real` 的 3 次校验修复循环。
+- 对齐 `correct`：优先用**实测几何 residual** 覆盖 LLM 视觉 delta；几何方向翻号直接 abort
+  重规划（振荡断路器），不再链式 ±y nudge；align prompt 展示 `geometry_xy_error_mm`。
+- 重试护栏：HTTP 402/Insufficient Balance **立即停止**；连续相同失败计划达到
+  `LLM_ROBOT_MAX_STAGNANT_ATTEMPTS`（默认 4）停止（`run_with_retries` 与 UI `AgentSession` 均有）。
+- 真实 API 探针 `spatial_probe9`（2 轮）：round1 成功后记录 red grasp `[0.4068,0.1722,0.0169]`、
+  blue place `[0.6189,0.0995,0.0215]` 等 3 条；round2 读取并按失败更新（place 置信度 0.5 +
+  overhead 顶面点），证明记录→注入→修订链路工作。
+- 详细背景、修复和未验证项见 [SPATIAL_MEMORY_RETRY.md](SPATIAL_MEMORY_RETRY.md)。

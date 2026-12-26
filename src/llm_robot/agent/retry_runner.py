@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import time
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -32,6 +33,37 @@ DEFAULT_EXTERNAL_FAILURE_NOTE = (
     "wrong and change the next attempt's skill (trigger -> check -> action)."
 )
 SUCCESS_CRITERIA = ("verified", "task_success")
+DEFAULT_MAX_STAGNANT_ATTEMPTS = 4
+_FATAL_API_MARKERS = (
+    "insufficient balance",
+    "insufficient_balance",
+    "http 402",
+    "error code: 402",
+)
+
+
+def _is_fatal_api_error(error: str) -> bool:
+    text = str(error or "").lower()
+    return any(marker in text for marker in _FATAL_API_MARKERS)
+
+
+def _plan_signature(plan: Any) -> tuple[str, ...]:
+    """Stable signature of a planned action sequence (for stagnation stops)."""
+    if plan is None:
+        return ()
+    steps = []
+    for step in list(getattr(plan, "steps", []) or []):
+        try:
+            params = json.dumps(
+                getattr(step, "params", {}) or {},
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+        except Exception:
+            params = str(getattr(step, "params", ""))
+        steps.append(f"{getattr(step, 'type', '')}:{params}")
+    return tuple(steps)
 
 
 def resolve_max_retries(value: Optional[int] = None) -> int:
@@ -92,6 +124,7 @@ class RetryOutcome:
     failure_then_success: bool = False
     reflection_helped: bool = False
     elapsed_s: float = 0.0
+    stopped_reason: str = ""
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -107,6 +140,7 @@ class RetryOutcome:
             "failure_then_success": self.failure_then_success,
             "reflection_helped": self.reflection_helped,
             "elapsed_s": round(self.elapsed_s, 2),
+            "stopped_reason": self.stopped_reason,
             "attempts": _jsonable(self.attempts),
         }
 
@@ -129,6 +163,7 @@ def run_with_retries(
     max_ticks: int = 6000,
     reset_seed: Optional[int] = None,
     external_note: str = DEFAULT_EXTERNAL_FAILURE_NOTE,
+    max_stagnant_attempts: Optional[int] = None,
     on_attempt: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> RetryOutcome:
     """Run ``instruction`` until success or ``max_retries`` failed retries.
@@ -152,6 +187,18 @@ def run_with_retries(
     started = time.perf_counter()
     total_attempts = retries + 1
     had_failed_attempt_with_refinement = False
+    if max_stagnant_attempts is None:
+        try:
+            max_stagnant_attempts = int(
+                os.environ.get(
+                    "LLM_ROBOT_MAX_STAGNANT_ATTEMPTS",
+                    str(DEFAULT_MAX_STAGNANT_ATTEMPTS),
+                )
+            )
+        except (TypeError, ValueError):
+            max_stagnant_attempts = DEFAULT_MAX_STAGNANT_ATTEMPTS
+    stagnant_count = 0
+    last_signature: tuple[str, ...] = ()
 
     for attempt_number in range(1, total_attempts + 1):
         if attempt_number > 1:
@@ -214,6 +261,7 @@ def run_with_retries(
             {
                 "plan": plans,
                 "error": error,
+                "plan_signature": list(_plan_signature(plan)) if plan is not None else None,
                 "stopped_by_ticks": stopped_by_ticks,
                 "ticks": int(ticks),
                 "elapsed_s": round(time.perf_counter() - attempt_started, 2),
@@ -258,6 +306,28 @@ def run_with_retries(
             outcome.retries_used = attempt_number - 1
             outcome.reflection_helped = bool(attempt_number > 1 and had_failed_attempt_with_refinement)
             break
+        if error and _is_fatal_api_error(error):
+            # 402 Insufficient Balance cannot be cured by retrying; stop
+            # immediately instead of burning more failed attempts.
+            outcome.stopped_reason = "api_unavailable_balance"
+            break
+        signature = _plan_signature(plan)
+        if signature:
+            if signature == last_signature:
+                stagnant_count += 1
+            else:
+                stagnant_count = 1
+                last_signature = signature
+            if (
+                max_stagnant_attempts
+                and int(max_stagnant_attempts) > 0
+                and stagnant_count >= int(max_stagnant_attempts)
+            ):
+                # The same exact plan keeps failing.  Stop burning API budget;
+                # the next useful change needs new information, not another
+                # identical retry.
+                outcome.stopped_reason = "stagnant_same_plan"
+                break
         if stopped_by_ticks:
             # Do not start another full attempt after an explicit tick budget.
             break

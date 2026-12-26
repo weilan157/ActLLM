@@ -484,12 +484,15 @@ class TestAlignmentGateBehavior:
         assert np.allclose(descend.target_xyz, [0.5, 0.0, 0.05])
 
     def test_geometry_overrides_llm_guessed_metric_correction(self) -> None:
-        """LLM's guessed metres are overridden when geometry knows the offset.
+        """The measured geometry residual overrides the LLM's visual guess.
 
-        The alignment gate now runs in THINKING mode, so its metric dx/dy is
-        trusted as-is: geometry (derived from the model's object_pixel, which
-        jitters) must NOT override a correction the model explicitly gave; it
-        is only a fallback when the model gives zero corrections.
+        UI logs (2026-12-26) showed repeated ±y end-effector nudges because the
+        wrist "peek direction" flipped sign between attempts.  Geometry is
+        derived from the same scene/support check used by the release
+        interlock, so when the model asks to correct and a non-oscillating
+        geometry residual exists, the controller applies that measured delta
+        (bounded) instead of the speculative visual guess.  The LLM still owns
+        the release/correct/raise/abort decision.
         """
         # Object at pixel [221.05, 120] -> XY [0.48, 0.0]; target [0.5, 0.0].
         def align_check(step, obs, attempt):
@@ -507,10 +510,11 @@ class TestAlignmentGateBehavior:
         _, runner = self._runner(align_check=align_check)
         assert runner._run_alignment_gate(_FakeAlignObs([0.5, 0.0, 0.08])) is True
         record = runner.alignment_history[-1]
-        # The model's own metric correction is applied unchanged.
-        assert record.get("geometry_correction") is None
+        # The measured geometry residual (+0.02 m) overrides the LLM's +0.05 m
+        # visual guess; the decision (action=correct) is still the LLM's.
+        assert record.get("geometry_correction") is True
         correction = np.asarray(record["corrections"], dtype=float)
-        assert correction[0] == pytest.approx(0.05, abs=1e-4)
+        assert correction[0] == pytest.approx(0.02, abs=3e-3)
 
     def test_oscillating_geometry_delta_is_rejected(self) -> None:
         """A geometry delta that reverses the last correction is not applied.

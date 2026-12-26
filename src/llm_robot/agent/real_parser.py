@@ -554,6 +554,57 @@ def _normalize_abstract_principles(raw: Any) -> list[dict[str, str]]:
     return out
 
 
+def _normalize_spatial_memory(raw: Any) -> list[dict[str, Any]]:
+    """Normalize same-scene spatial anchors recorded by the LLM.
+
+    Unlike common/abstract skills these *do* contain coordinates/pixels, but
+    they are valid only for the current reset scene/seed and are never
+    exported for cross-embodiment transfer.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in list(raw)[:8]:
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("kind", "") or "").strip().lower()
+        if kind not in {"grasp", "place", "target", "object", "view"}:
+            continue
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "object": str(item.get("object", item.get("label", "")) or "").strip()[:80],
+        }
+        xyz = item.get("target_xyz")
+        if xyz is not None:
+            try:
+                arr = np.asarray(xyz, dtype=float).reshape(-1)
+                if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                    entry["target_xyz"] = [round(float(v), 4) for v in arr[:3]]
+            except (TypeError, ValueError):
+                pass
+        for key in ("camera", "camera2"):
+            if str(item.get(key, "") or "").strip():
+                entry[key] = str(item.get(key)).strip()
+        for key in ("pixel", "pixel2"):
+            if item.get(key) is not None:
+                try:
+                    arr = np.asarray(item.get(key), dtype=float).reshape(-1)
+                    if arr.size >= 2 and np.all(np.isfinite(arr[:2])):
+                        entry[key] = [round(float(v), 2) for v in arr[:2]]
+                except (TypeError, ValueError):
+                    pass
+        try:
+            entry["confidence"] = round(
+                float(np.clip(float(item.get("confidence", 0.0)), 0.0, 1.0)), 2
+            )
+        except (TypeError, ValueError):
+            entry["confidence"] = 0.0
+        entry["evidence"] = str(item.get("evidence", "") or "").strip()[:300]
+        if "target_xyz" in entry or ("camera" in entry and "pixel" in entry):
+            out.append(entry)
+    return out
+
+
 def parse_real_feedback_response(
     raw: str,
     *,
@@ -776,6 +827,7 @@ def parse_real_reflection_response(
         "abstract_principles": _normalize_abstract_principles(
             payload.get("abstract_principles")
         ),
+        "spatial_memory": _normalize_spatial_memory(payload.get("spatial_memory")),
         "source": source,
         "latency_ms": latency_ms,
         "model": model,

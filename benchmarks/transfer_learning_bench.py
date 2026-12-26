@@ -274,6 +274,8 @@ def _apply_external_failure_signal(
             rec["abstract_principles"] = _jsonable(
                 list(controller.abstract_principles)
             )
+            rec["spatial_memory"] = _jsonable(list(controller.spatial_memory))
+            rec["avoid_actions"] = _jsonable(list(controller.avoid_actions))
             rec["skill_refinements"] = _jsonable(list(controller.skill_refinements))
             rec["lessons"] = list(controller.lessons)
             rec["round"] = int(controller.turn_count)
@@ -410,6 +412,12 @@ def run_round(
             ),
             "embodiment_profile": _jsonable(
                 dict(getattr(controller, "embodiment_profile", {}) or {})
+            ),
+            "spatial_memory": _jsonable(
+                list(getattr(controller, "spatial_memory", []) or [])
+            ),
+            "avoid_actions": _jsonable(
+                list(getattr(controller, "avoid_actions", []) or [])
             ),
             "skill_refinements": _jsonable(
                 list(getattr(controller, "skill_refinements", []) or [])

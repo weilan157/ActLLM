@@ -8,9 +8,11 @@ import pytest
 
 from llm_robot.agent.retry_runner import (
     DEFAULT_MAX_RETRIES,
+    _is_fatal_api_error,
     resolve_max_retries,
     run_with_retries,
 )
+from llm_robot.agent.deepseek_planner import _plan_repeats_avoided
 
 pytestmark = pytest.mark.unit
 
@@ -252,6 +254,69 @@ def test_resolve_max_retries_defaults_50_and_validates(monkeypatch) -> None:
         resolve_max_retries("many")
     with pytest.raises(ValueError):
         run_with_retries(FakeController([]), "x", success_criterion="bogus")
+
+
+def test_spatial_avoid_matcher_and_retry_loop_guards() -> None:
+    # 1) An exact repeated failed pick target is detected (within 4 mm).
+    plan = SimpleNamespace(
+        steps=[
+            SimpleNamespace(
+                type="pick", params={"target_xyz": [0.1001, 0.2, 0.03]}
+            )
+        ]
+    )
+    avoid = [{"type": "pick", "target_xyz": [0.1, 0.2, 0.03]}]
+    assert _plan_repeats_avoided(plan, avoid) == avoid[0]
+    assert _plan_repeats_avoided(plan, [{"type": "place", "target_xyz": [0.1, 0.2, 0.03]}]) is None
+
+    # 2) HTTP 402 / Insufficient Balance must stop immediately, never retry.
+    class FatalController(FakeController):
+        def start(self, instruction):
+            raise RuntimeError(
+                "DeepSeek HTTP 402: Insufficient Balance (insufficient_balance_error)"
+            )
+
+    assert _is_fatal_api_error("DeepSeek HTTP 402: Insufficient Balance") is True
+    fatal = FatalController([])
+    fatal_outcome = run_with_retries(
+        fatal, "stack", max_retries=50, success_criterion="verified"
+    )
+    assert fatal_outcome.attempts_used == 1
+    assert fatal_outcome.stopped_reason == "api_unavailable_balance"
+    assert fatal.reset_calls == []
+
+    # 3) The identical failing plan repeated K times stops instead of burning
+    #    the whole retry budget.
+    class StagnantController(FakeController):
+        def start(self, instruction):
+            self.attempt += 1
+            self.runner.verified_success = False
+            return SimpleNamespace(
+                plan=SimpleNamespace(
+                    steps=[
+                        SimpleNamespace(
+                            type="pick",
+                            params={
+                                "camera": "front",
+                                "pixel": [97.0, 160.0],
+                                "target_xyz": [0.5637, -0.019, 0.121],
+                            },
+                        )
+                    ]
+                )
+            )
+
+    stagnant = StagnantController([{}] * 20)
+    stagnant_outcome = run_with_retries(
+        stagnant,
+        "stack",
+        max_retries=10,
+        success_criterion="verified",
+        max_stagnant_attempts=3,
+    )
+    assert stagnant_outcome.success is False
+    assert stagnant_outcome.attempts_used == 3
+    assert stagnant_outcome.stopped_reason == "stagnant_same_plan"
 
 
 def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> None:

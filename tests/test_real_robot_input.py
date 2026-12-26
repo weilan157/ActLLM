@@ -1514,6 +1514,17 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
                     "why_general": "depends only on current visibility and reprojection consistency",
                 }
             ],
+            "spatial_memory": [
+                {
+                    "kind": "grasp",
+                    "object": "cube",
+                    "target_xyz": [0.45, 0.0, 0.03],
+                    "camera": "wrist",
+                    "pixel": [50.0, 60.0],
+                    "confidence": 0.8,
+                    "evidence": "pick confirmed + lift",
+                }
+            ],
         },
     )
     controller = DemoController(
@@ -1556,6 +1567,9 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         assert controller.common_skills and controller.common_skills[0]["skill"] == "pick"
         assert controller.abstract_principles
         assert "consistent camera pair" in controller.abstract_principles[0]["principle"]
+        assert controller.spatial_memory
+        assert controller.spatial_memory[0]["kind"] == "grasp"
+        assert controller.spatial_memory[0]["target_xyz"] == [0.45, 0.0, 0.03]
         assert any(
             "YOUR LLM-AUTHORED PLAYBOOK" in _joined_text(call)
             and "speed_optimize" in _joined_text(call)
@@ -1564,6 +1578,8 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
             and "works on any arm/gripper" in _joined_text(call)
             and "ABSTRACT TASK PRINCIPLES" in _joined_text(call)
             and "consistent camera pair" in _joined_text(call)
+            and "SPATIAL MEMORY for THIS reset scene/seed" in _joined_text(call)
+            and "target_xyz=[0.450, 0.000, 0.030]" in _joined_text(call)
             and "steps=" in _joined_text(call)
             for call in scripted.calls
         )
@@ -1575,6 +1591,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         saved_playbook = dict(controller.playbook)
         saved_common = [dict(item) for item in controller.common_skills]
         saved_abstract = [dict(item) for item in controller.abstract_principles]
+        saved_spatial = [dict(item) for item in controller.spatial_memory]
         saved_turns = controller.turn_count
         controller.reset(keep_memory=True)
         assert controller.skill_refinements == saved_refinements
@@ -1583,6 +1600,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         assert controller.playbook == saved_playbook
         assert controller.common_skills == saved_common
         assert controller.abstract_principles == saved_abstract
+        assert controller.spatial_memory == saved_spatial
         assert controller.turn_count == saved_turns
         assert controller.runner.plan is None and controller.runner.verified_success is None
     finally:

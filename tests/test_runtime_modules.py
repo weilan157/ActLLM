@@ -439,6 +439,25 @@ class TestAlignmentDecision:
         assert outcome.action == "correct"
         assert outcome.geometry_correction is True
         assert np.asarray(outcome.corrections)[0] == pytest.approx(0.02, abs=0.003)
+        # Even when the model proposes a speculative visual delta in the
+        # opposite direction, the measured geometry residual wins (the UI log
+        # showed sign-flipping wrist "peek" nudges).
+        overridden = evaluate_alignment(
+            aligned=False,
+            action="correct",
+            corrections=np.array([0.0, -0.02, 0.0]),
+            holding=True,
+            confidence=0.7,
+            evidence="peek says -y",
+            geometry=self._geometry(0.02),
+            interlock_evaluate=interlock.evaluate,
+            budget=AlignmentBudget(),
+            perceived_hold=True,
+        )
+        assert overridden.action == "correct"
+        assert overridden.geometry_correction is True
+        assert np.asarray(overridden.corrections)[0] == pytest.approx(0.02, abs=0.003)
+        assert np.asarray(overridden.corrections)[1] == pytest.approx(0.0, abs=1e-6)
 
     def test_evaluate_alignment_rejects_oscillating_geometry(self) -> None:
         from llm_robot.runtime.alignment import AlignmentBudget, evaluate_alignment
@@ -460,6 +479,22 @@ class TestAlignmentDecision:
         )
         assert outcome.action == "abort"
         assert outcome.oscillation_rejected is True
+        # A nonzero model correction must not bypass the oscillation breaker.
+        chained = evaluate_alignment(
+            aligned=False,
+            action="correct",
+            corrections=np.array([0.02, 0.0, 0.0]),
+            holding=True,
+            confidence=0.7,
+            evidence="try again",
+            geometry=self._geometry(0.02),
+            interlock_evaluate=interlock.evaluate,
+            budget=AlignmentBudget(),
+            perceived_hold=True,
+            last_correction=[-0.02, 0.0],
+        )
+        assert chained.action == "abort"
+        assert chained.oscillation_rejected is True
 
     def test_evaluate_alignment_budget_exhaustion(self) -> None:
         from llm_robot.runtime.alignment import AlignmentBudget, evaluate_alignment

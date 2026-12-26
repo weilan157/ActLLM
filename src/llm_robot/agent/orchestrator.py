@@ -162,6 +162,13 @@ class DemoController:
         self.common_skills: list[dict[str, Any]] = []
         self.abstract_principles: list[dict[str, Any]] = []
         self.embodiment_profile: dict[str, Any] = {}
+        # Scene-specific spatial anchors recorded by the LLM (same seed only;
+        # NEVER exported for cross-embodiment transfer).
+        self.spatial_memory: list[dict[str, Any]] = []
+        self.spatial_memory_seed: Optional[int] = None
+        # Exact actions that failed in the previous round of this scene; the
+        # planner must re-ground instead of repeating them verbatim.
+        self.avoid_actions: list[dict[str, Any]] = []
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -530,6 +537,8 @@ class DemoController:
             common_skills=list(self.common_skills),
             abstract_principles=list(self.abstract_principles),
             embodiment_profile=dict(self.embodiment_profile) if self.embodiment_profile else None,
+            spatial_memory=list(self.spatial_memory),
+            avoid_actions=list(self.avoid_actions),
         )
 
     def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -813,6 +822,68 @@ class DemoController:
                 }
             )
         return entries
+
+    def _failed_action_entries(self) -> list[dict[str, Any]]:
+        """Exact failed pick/place/push/move actions of this round.
+
+        Only actions judged failed (motion failure or visual supervisor
+        rejection) are included; a successful pick inside an otherwise failed
+        round stays reusable.
+        """
+        entries: dict[str, dict[str, Any]] = {}
+
+        def _add(step_type: str, params: dict[str, Any]) -> None:
+            if step_type not in {"pick", "place", "push", "move"}:
+                return
+            entry: dict[str, Any] = {"type": step_type}
+            if params.get("target_xyz") is not None:
+                try:
+                    arr = np.asarray(params["target_xyz"], dtype=float).reshape(-1)
+                    if arr.size >= 3 and np.all(np.isfinite(arr[:3])):
+                        entry["target_xyz"] = [round(float(v), 4) for v in arr[:3]]
+                except (TypeError, ValueError):
+                    pass
+            elif params.get("relative") and any(k in params for k in ("dx", "dy", "dz")):
+                entry["relative"] = True
+                for k in ("dx", "dy", "dz"):
+                    entry[k] = round(float(params.get(k, 0.0) or 0.0), 4)
+            elif all(k in params for k in ("x", "y", "z")):
+                for k in ("x", "y", "z"):
+                    entry[k] = round(float(params.get(k, 0.0) or 0.0), 4)
+            for k in ("camera", "camera2"):
+                if params.get(k):
+                    entry[k] = str(params[k])
+            for k in ("pixel", "pixel2"):
+                if params.get(k) is not None:
+                    try:
+                        arr = np.asarray(params[k], dtype=float).reshape(-1)
+                        if arr.size >= 2:
+                            entry[k] = [round(float(v), 2) for v in arr[:2]]
+                    except (TypeError, ValueError):
+                        pass
+            if any(k in entry for k in ("target_xyz", "relative", "x")):
+                entries[json.dumps(entry, sort_keys=True, ensure_ascii=False)] = entry
+
+        for item in self.feedback_history:
+            step = item.get("step") if isinstance(item, dict) else None
+            if not isinstance(step, dict):
+                continue
+            failed = False
+            decision = item.get("supervisor_decision")
+            if isinstance(decision, dict) and decision.get("success") is False:
+                failed = True
+            if item.get("robot_execution_success") is False:
+                failed = True
+            if failed:
+                _add(str(step.get("type", "")), dict(step.get("params", {}) or {}))
+        for outcome in self.runner.step_outcomes:
+            if bool(getattr(outcome, "success", False)):
+                continue
+            _add(
+                str(getattr(outcome, "type", "")),
+                dict(getattr(outcome, "params", {}) or {}),
+            )
+        return list(entries.values())[-8:]
 
     @staticmethod
     def _step_failed_for_llm(step: Any, outcome: Any) -> bool:
@@ -1309,6 +1380,7 @@ class DemoController:
                 common_skills=list(self.common_skills),
                 abstract_principles=list(self.abstract_principles),
                 embodiment_profile=dict(self.embodiment_profile) if self.embodiment_profile else None,
+                spatial_memory=list(self.spatial_memory),
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
@@ -1334,6 +1406,29 @@ class DemoController:
                     for item in abstract_principles
                     if isinstance(item, dict)
                 ][-6:]
+            spatial_updates = reflection.get("spatial_memory")
+            if isinstance(spatial_updates, list) and spatial_updates:
+                merged: dict[tuple[str, str], dict[str, Any]] = {
+                    (str(item.get("kind", "")), str(item.get("object", ""))): dict(item)
+                    for item in self.spatial_memory
+                    if isinstance(item, dict)
+                }
+                for item in spatial_updates:
+                    if not isinstance(item, dict):
+                        continue
+                    key = (str(item.get("kind", "")), str(item.get("object", "")))
+                    merged[key] = dict(item)
+                self.spatial_memory = list(merged.values())[-10:]
+                if self.spatial_memory:
+                    self.spatial_memory_seed = self.seed
+            # Remember the exact actions of a failed round so the next planner
+            # must re-ground instead of repeating them verbatim.  A successful
+            # round clears the avoid list; only actions judged failed are
+            # recorded (a successful pick inside a failed round stays reusable).
+            if verified is True and not forced_failure:
+                self.avoid_actions = []
+            else:
+                self.avoid_actions = self._failed_action_entries()
             if playbook:
                 self.playbook = dict(playbook)
             if isinstance(refined, dict) and any(
@@ -1359,6 +1454,8 @@ class DemoController:
                     "common_skills": copy.deepcopy(self.common_skills),
                     "abstract_principles": copy.deepcopy(self.abstract_principles),
                     "embodiment_profile": copy.deepcopy(self.embodiment_profile),
+                    "spatial_memory": copy.deepcopy(self.spatial_memory),
+                    "avoid_actions": copy.deepcopy(self.avoid_actions),
                     "external_completion_check": bool(forced_failure),
                     "reflection": reflection,
                 }
@@ -1397,6 +1494,7 @@ class DemoController:
                 "playbook": dict(playbook) if playbook else {},
                 "common_skills": copy.deepcopy(self.common_skills),
                 "abstract_principles": copy.deepcopy(self.abstract_principles),
+                "spatial_memory": copy.deepcopy(self.spatial_memory),
             }
             self.conversation.append(
                 {
@@ -1470,6 +1568,20 @@ class DemoController:
                     "learn",
                     f"抽象任务原则（{len(self.abstract_principles)} 条）: "
                     + " | ".join(principle_parts),
+                )
+            if self.spatial_memory:
+                spatial_parts = []
+                for item in self.spatial_memory[-8:]:
+                    coords = item.get("target_xyz")
+                    spatial_parts.append(
+                        f"[{item.get('kind', '?')}:{item.get('object', '?')}] "
+                        + (f"target_xyz={coords} " if coords is not None else "")
+                        + f"conf={item.get('confidence', '?')}"
+                    )
+                self.runner.log(
+                    "learn",
+                    f"空间记忆（{len(self.spatial_memory)} 条，仅当前场景/seed）: "
+                    + " | ".join(spatial_parts),
                 )
             if lesson or next_time or refined:
                 parts = [f"经验沉淀: {lesson}" if lesson else ""]
@@ -2009,11 +2121,15 @@ class DemoController:
                 "common_skills",
                 "abstract_principles",
                 "embodiment_profile",
+                "spatial_memory",
+                "spatial_memory_seed",
+                "avoid_actions",
                 "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
             saved["turn_count"] = int(self.turn_count)
-        self.sim.reset(seed=self.seed if seed is None else seed)
+        target_seed = self.seed if seed is None else seed
+        self.sim.reset(seed=target_seed)
         self.runner.plan = None
         self.runner.completed = False
         self.runner.aborted = False
@@ -2025,6 +2141,9 @@ class DemoController:
         self.common_skills = []
         self.abstract_principles = []
         self.embodiment_profile = {}
+        self.spatial_memory = []
+        self.spatial_memory_seed = None
+        self.avoid_actions = []
         self.transfer_source = ""
         self.round_history = []
         self._round_active = False
@@ -2048,6 +2167,15 @@ class DemoController:
         if keep_memory:
             for name, value in saved.items():
                 setattr(self, name, value)
+            if (
+                self.spatial_memory_seed is not None
+                and int(self.spatial_memory_seed) != int(target_seed)
+            ):
+                # A different seed is a different scene: spatial anchors are
+                # invalid, while general skills/lessons still transfer.
+                self.spatial_memory = []
+                self.avoid_actions = []
+            self.spatial_memory_seed = target_seed
             self._trim_conversation()
 
     def close(self) -> None:

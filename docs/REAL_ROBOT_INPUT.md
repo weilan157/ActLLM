@@ -193,13 +193,13 @@ LLM_ROBOT_VISUAL_COMPRESSION_THRESHOLD=0.05
 - `tests/test_live_deepseek.py`：新增 `test_live_deepseek_multimodal_image_input`（真实 API
   接受 PNG image_url 并识别纯红图）；原 connectivity、plan/feedback/verify 仍通过；共 3 项。
 - 2026-12-25 拉取最新后：此前 298 项 + 新模块（runtime/safety/policies/motion/depth/RAP）
-  104 项 + 本轮任务重试 6 项 + UI 重试/重置 2 项 + 迁移基准 3 项 = **413 项全量收集**。
-- **全量回归（有 key、覆盖率开启）**：**412 passed, 1 failed, 40 warnings in 524.76s**；
-全仓行覆盖 **79.79%**（13244 statements；
+  104 项 + 本轮任务重试/空间记忆 7 项 + UI 重试/重置 2 项 + 迁移基准 3 项 = **414 项全量收集**。
+- **全量回归（有 key、覆盖率开启）**：**412 passed, 2 failed, 40 warnings in 476.68s**；
+全仓行覆盖 **79.65%**（13508 statements；
   `core/real_robot.py` 90%、`agent/real_prompts.py` 94%、`agent/real_parser.py` 73%、
   `agent/deepseek_planner.py` 87%、`agent/executor.py` 80%、`agent/orchestrator.py` 86%、
   `agent/retry_runner.py` 87%、`vision/visual_context.py` 97%）。日志：
-  `artifacts/logs/pytest-force-knowledge-final.log`；1 failed 为已知 OpenGL 清理 flake，单独重跑 1 passed（27.22s）。
+  `artifacts/logs/pytest-spatial-final.log`；2 failed 均为已知 OpenGL 清理 flake，分别单独重跑 1 passed（25.96s / 30.41s）。
 - 拉取后兼容性修复：离线/oracle 路径在未显式指定执行模式时恢复 learned expert
   （`use_deepseek=False`），修复 `test_stack_place_rests_on_support_instead_of_dropping`
   的回归；真实多模态路径默认仍是 `llm_ik`。
@@ -451,7 +451,7 @@ mug、fruit）；**4 个环境（pan、drill、tool_hang、coffee）尚未解决
 | `vision/visual_context.py` | `VisualContextCompressor`：original/astra 帧重建、文章 token 模型、PSNR/PNG 统计 |
 | `benchmarks/visual_context_ab.py` | 真实 VLM QA + real-robot A/B（usage、token、PNG、PSNR） |
 | `tests/test_visual_context.py` | 视觉上下文 A/B 5 项单测 |
-| `tests/test_retry_runner.py` | 任务级重试/记忆保留/外部失败反思、LLM playbook/outcome ledger、语义记忆导出导入 6 项单测 |
+| `tests/test_retry_runner.py` | 任务级重试/记忆保留/外部失败反思、LLM playbook/outcome ledger、语义记忆导出导入、空间避让匹配与 402/停滞护栏 7 项单测 |
 | `tests/test_transfer_learning_metrics.py` | 迁移基准纯指标 3 项单测（几何堆叠误差、轨迹/jerk、arm:gripper） |
 | `benchmarks/transfer_learning_bench.py` | 多轮源学习→语义记忆→其他机械臂/夹爪 scratch/transfer A/B |
 | `tests/test_real_robot_input.py`、`tests/test_live_deepseek.py` | 上述 30 + 1 项测试 |

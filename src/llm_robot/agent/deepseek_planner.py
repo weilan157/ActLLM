@@ -55,6 +55,62 @@ from .targets import _position_targets
 MAX_MOTION_PROPOSAL_STEP_M = 0.05
 
 
+def _vec_close(a: Any, b: Any, tol: float) -> bool:
+    try:
+        va = np.asarray(a, dtype=float).reshape(-1)
+        vb = np.asarray(b, dtype=float).reshape(-1)
+        if va.size == 0 or va.size != vb.size:
+            return False
+        return bool(np.all(np.isfinite(va)) and np.all(np.abs(va - vb) <= tol))
+    except (TypeError, ValueError):
+        return False
+
+
+def _step_matches_avoided(step: Any, avoid: dict[str, Any]) -> bool:
+    """True when a planned step is the exact failed action to avoid."""
+    if str(getattr(step, "type", "")) != str(avoid.get("type", "")):
+        return False
+    params = dict(getattr(step, "params", {}) or {})
+    if avoid.get("target_xyz") is not None:
+        return _vec_close(params.get("target_xyz"), avoid.get("target_xyz"), 0.004)
+    if avoid.get("relative"):
+        # Relative moves can be encoded with target_xyz too; compare deltas if present.
+        keys = ("dx", "dy", "dz")
+        if all(k in avoid for k in keys):
+            return all(
+                _vec_close([params.get(k, 0.0)], [avoid.get(k, 0.0)], 0.004)
+                for k in keys
+            )
+    if all(k in avoid for k in ("x", "y", "z")):
+        return all(
+            _vec_close([params.get(k, 0.0)], [avoid.get(k, 0.0)], 0.004)
+            for k in ("x", "y", "z")
+        )
+    if avoid.get("camera") and avoid.get("pixel") is not None:
+        return (
+            str(params.get("camera", "")) == str(avoid.get("camera", ""))
+            and _vec_close(params.get("pixel"), avoid.get("pixel"), 2.5)
+            and (
+                not avoid.get("camera2")
+                or (
+                    str(params.get("camera2", "")) == str(avoid.get("camera2", ""))
+                    and _vec_close(params.get("pixel2"), avoid.get("pixel2"), 2.5)
+                )
+            )
+        )
+    return False
+
+
+def _plan_repeats_avoided(
+    plan: DemoPlan, avoid_actions: Optional[list[dict[str, Any]]]
+) -> Optional[dict[str, Any]]:
+    for step in list(getattr(plan, "steps", []) or []):
+        for avoid in avoid_actions or []:
+            if isinstance(avoid, dict) and _step_matches_avoided(step, avoid):
+                return dict(avoid)
+    return None
+
+
 class DexSuitePlanner:
     """DeepSeek-backed stage-1 planner for DexSuite environments with rule fallback.
 
@@ -182,6 +238,8 @@ class DexSuitePlanner:
         common_skills: Optional[list[dict[str, Any]]] = None,
         abstract_principles: Optional[list[dict[str, Any]]] = None,
         embodiment_profile: Optional[dict[str, Any]] = None,
+        spatial_memory: Optional[list[dict[str, Any]]] = None,
+        avoid_actions: Optional[list[dict[str, Any]]] = None,
     ) -> DemoPlan:
         """Plan from real-robot inputs: RGB images + proprioception, no oracle targets."""
         if not self._deepseek_ready:
@@ -205,6 +263,8 @@ class DexSuitePlanner:
                 common_skills=common_skills,
                 abstract_principles=abstract_principles,
                 embodiment_profile=embodiment_profile,
+                spatial_memory=spatial_memory,
+                avoid_actions=avoid_actions,
             )
             # Deterministic validation can reject a grounded plan (e.g. a
             # single-view move, a pixel outside the workspace or a two-view
@@ -223,6 +283,13 @@ class DexSuitePlanner:
                         latency_ms=latency_ms,
                         source="deepseek",
                     )
+                    repeated = _plan_repeats_avoided(plan, avoid_actions)
+                    if repeated:
+                        raise ValueError(
+                            "plan repeats an action that already failed in the "
+                            "previous round of this same scene: "
+                            + str(repeated)
+                        )
                     plan.source = "deepseek"
                     plan.model = str(settings.model)
                     plan.thinking = bool(settings.thinking)
@@ -243,6 +310,13 @@ class DexSuitePlanner:
                         "single view only when the object is genuinely visible in one view. Never "
                         "guess a second pixel on the table/background."
                     )
+                    if "repeats an action that already failed" in str(exc):
+                        repair += (
+                            " The plan repeated an EXACT previously failed action. "
+                            "Do not reuse its target_xyz, relative delta, or camera-pixel pair: "
+                            "re-ground from the CURRENT images, choose a different pixel pair/"
+                            "view/depth/approach, or use a different target point."
+                        )
                     messages = messages + [
                         {"role": "assistant", "content": raw},
                         {"role": "user", "content": repair},
@@ -602,6 +676,7 @@ class DexSuitePlanner:
         common_skills: Optional[list[dict[str, Any]]] = None,
         abstract_principles: Optional[list[dict[str, Any]]] = None,
         embodiment_profile: Optional[dict[str, Any]] = None,
+        spatial_memory: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
@@ -626,6 +701,7 @@ class DexSuitePlanner:
                 common_skills=common_skills,
                 abstract_principles=abstract_principles,
                 embodiment_profile=embodiment_profile,
+                spatial_memory=spatial_memory,
             )
             raw, latency_ms = self._stage.complete_json(client, messages, started=started)
             reflection = parse_real_reflection_response(

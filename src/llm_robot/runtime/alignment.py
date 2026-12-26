@@ -356,6 +356,63 @@ def evaluate_alignment(
             ),
         )
 
+    if action == ACTION_CORRECT and geometry.computed and geometry.correction_xy is not None:
+        # Prefer the measured geometry residual whenever the model asked to
+        # correct.  Visual "peek direction" in a close-up can flip sign
+        # between attempts (the UI log showed ±y oscillation); the controller
+        # already owns a measured XY residual and the release interlock
+        # requires geometric agreement, so a speculative model delta must not
+        # override it.  The LLM still decides release/correct/raise/abort.
+        candidate, oscillated = geometry_fallback_correction(
+            geometry,
+            last_correction=last_correction,
+            max_correction_m=budget.max_correction_m,
+        )
+        if oscillated:
+            return AlignmentOutcome(
+                action=ACTION_ABORT,
+                reason=reason,
+                vetoed=vetoed,
+                interlock=interlock_record,
+                geometry_correction=False,
+                oscillation_rejected=True,
+                abort_reason=(
+                    "geometry correction direction reversed; abort to re-ground "
+                    "instead of chaining opposite nudges"
+                ),
+                log_lines=tuple(
+                    logs
+                    + [
+                        (
+                            "warn",
+                            "几何差与上一次修正方向相反（object_pixel 不稳定），"
+                            "拒绝继续微调 → 中止交由重规划（断路器）",
+                        )
+                    ]
+                ),
+            )
+        if candidate is not None:
+            model_delta = np.asarray(corrections, dtype=float).reshape(-1)[:2]
+            logs.append(
+                (
+                    "align",
+                    "采用实测几何差修正 "
+                    f"Δ={np.round(candidate, 4).tolist()} m（xy error "
+                    f"{float(geometry.xy_error_m or 0.0) * 1000:.0f} mm）；"
+                    f"LLM 视觉请求 Δ={np.round(model_delta, 4).tolist()} m",
+                )
+            )
+            return AlignmentOutcome(
+                action=ACTION_CORRECT,
+                corrections=tuple(float(v) for v in candidate),
+                reason=reason,
+                vetoed=vetoed,
+                interlock=interlock_record,
+                geometry_correction=True,
+                oscillation_rejected=False,
+                log_lines=tuple(logs),
+            )
+
     if action == ACTION_ABORT or float(np.linalg.norm(corrections)) < 1e-4:
         # No metric dx/dy from the model -> try the geometry fallback.
         # Only when the model itself asked to correct: an explicit abort or a

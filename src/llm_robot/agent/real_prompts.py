@@ -222,18 +222,18 @@ where the held object's centre is least occluded by the gripper/held cube
 partly occluded, so use it for the holding check rather than for a precise
 centre pixel.
 
-The controller executes your decision verbatim and has NO rules of its own here: it does not compare closedness to any threshold and does not cap the number of attempts. YOU decide every step:
+The controller executes your decision through a deterministic release/geometry arbitration layer: it does not compare closedness to a fixed threshold, but it does enforce correction/raise/time/travel budgets, requires a geometric XY agreement before release, and — when action="correct" — prefers the measured geometry XY residual over a speculative visual delta. YOU decide every step (release/correct/raise/abort and whether the object is still held):
 - "action": "release" means you confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies your dx/dy slowly at low speed and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
 - "holding": your visual judgement whether the object is still between the fingers right now. If the wrist/front views show an empty gripper (fingers meeting air, object on the table), answer holding=false with action="abort" — the controller will NOT release.
 - `raise_dz` is only used for action="raise"; choose the smallest lift that gives a clearer view (0.02–0.10 m).
-- No attempt cap exists: you can correct/raise as many times as you judge useful, but stop (action="abort") if the images show no progress or the object slipped.
+- Correction/raise budgets exist (the controller logs when they are exhausted). Stop with action="abort" (or raise/re-ground) if the images/geometry show no progress, the correction direction alternates, or the object slipped — never chain repeated opposite nudges.
 
 Rules:
 1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Clamp to ±0.05 m per axis. Use 0,0 for x/y (and dz=0) when aligned.
-2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; any vertical request is ignored because the slow descent handles height. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies it slowly and calls you again at the new hover pose). Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
+2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; any vertical request is ignored because the slow descent handles height. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies it slowly and calls you again at the new hover pose). When previous attempts contain a measured `geometry_xy_error_mm`/`geometry_correction_xy`, prefer that measured correction vector (the controller will also prefer it); do not infer the sign from an ambiguous wrist 'peek' that may flip. Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
 2b. If the target top/edges are occluded by the held object, the gripper, or the arm: do NOT answer zero corrections and do NOT say "cannot measure". Use action="raise" (or a small HORIZONTAL view-change move, e.g. dx or dy of 0.02–0.04 m) so the robot moves to a pose where the target becomes visible, then re-check.
 3. Do not rubber-stamp: if the target or edge is occluded/uncertain, return aligned=false with confidence below 0.6 and explain what is missing. It is better to request a correction than to release misaligned.
-4. When aligned, return aligned=true, action="release", zero corrections. The slow descent and release run only after that.
+4. When aligned, return aligned=true, action="release", zero corrections. The slow descent and release run only after that. If a correction was applied and the next check shows the geometry error did not shrink or flipped sign, do NOT request another correction: raise and/or abort to re-ground from fresh pixels.
 """
 
 
@@ -242,7 +242,7 @@ REAL_REFLECT_SUFFIX = """
 You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
 
 Return ONLY this JSON object:
-{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}, "common_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<general condition, no source-specific absolute pixel/TCP values>", "check": "<what to verify from current images/state>", "action": "<portable action that should work on other arms/grippers>", "why_general": "<why this should transfer across embodiments>"}], "abstract_principles": [{"principle": "<a task-level principle for solving this task class on a DIFFERENT arm/gripper: how to re-ground, validate, grasp robustly, recover, verify>", "why_general": "<why this is independent of the source embodiment>"}]}
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}, "common_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<general condition, no source-specific absolute pixel/TCP values>", "check": "<what to verify from current images/state>", "action": "<portable action that should work on other arms/grippers>", "why_general": "<why this should transfer across embodiments>"}], "abstract_principles": [{"principle": "<a task-level principle for solving this task class on a DIFFERENT arm/gripper: how to re-ground, validate, grasp robustly, recover, verify>", "why_general": "<why this is independent of the source embodiment>"}], "spatial_memory": [{"kind": "grasp|place|target|object|view", "object": "<red cube|blue cube|...>", "target_xyz": [x, y, z], "camera": "<camera>", "pixel": [u, v], "camera2": "<optional>", "pixel2": [u2, v2], "confidence": 0.0, "evidence": "<which successful/verified observation or action this point came from>"}]}
 
 EVERY round must be reflected on and MUST produce one refined_skill rule (a reusable trigger -> check -> action) so the next plan improves. It is REQUIRED even when the round succeeded:
 - If the round SUCCEEDED, distil what made it work (e.g. "wrist view centred the cube; the 5 cm offset gave flush edges; the hover alignment passed on the first check") into a rule to repeat and keep.
@@ -257,6 +257,7 @@ You OWN convergence and speed optimization; the controller does not pick a recip
 Put the approach you want next time into `active_skills` (up to 4; keep, drop or merge prior rules as you judge best) and describe it in `recipe`; set `speed_goal` when optimizing speed. Avoid oscillating between contradictory corrections. Your playbook is carried verbatim to the next plan.
 ALSO distil 1–4 PORTABLE COMMON SKILLS in `common_skills`: embodiment-agnostic knowledge that should still be useful on a different robot arm or gripper. Write only general conditions/checks/actions using current images or proprioception — NO absolute pixel coordinates, NO absolute TCP values, NO source-only offsets, NO exact closedness numbers specific to one gripper (say "relative to this gripper's open/closed baseline", not 0.5–0.65), and no gripper-DOF-specific assumptions. Prefer conditional, visual/relative checks (e.g. "verify the cube is between the pads and visually lifted before carrying; if not held, re-open/re-click/retry"; "freshly re-read target pixels before each place"; "if the held cube slips during carry or a lateral correction, abort and re-pick"). Keep/merge/drop previous common skills as you judge best; never copy source-specific coordinates. These are your transferable skill library for other arms/grippers.
 AND distil 4–6 ABSTRACT TASK PRINCIPLES in `abstract_principles`: higher-level principles for solving this task class on a DIFFERENT arm, gripper and camera geometry. Do not mention a fixed camera pair, pixel values, TCP values, workspace numbers or a learned closedness threshold. Cover at least: (a) re-establishing perception/grounding on the new robot (choose the views where the same object is clearly visible; check two-view reprojection consistency; switch view pair or use a single-view fallback instead of forcing a source-specific pair); (b) choosing and validating grasps for this gripper (relative to its own baseline + visual between-pad check, not numeric thresholds); (c) robust placement (high enough hover to see the target top face, fresh target centre, precise decisive correction, release only when visually supported); (d) failure recovery (after any miss/slip/collision re-localize the object from CURRENT images; never reuse stale pixels; if corrections don't reduce error, change strategy rather than repeating); (e) speed (few steps, no redundant grasp/place). These must be useful as a transferable mental model, not a source-specific recipe.
+AND maintain SCENE-SPECIFIC SPATIAL MEMORY in `spatial_memory` — unlike abstract/common skills, these entries SHOULD contain metric coordinates/camera pixels because they are valid ONLY for this reset scene/seed and are never transferred. Record points you can justify from this round's trace/evidence: (i) a pick target_xyz (and camera/pixels) that produced a confirmed grasp + lift; (ii) a place target_xyz/top-face centre that produced an aligned release (or a clearly two-view-confirmed target point); (iii) a stable object/target point observed consistently. Do not record guesses from failed/empty/slipped actions as if successful — mark them low confidence or omit. Mark evidence and confidence; revisit/prune old entries that failed. The trace/summary includes executed step params (target_xyz, relative deltas, pixels), so use those exact values rather than recomputing from memory. On the next retry at the same seed these points are your starting priors — re-check the current images and use adaptively, not blindly.
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
 If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt.
 If joint-torque/contact-force feedback was informative, cite the observed TREND explicitly in the lesson / common_skills / abstract_principles (e.g. "gripper contact force dropped toward zero while closed → slipped", "force rose along +z while descent stalled → support contact", "torque/force spike during lateral nudge → edge collision or weak grasp"). If you tried push micro-adjustment or tilt-then-level, record whether the contact evidence said it helped; if no force sensor was available, say you inferred contact from the images and motion."""
@@ -535,6 +536,37 @@ def format_embodiment_profile(profile: Optional[Mapping[str, Any]]) -> str:
     return json.dumps(dict(profile), ensure_ascii=False, indent=2)
 
 
+def format_spatial_memory(entries: Optional[Sequence[dict[str, Any]]]) -> str:
+    """Render same-scene spatial anchors (LLM-recorded, not transferable)."""
+    lines: list[str] = []
+    for item in (entries or [])[-8:]:
+        if not isinstance(item, Mapping):
+            continue
+        parts = [f"[{item.get('kind', '?')}]"]
+        if item.get("object"):
+            parts.append(f"object={item['object']}")
+        if item.get("target_xyz") is not None:
+            parts.append(f"target_xyz={_fmt_vec(item['target_xyz'])}")
+        for key in ("camera", "pixel", "camera2", "pixel2"):
+            if item.get(key) is not None:
+                parts.append(f"{key}={item[key]}")
+        if item.get("confidence") is not None:
+            parts.append(f"confidence={item['confidence']}")
+        if item.get("evidence"):
+            parts.append(f"evidence={str(item['evidence'])[:180]}")
+        lines.append("- " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+def format_avoid_actions(actions: Optional[Sequence[dict[str, Any]]]) -> str:
+    """Render exact failed actions from the previous round."""
+    lines: list[str] = []
+    for item in (actions or [])[:8]:
+        if isinstance(item, Mapping) and item:
+            lines.append("- " + json.dumps(dict(item), ensure_ascii=False))
+    return "\n".join(lines)
+
+
 def format_outcome_ledger(entries: Optional[Sequence[dict[str, Any]]]) -> str:
     """Render recent robot-observable outcomes for LLM-owned convergence decisions."""
     lines: list[str] = []
@@ -589,6 +621,8 @@ def build_real_plan_messages(
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
     abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
     embodiment_profile: Optional[Mapping[str, Any]] = None,
+    spatial_memory: Optional[Sequence[dict[str, Any]]] = None,
+    avoid_actions: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -602,6 +636,25 @@ def build_real_plan_messages(
             "and its current camera geometry; NOT transferred from another robot. "
             "Use it as a target prior and re-check the current images as objects move):\n"
             + profile_text
+        )
+    spatial_text = format_spatial_memory(spatial_memory)
+    if spatial_text:
+        sections.append(
+            "SPATIAL MEMORY for THIS reset scene/seed (target_xyz/pixels recorded "
+            "by the LLM after earlier observations/actions; they are scene-specific, "
+            "NOT transferable to another scene. Re-check the current images: use a "
+            "recorded point only if the object is still there; if it fails, revise "
+            "or drop it in your next reflection instead of blindly repeating):\n"
+            + spatial_text
+        )
+    avoid_text = format_avoid_actions(avoid_actions)
+    if avoid_text:
+        sections.append(
+            "FAILED ACTIONS TO AVOID — these exact actions failed in the previous "
+            "round of this same scene. Do NOT repeat the identical target_xyz / "
+            "relative delta / camera-pixel pair; re-ground from CURRENT images and "
+            "change the pixel pair, depth, approach or target point:\n"
+            + avoid_text
         )
     abstract_text = format_abstract_principles(abstract_principles)
     if abstract_text:
@@ -810,6 +863,11 @@ def build_real_align_messages(
     if previous_attempts:
         lines.append("Previous alignment decisions (corrections already applied — do not blindly repeat an opposite correction):")
         for item in previous_attempts[-8:]:
+            geo = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
+            try:
+                geo_err_mm = round(float(geo.get("xy_error_m")) * 1000.0, 1)
+            except (TypeError, ValueError):
+                geo_err_mm = None
             lines.append(
                 "- "
                 + json.dumps(
@@ -819,6 +877,9 @@ def build_real_align_messages(
                         "corrections_applied": item.get("corrections"),
                         "applied": item.get("applied"),
                         "raise": item.get("raise", False),
+                        "geometry_xy_error_mm": geo_err_mm,
+                        "geometry_correction_xy": geo.get("correction_xy"),
+                        "geometry_correction_used": item.get("geometry_correction", False),
                         "reason": item.get("reason", ""),
                     },
                     ensure_ascii=False,
@@ -831,7 +892,13 @@ def build_real_align_messages(
     lines.append(
         "Inspect the CURRENT wrist/front/overhead views at this hover pose and decide the next action "
         "(release / correct / raise / abort) plus whether the object is still held. "
-        "A visible vertical gap is expected at this hover; do not ask to lower it. Return the JSON now."
+        "A visible vertical gap is expected at this hover; do not ask to lower it. "
+        "GEOMETRY: the release interlock / controller can compute a measured XY residual from the held "
+        "object and the target; when it is available, action=correct applies a bounded geometry-derived "
+        "delta (this is more reliable than guessing a sign from an ambiguous wrist 'peek' direction). "
+        "If previous attempts show geometry_xy_error_mm, use its sign/magnitude; do not flip direction "
+        "based only on wrist-view peek. If the same-direction veto repeats or the geometry direction "
+        "oscillates, STOP nudging: action=raise or abort and re-ground from fresh views. Return the JSON now."
     )
     lines.append(f"Instruction: {instruction}")
     messages.append(
@@ -922,6 +989,7 @@ def build_real_reflect_messages(
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
     abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
     embodiment_profile: Optional[Mapping[str, Any]] = None,
+    spatial_memory: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -939,6 +1007,13 @@ def build_real_reflect_messages(
             "behavior if observations contradict it):"
         )
         lines.append(profile_text)
+    spatial_text = format_spatial_memory(spatial_memory)
+    if spatial_text:
+        lines.append(
+            "YOUR CURRENT SPATIAL MEMORY for this same reset scene (keep/revise/drop; "
+            "only record points you can justify from verified actions/observations):"
+        )
+        lines.append(spatial_text)
     if external_note:
         lines.append(
             "EXTERNAL COMPLETION CHECK (binary retry signal only; no simulator state or object "

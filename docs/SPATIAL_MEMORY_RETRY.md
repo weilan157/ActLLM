@@ -1,0 +1,123 @@
+# 为什么“多次重试没学到空间位置” + 空间记忆/重复失败/对齐振荡修复（2026-12-26）
+
+## 1. 用户 UI 日志的诊断（第 2 轮起，33 次重试，最终 402）
+
+日志里不是“完全没学到”——LLM 每轮都在产出 `lesson`、`refined_skill`、`common_skills`、
+`abstract_principles`，也知道“单视角 pick 会放大约 5–7cm 误差”“别连续 ±y nudge”。真正的问题是：
+
+1. **只有文字规则，没有可复用的空间锚点**：`keep_memory=True` 保留了技能/playbook/对话，但
+   没有把“这个 scene/seed 里哪个 `target_xyz`、哪个 camera+pixel 真的抓到了红块、哪个放置点真的
+   通过了蓝块顶面对齐”存下来。每轮 reset 回同一 seed 后，模型仍要从 10px 小图重新猜坐标，
+   相同的错误会重演。
+2. **重复完全相同的失败动作**：第 13–32 轮反复使用
+   `pick target_xyz=[0.5637,-0.0190,0.1209]`（单视角），下降停在 z≈0.118（桌面以上 ~10cm），
+   夹空后继续重试。文字 lesson 说“不要重复”，但计划仍复用了同一组数字/像素。
+3. **没有“成功就记空间、失败就避让”的闭环**：没有把成功的抓取点/放置点写回下一轮，也没有把
+   本轮实际失败的目标点/像素对列入下一轮禁止清单。空间学习只停留在 prose。
+4. **对齐方向用 wrist “peek” 视觉猜，导致 ±y 振荡**：日志出现
+   “几何差与上一次修正方向相反（object_pixel 不稳定），不采用”后，LLM 仍轮流请求
+   `+y/-y 12–22mm`，4 次修正预算耗尽；而几何仲裁其实给出更可信的 residual（如 20–49mm）。
+   UI 这轮仍是默认“最多 4 次修正”，没有启用 benchmark 的 1/1 断路器。
+5. **预算与 API 问题**：`LLM_ROBOT_MAX_RETRIES=50` 被 33 轮重复失败消耗；最后
+   `DeepSeek HTTP 402 Insufficient Balance` 才中断。402 不可通过重试恢复，应在第一次出现时停止。
+
+## 2. 本轮实现的修复
+
+### 2.1 场景专属空间记忆 `spatial_memory`（LLM 自己写，不是控制器/仿真器注入）
+
+- 反思 JSON 新增 `spatial_memory` 列表，每条：
+  `kind (grasp|place|target|object|view)`、`object`、`target_xyz`、`camera`/`pixel`（可选
+  `camera2`/`pixel2`）、`confidence`、`evidence`。
+- prompt 明确：**这是唯一允许写坐标/像素的学习层**——只对当前 reset scene/seed 有效、绝不跨
+  robot/scene 迁移；只记录“有证据”的点：确认抓取并抬起的 pick target、对齐通过并释放的 place
+  target / 顶面中心、两视角确认稳定的物体点；失败/空气抓/滑脱的低置信或省略；下一轮失败就修订。
+- controller 保存/合并（同 `(kind, object)` 更新，最多 10 条），在 plan prompt 中显示
+  `SPATIAL MEMORY for THIS reset scene/seed`，在 reflection prompt 中显示现有条目让 LLM 修订；
+  `[learn] 空间记忆(...)` 日志可见。
+- **生命周期**：`reset(keep_memory=True)` 且 seed 不变 → 保留；seed 改变/普通 reset → 清空
+  （不同场景的坐标无效）；`export_memory()` **不导出**它，`import_memory()` 不导入——跨构型迁移
+  仍然只有抽象/公共技能，空间坐标不迁移。
+- 该记忆由 executed trace 里的真实 step params 与结果支持，不读 `sim.targets`/oracle 位置。
+
+### 2.2 失败动作避让 + 规划重试
+
+- `_failed_action_entries()` 从本轮 `feedback_history` 的 supervisor 失败判断与失败的
+  `step_outcomes` 中提取实际失败的动作（`pick/place/push/move` 的 `target_xyz`、
+  relative deltas、camera+pixel 对）。**只记失败的那一步**——同一失败轮里成功的 pick 不避让。
+- `avoid_actions` 仅保留上一失败轮；成功轮清空；`keep_memory` 同 seed 保留。
+- plan prompt 显示 `FAILED ACTIONS TO AVOID — exact actions failed in previous round`。
+- `plan_real` 在规划校验阶段检查：若计划重复上轮失败动作（target 4mm/relative 4mm/pixel 2.5px
+  内），视为校验失败，带着具体冲突进入**已有的 3 次修复循环**，要求换视角/像素/深度/目标；
+  prompt/repair 都明确“不要复用同一组数字/像素”。
+- 这直接针对日志中连续 20 轮复用 `[0.5637,-0.019,0.1209]` 的锚定。
+
+### 2.3 对齐：采用实测几何 residual + 振荡断路器
+
+- 之前：LLM 只要给了任何 dx/dy，就用 LLM 的视觉 delta；geometry fallback 只在 LLM 给 0 时用。
+  日志证明 wrist “peek direction” 会翻号，LLM delta 与几何 residual 相反时把误差推大。
+- 现在 `runtime/alignment.py`：当 LLM 选择 `action="correct"` 且控制器有实测 `geometry.correction_xy`
+  时：
+  - 若几何方向与上次修正不冲突 → **用几何 residual（按单次上限裁剪）覆盖视觉猜测**，
+    日志 `采用实测几何差修正 Δ=...；LLM 视觉请求 Δ=...`；
+  - 若几何方向与上次相反（`object_pixel` 不稳定）→ **不再接受 LLM 反向 nudge，直接 abort
+    交给重规划**（`oscillation_rejected=True`），避免 ±y 无限 ping-pong。
+  - LLM 仍决定 release/correct/raise/abort 与 holding；控制器只提供更可靠的几何测量与安全断路器。
+- align prompt：previous attempts 现在带 `geometry_xy_error_mm`、`geometry_correction_xy`、
+  `geometry_correction_used`；规则明确“信任实测 geometry，不要凭 wrist peek 猜符号；若同向
+  veto 重复或方向翻转，就 raise/abort 重接地，不要链式 nudge”；不再声称“没有尝试上限”。
+
+### 2.4 重试成本/API 安全
+
+- `run_with_retries` 与 UI `AgentSession` 都增加：
+  - **402/Insufficient Balance 立即停止**（`stopped_reason="api_unavailable_balance"`，日志
+    “停止重试；请充值后重新开始任务”），不再继续消耗重试；
+  - **相同失败计划停滞保护**：连续相同 plan signature（步骤 type+params）达到
+    `LLM_ROBOT_MAX_STAGNANT_ATTEMPTS`（默认 **4**）就停止重试（`stopped_reason="stagnant_same_plan"`），
+    避免 33 轮烧预算。可通过 env 调整/设 0 关闭。
+- 注意：`.env` 里仍默认 50 次上限；停滞/402 是额外的提前停止护栏；本次没有改 50 默认值。
+
+## 3. 真实 API 探针（spatial_probe9，2 轮 stack/franka+robotiq，seed 0）
+
+`artifacts/learning_transfer/spatial_probe9/`（API 连通性 ping 成功之后）：
+
+- **Round 1 成功**（4 steps，XY 7.02mm）并记录 3 条空间记忆：
+  - `grasp red cube`：`target_xyz=[0.4068,0.1722,0.0169]`，wrist `[115,175]` + front `[148,158]`，
+    confidence 0.9，evidence=“已确认中段夹持+抬起”；
+  - `place blue cube`：`target_xyz=[0.6189,0.0995,0.0215]`，wrist `[120,165]` + front `[140,178]`，
+    confidence 0.9，evidence=“对齐门通过（XY residual 2.6mm）并释放叠上”；
+  - `object blue cube`：顶面中心同坐标，confidence 0.85。
+- **Round 2** 读到这 3 条记忆，并因失败更新：
+  - 把 place 记忆 confidence 降到 0.5，evidence 记录“round1 wrist 像素过了，但 round2 被 held cube
+    遮挡 → 改用 overhead 接地”；
+  - 新增 overhead `object blue cube [108,93]`，confidence 0.7；
+  - `avoid_actions` 记录了本轮失败动作（旧实现把整轮所有动作都列入，探针后已改为**只列真正失败的
+    step**，避免把同一轮成功的 pick 也禁止）。
+- 探针证明：**空间锚点能由 LLM 在成功后写出、下一轮能读到、能按失败修订**；`export_memory()` 中
+  不包含这些坐标（跨构型迁移仍不带坐标）。
+- Round 2 仍失败（XY 7.36mm 但 z 偏高 +53mm），说明空间记忆还需要更多轮验证/更准确的 place
+  顶面 z；但它已不再是“完全没学到位置”。
+
+## 4. 现在仍要做/未验证
+
+- 用户这轮 33 轮 UI 场景没有在修复后重跑（长时间真实重试成本高，且当时 API 余额耗尽）。
+  新代码需**重启 UI** 才会加载；建议 `.env` 设 `LLM_ROBOT_MAX_ALIGN_CORRECTIONS=1`、
+  `LLM_ROBOT_MAX_ALIGN_RAISES=1`、`LLM_ROBOT_MAX_STAGNANT_ATTEMPTS=4`（或直接用当前默认：
+  几何 residual 覆盖 + 振荡断路器已能在 4 次预算内阻止翻号 nudge）。
+- `spatial_memory` 是否显著提高长重试成功率，还需真实多轮 A/B；本轮只验证了记录→注入→修订链路。
+- 建议下一步：把 `spatial_memory` 的 grasp/place z、hover 高度与相机对在 UI 里展示；对同一 seed
+  的第 2 轮开始比较“用记忆” vs “不用记忆”的首次成功轮次和步数。若某条记忆连续失败，让 LLM 在
+  反思里显式降置信度/换 overhead 顶面点。
+- 其它：日志中单视角 z=0.121（桌面之上 10cm）仍可能来自模型手写 `target_xyz` 而非像素反投影；
+  prompt 已要求 pick 用 camera+pixel 而不是手算 z；`avoid_actions` 会拦住重复同一组数字。
+
+## 5. 验证
+
+- 全量 **414 项收集；412 passed / 2 failed**：2 个失败均为已知 Genesis/OpenGL 清理 flake
+  （`test_failed_step_reports...`、`test_llm_raise_then_release...`，分别单独重跑 25.96s / 30.41s
+  通过），覆盖率 **79.65%**（13508 statements）；日志 `artifacts/logs/pytest-spatial-final.log`。
+- `tests/test_retry_runner.py` 新增 `test_spatial_avoid_matcher_and_retry_loop_guards`（空间避让
+  匹配、402 立即停止、相同计划停滞停止）；`test_runtime_modules.py` 增加“几何 residual 覆盖视觉
+  delta / 振荡断路器不放过非零 LLM 修正”断言；`test_real_robot_input.py` 的 scripted 反思带
+  `spatial_memory`，断言下一轮 plan prompt 含 `SPATIAL MEMORY` 与记录的 target_xyz、reset keep_memory
+  保留空间记忆。`test_safety_and_skill_memory.py` 的
+  `test_geometry_overrides_llm_guessed_metric_correction` 更新为新的“实测几何优先”契约。

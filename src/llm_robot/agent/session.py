@@ -25,6 +25,11 @@ from typing import Any, Callable, Optional
 
 from ..config import Settings
 from ..simulation.dexsuite.catalog import GRIPPERS, MANIPULATORS, SINGLE_ARM_ENVS
+from .retry_runner import (
+    DEFAULT_MAX_STAGNANT_ATTEMPTS,
+    _is_fatal_api_error,
+    _plan_signature,
+)
 
 DEFAULT_TICK_INTERVAL_S = 0.033
 DEFAULT_CAMERA_INTERVAL_S = 0.4
@@ -228,6 +233,8 @@ class AgentSession:
         self._retry_instruction = ""
         self._retry_attempts = 0
         self._retry_max = 0
+        self._stagnant_plan_sig: tuple[str, ...] = ()
+        self._stagnant_count = 0
 
         if auto_start:
             self.start()
@@ -536,6 +543,8 @@ class AgentSession:
         self._retry_instruction = ""
         self._retry_attempts = 0
         self._retry_max = 0
+        self._stagnant_plan_sig = ()
+        self._stagnant_count = 0
 
     def _close_controller(self, controller: Any) -> None:
         if controller is None:
@@ -974,9 +983,42 @@ class AgentSession:
         failed = (not succeeded) and (
             bool(failed_reason) or aborted or verified is False
         )
+        fatal_api = _is_fatal_api_error(failed_reason)
+        try:
+            max_stagnant = int(
+                os.environ.get(
+                    "LLM_ROBOT_MAX_STAGNANT_ATTEMPTS",
+                    str(DEFAULT_MAX_STAGNANT_ATTEMPTS),
+                )
+            )
+        except (TypeError, ValueError):
+            max_stagnant = DEFAULT_MAX_STAGNANT_ATTEMPTS
+        plan_sig = _plan_signature(getattr(run, "plan", None))
+        stagnant_stop = False
+        if failed and plan_sig:
+            if plan_sig == self._stagnant_plan_sig:
+                self._stagnant_count += 1
+            else:
+                self._stagnant_plan_sig = plan_sig
+                self._stagnant_count = 1
+            if max_stagnant > 0 and self._stagnant_count >= max_stagnant:
+                stagnant_stop = True
+        if fatal_api:
+            self._append_log(
+                "retry",
+                "DeepSeek 返回余额不足（HTTP 402），停止重试；请充值后重新开始任务",
+            )
+        elif stagnant_stop:
+            self._append_log(
+                "retry",
+                f"连续 {self._stagnant_count} 次相同的失败计划，停止重试以节省 API；"
+                "请检查空间记忆/换用不同视角后重新下达指令",
+            )
         if (
             not succeeded
             and failed
+            and not fatal_api
+            and not stagnant_stop
             and self._retry_instruction
             and self._retry_attempts < self._retry_max
             and bool(getattr(controller, "real_mode_active", False))
@@ -1028,6 +1070,11 @@ class AgentSession:
             run = controller.start(self._retry_instruction)
         except Exception as exc:
             self._append_log("error", f"重试启动失败: {type(exc).__name__}: {exc}")
+            if _is_fatal_api_error(str(exc)):
+                self._append_log(
+                    "retry",
+                    "DeepSeek 余额不足（HTTP 402），不再继续重试；请充值后重新开始任务",
+                )
             return False
         self._retry_attempts = attempt
         self._run = run
