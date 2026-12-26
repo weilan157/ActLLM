@@ -141,10 +141,10 @@ plan = encode_frames(frames, strategy="astra")     # 或 strategy="original"（�
 `aligned-block` 的语义丢失）。
 
 **验证**：`tests/test_video_compression.py` 18 项 + `tests/test_visual_context.py` 5 项全部通过；
-拉取最新后全量收集 413 项，带覆盖率运行 **413 passed in 395.28s**（0 failed；
-全仓 80.27%，13022 statements；
+拉取最新后全量收集 413 项，带覆盖率运行 **412 passed, 1 failed in 541.43s**（1 failed 为 OpenGL 清理 flake，单独重跑通过；
+全仓 80.30%，13063 statements；
 `llm_robot.vision.video_compression` 91%、`vision/visual_context.py` 97%）。日志：
-`artifacts/logs/pytest-common-skills-final.log`（最新）、`artifacts/logs/pytest-video-compression.log`。
+`artifacts/logs/pytest-abstract-final.log`（最新）、`artifacts/logs/pytest-video-compression.log`。
 
 ## 6. 接入真实 LLM 输入的 A/B 实验（2026-12-25）
 

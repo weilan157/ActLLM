@@ -270,6 +270,9 @@ def _apply_external_failure_signal(
             rec["external_failure_reflection"] = _jsonable(reflection)
             rec["playbook"] = _jsonable(dict(controller.playbook))
             rec["common_skills"] = _jsonable(list(controller.common_skills))
+            rec["abstract_principles"] = _jsonable(
+                list(controller.abstract_principles)
+            )
             rec["skill_refinements"] = _jsonable(list(controller.skill_refinements))
             rec["lessons"] = list(controller.lessons)
             rec["round"] = int(controller.turn_count)
@@ -355,6 +358,9 @@ def run_round(
             "playbook": _jsonable(dict(getattr(controller, "playbook", {}) or {})),
             "common_skills": _jsonable(
                 list(getattr(controller, "common_skills", []) or [])
+            ),
+            "abstract_principles": _jsonable(
+                list(getattr(controller, "abstract_principles", []) or [])
             ),
             "skill_refinements": _jsonable(
                 list(getattr(controller, "skill_refinements", []) or [])
@@ -566,9 +572,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--conditions", nargs="*", default=["scratch", "transfer"], choices=["scratch", "transfer"])
     parser.add_argument(
         "--memory-scope",
-        choices=["full", "playbook", "common"],
-        default="common",
-        help="transfer scope: full = playbook+skill_refinements+lessons; playbook = LLM-authored playbook/active_skills only; common = playbook + LLM-distilled portable common_skills (default)",
+        choices=["full", "playbook", "common", "abstract"],
+        default="abstract",
+        help="transfer scope: full = everything; playbook = source playbook only; common = playbook+common_skills; abstract = abstract_principles+common_skills only (default, most portable)",
     )
     parser.add_argument("--instruction", default=STACK_INSTRUCTION)
     parser.add_argument("--seed", type=int, default=0)
@@ -716,7 +722,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 if condition == "transfer" and source_memory:
                     transfer_memory = source_memory
-                    if args.memory_scope in {"playbook", "common"}:
+                    if args.memory_scope in {"playbook", "common", "abstract"}:
                         # The LLM's own distilled playbook/active_skills is the
                         # transferable policy; raw source-specific rules are
                         # intentionally withheld in this condition.
@@ -725,6 +731,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                         transfer_memory["lessons"] = []
                     if args.memory_scope == "playbook":
                         transfer_memory["common_skills"] = []
+                        transfer_memory["abstract_principles"] = []
+                    if args.memory_scope == "common":
+                        transfer_memory["abstract_principles"] = []
+                    if args.memory_scope == "abstract":
+                        # The source playbook is a source-specific recipe;
+                        # transfer only the abstract layer + common skills.
+                        transfer_memory["playbook"] = {}
                     imported = controller.import_memory(
                         transfer_memory,
                         source=f"{args.source_env}/{args.source_manipulator}+{args.source_gripper}",

@@ -1,4 +1,4 @@
-# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
+﻿# 机械臂/夹爪迁移学习与多轮执行统计（2026-12-25）
 
 目标：把 `stack` 上 `franka+robotiq` 多轮学到的 **LLM 语义记忆** 迁移到其他机械臂/夹爪，并用
 逐轮指标回答：学到的经验到底让 **整体速度更快**、**精度更高**、还是 **轨迹更合理**；迁移是否成立。
@@ -218,18 +218,113 @@ UR10 重测（`artifacts/learning_transfer/transfer_pilot4_external_signal/`）�
   14.35s/XY 53.4mm/滑脱7；round2 8 steps/3 replans/0 corrections/15.75s/XY 201.8mm/滑脱6；
   仍 0/2 成功。外部二元信号修正了“假成功学习”，但并不能让公共技能跨构型直接成功。
 
+## 5.4 目标为什么还不行 → 抽象迁移层 `abstract_principles`（2026-12-26 重测）
+
+### 5.4.1 从目标日志定位的具体失败原因
+
+对 `transfer_pilot3_common_skills` / `pilot4` 逐轮检查发现，目标失败集中在：
+
+| 患者（根因） | 日志证据 |
+|---|---|
+| 新臂的视觉 grounding 不建立 | UR10 transfer 连续 2 次 `two-view pixels disagree: max reprojection error 23.86/24.74px > 20px`；pilot4 中 overhead 指到绿块、wrist pixel2 是空桌面、单视角偏差 ~4cm |
+| 源机 `playbook` 仍在污染 | `--memory-scope common` 还带了源 playbook 的 `wrist+front` 配方/速度目标；UR10 照搬源相机对导致规划校验失败 |
+| 夹爪经验写成数值 | `common_skills` 仍出现 “closedness 0.5–0.65” 一类源夹爪阈值；多指/不同夹爪不能直接套 |
+| 修正/滑脱恢复不够抽象 | fr3 多次把方块夹到 0.57–0.64 的弱抓取，随后连续对齐 nudge 使 closedness 升到 1.0 滑脱；没有先验证抓持稳健性/换策略 |
+| 假成功污染 | 外部件几何判失败但 VLM `verified=True`，LLM 仍写 `speed_optimize`；pilot4 的二元 `NOT ACHIEVED` 反馈能把它改回 `revise` |
+
+### 5.4.2 改进：更抽象的任务原则，且不迁移源 playbook
+
+- 反思新增 **`abstract_principles`（4–6 条）**，任务级、跨 embodiment，明确要求覆盖：
+  1. 到新臂/新相机后**重新建立 grounding**：选两个都清楚看到同一物体的视角，检查双视角 reprojection
+     一致性；不一致就换视角对或单视角兜底，不要强行套源相机对；
+  2. 按**当前夹爪自身基线** + 图像确认来验证抓取，不用源夹爪 closedness 数值；
+  3. 稳健放置：足够高的 hover、fresh 目标中心、决定性的少量修正、视觉确认支撑后才释放；
+  4. 失败恢复：miss/slip 后从当前图像重新定位，不复用旧像素；修正不收敛就换策略；
+  5. 提速：少步骤、不重复 grasp/place。
+- `common_skills` prompt 也禁止写具体 closedness 数值，改为相对当前夹爪基线的表达。
+- 新迁移范围 **`--memory-scope abstract`（默认）**：只传 `abstract_principles + common_skills`；
+  **源 `playbook` 不再迁移**（它是源臂/源相机/源速度目标的配方）。
+- 目标 adaptation 轮次从 2 提到 **3**，给新 embodiment 重新 grounding 的机会。
+- 仍使用外部二元失败反馈（§5.3）修 VLM 假阳性。
+
+### 5.4.3 重测结果
+
+`artifacts/learning_transfer/transfer_pilot5_abstract_principles/`，`--memory-scope abstract`，
+目标各 3 轮：`ur10:robotiq` 与 `franka_fr3:robotiq`。
+
+**源任务（abstract_principles 版本，3 轮）**：
+
+| 源轮 | 成功 | steps | replans | 对齐修正 | sim(s) | XY(mm) | Z(mm) | 公共技能 | 抽象原则 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0/1 | 7 | 3 | 1 | 9.95 | 6.55 | +45.23 | 4 | 5 |
+| 2 | **1/1** | 2 | 0 | 0 | 9.40 | 17.01 | −0.58 | 4 | 6 |
+| 3 | **1/1** | 2 | 0 | 0 | 9.60 | 17.32 | −0.58 | 4 | 6 |
+
+源第 1 轮 XY 很近但 z 偏 +45mm（红块没有真正叠上，verify=False），第 2/3 轮收敛为
+**2 steps / 0 replans / 0 corrections / 9.4–9.6s / XY 17mm** 成功；共导出 6 条抽象原则、4 条公共技能。
+LLM 写出的抽象原则包括：到新臂先重新 grounding/选同时可见的视角；按当前夹爪自身基线 + 图像验证抓取；
+stack 要 hover 足够高、fresh 目标中心、确认支撑才释放；miss/slip 后从当前图像重定位、修正不收敛就换策略；
+计划要短；以及一条源任务经验“视觉对齐清楚时可信任单视角、不因三角化警告重抓”。
+
+**目标重测（abstract_principles + common_skills，无源 playbook）**：
+
+| 目标 | 条件 | n | stack成功 | 平均steps | 平均replans | 对齐修正 | sim(s) | XY误差(mm) | TCP路径(m) | 多余横移(m) | 反转 | RMS jerk | 滑脱 | 规划错误 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ur10:robotiq | scratch | 3 | 0/3 | 3.33 | 1.67 | 2.33 | 13.33 | 132.32 | 0.97 | 0.20 | 10.0 | 11.91 | 1.33 | 0 |
+| ur10:robotiq | transfer | 3 | 0/3 | 5.67 | 2.00 | 2.00 | 14.52 | **88.01** | 1.38 | 0.45 | 15.3 | 15.89 | 13.33 | **0** |
+| franka_fr3:robotiq | scratch | 3 | 0/3 | 4.00 | 1.67 | 1.67 | 21.17 | 453.22 | 6.65 | 4.37 | 18.0 | 77.63 | 6.67 | 0 |
+| franka_fr3:robotiq | transfer | 3 | 0/3 | 3.00 | 2.00 | 0.00 | 17.08 | 423.41 | 9.06 | 6.03 | 17.5 | 85.56 | 2.67 | **1** |
+
+读法与归因：
+
+- **UR10：抽象层带来了“能执行 + 精度信号”**。上轮 `common` 的 UR10 transfer 两次都死在
+  `two-view pixels disagree`（未执行）；本轮 `abstract` 的 transfer **3 轮都能执行**，
+  XY 均值 132.3→88.0mm（−33%），第 1 轮仅 2 steps/XY 51.0mm（VLM 又假阳性，被外部
+  二元信号改成 `revise`）。但第 2/3 轮在 interlock veto 后连续横向 nudge：8/7 steps、xy
+  106mm、滑脱 13.3 均值，仍 **0/3 成功**，且 steps/sim/轨迹/滑脱都比 scratch 差。
+- **fr3：仍然卡在感知/抓取**。transfer 第 1 轮就 55px 双视角不一致；后两轮 0 个 pick 确认，
+  方块被碰出视野/旧像素点击；scratch 也 0/3（XY 132/612/616mm）。transfer 的 XY 均值
+  423.4 vs 453.2mm 基本同档，路径/多余横移/jerk 更差，**0/3 成功**。
+- **源任务**：2/3 成功，仍能在第 2 轮收敛到 2 steps/0 corrections；但比上一版 3/3 少一轮成功。
+  说明“更抽象”没有改善源内成功率，主要价值在跨构型的可执行性/精度信号。
+
+### 5.4.4 为什么目标迁移还不行（这轮证据的结论）
+
+1. **目标分不清“源抽象”与“目标事实”**：抽象原则说“到新臂先重新 grounding、选能同时看见的视角”，
+   但 LLM 不知道目标相机对的真实可见性/遮挡；UR10/fr3 都出现 wrist 视图没有红块、overhead 被
+   机械臂遮挡、双视角 20–55px 不一致。这个信息只能靠**目标上的测量/试抓**获得，文本抽象补不出来。
+2. **抓取物理/夹爪校准是目标专属的**：fr3 多次闭合在空气/浅抓，UR10 veto 后 nudge 时滑脱；
+   源任务“closedness 中段 + 两指间确认”无法直接等价到目标夹爪/姿态。需要目标自己的
+   gripper baseline、抓取深度/高度和释放时机。
+3. **对齐闭环不是抽象层能控制的**：UR10 transfer 第 2/3 轮连续 nudge 7 次修正、3 次 replan，
+   common skill 写“至多一次修正”并没有被执行层阻断；对齐门/veto 后仍继续横向修正，直到
+   预算耗尽或滑脱。需要规划/执行层的**修正循环断路器**，而不是只在 prompt 里提醒。
+4. **目标本身还没学会**：3 轮内 scratch 与 transfer 都 0 成功（UR10 scratch 0/3、fr3 scratch 0/3）；
+   零样本迁移要求目标能完成基础感知/抓取，当前目标基线还没过这道门槛；3 轮 adaptation 不够。
+
+**下一步（按优先级）**：
+
+1. **目标 onboarding/校准轮**：每个目标先做 1–2 轮只探索/标定的交互，自动记录该目标的
+   “哪组相机能同时看清红/蓝块、双视角误差是否 <20px、空抓/夹住时的 gripper 基线、合适
+   hover 高度”；作为目标专属记忆，源抽象只做先验。
+2. **规划校验失败的回灌修复**：`two-view pixels disagree` 时把具体拒绝原因/像素误差回给
+   LLM 让它换视角对/单视角重规划（而不是整轮失败，fr3 transfer r1 就浪费了一轮）。
+3. **修正在环断路**：veto/一次修正后强制重新观察或重抓/重规划；禁止连续链式 nudge。
+4. **先让目标 scratch 成功**（更多轮/校准/低层技能），再比较 transfer 的样本效率与精度；
+   3 轮 1 seed 只是 pilot。当前结果支持“抽象公共知识提供先验，但不足以替代目标专属适应”。
+
 ## 6. 局限与下一步
 
-- 每格只有 2 轮、1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
+- pilot1–4 每格 2 轮、pilot5 每格 3 轮，1 个 seed，目标 n 小；这是 pilot，不是显著性结论。
 - 源 `stack` 成功判据是“红块在蓝块上”几何条件；与 env 自带 `sim_task_success` 并存但分开记录。
 - VLM 最终校验对 UR10 在 pilot1 4/4 假阳性、pilot3 scratch 仍 2/2 假阳性；仅加严“上层方块必须
   居中落在下层顶面”的 verify prompt 不足，必须用独立几何指标做外部分级验收（本轮已用）。
   `--external-failure-signal` 能把假成功转成失败反思（pilot4：playbook 从 speed_optimize 改 revise，
   下一轮 VLM 不再假阳性），但真实机器人需要独立视觉/夹爪/人类验收，不能把 `verified_success` 当成功。
-- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3** 且第 2 轮即 2 steps/10.85s，
-  但 UR10（规划 two-view 校验失败 / 执行后 XY 53–202mm）与 fr3（0/2，XY 708.8→351.2mm 但路径/
-  sim/滑脱更差）仍未成功。公共知识是必要条件，不是零样本充分条件；需要目标上的 adaptation
-  轮次（本机 2 轮不够）与 embodiment 条件。
+- 跨构型零样本语义迁移目前未成立：common_skills 让**源学习 3/3** 且第 2 轮即 2 steps/10.85s；
+  abstract_principles 让 UR10 transfer 从规划失败变为 3/3 可执行、平均 XY 132.3→88.0mm，但
+  UR10/fr3 仍 0/3 成功。公共知识是必要条件，不是零样本充分条件；目标感知/夹爪校准、修正
+  断路器和更多 adaptation 轮次（3 轮不够）缺一不可。
 - `ability` 多指手和 `umi` 1-DOF 的夹持物理不同；`ability` 0/2 且 transfer 更差；`umi` scratch
   0/2（路径 23m、反转57）且 transfer 两次 GLError 无效，不作为迁移结论。
 
@@ -238,10 +333,11 @@ UR10 重测（`artifacts/learning_transfer/transfer_pilot4_external_signal/`）�
 - `tests/test_transfer_learning_metrics.py`：3 项纯指标单测（堆叠成功/XY-Z 误差；TCP 路径/多余横移/
   方向反转/jerk；arm:gripper 解析）。
 - `tests/test_retry_runner.py` 6 项含语义记忆 `export_memory()/import_memory()`（playbook/
-  common_skills/rules/lessons，不含坐标/target/conversation/outcome）与 common_skills 解析。
-- 全量收集 **413 项**：**413 passed（0 failed）**，覆盖率
-  **80.27%**（13022 statements）；日志 `artifacts/logs/pytest-common-skills-final.log`。
-- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal}/SUMMARY.md`
+  common_skills/abstract_principles/rules/lessons，不含坐标/target/conversation/outcome）与
+  common_skills/abstract_principles 解析。
+- 全量收集 **413 项**：**412 passed / 1 failed**（已知 OpenGL 清理 flake；单独重跑 1 passed，
+  28.08s），覆盖率 **80.30%**（13063 statements）；日志 `artifacts/logs/pytest-abstract-final.log`。
+- 本次实际运行结果：`artifacts/learning_transfer/{transfer_pilot_1225,transfer_pilot2_playbook_only,transfer_pilot3_common_skills,transfer_pilot4_external_signal,transfer_pilot5_abstract_principles}/SUMMARY.md`
   及对应 `results.json`（含每轮 TCP trace、事件、playbook、common_skills、metrics）。
 - 运行环境：桌面 UI 正在运行时 quadrants 默认缓存被占用，基准需设
   `QD_OFFLINE_CACHE_FILE_PATH=artifacts/qdcache_test`（仅测试/实验用途）。

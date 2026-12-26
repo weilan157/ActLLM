@@ -160,6 +160,7 @@ class DemoController:
         self.max_outcome_history = 8
         self.transfer_source = ""
         self.common_skills: list[dict[str, Any]] = []
+        self.abstract_principles: list[dict[str, Any]] = []
         # Structured failure samples (Skill Memory): failure class, camera,
         # uncertainty, recovery — selectable by policy, not prose only.
         self.skill_memory: list[dict[str, Any]] = []
@@ -381,6 +382,7 @@ class DemoController:
             "instruction": str(getattr(self, "_instruction", "") or ""),
             "playbook": copy.deepcopy(self.playbook),
             "common_skills": copy.deepcopy(self.common_skills),
+            "abstract_principles": copy.deepcopy(self.abstract_principles),
             "skill_refinements": copy.deepcopy(self.skill_refinements),
             "lessons": list(self.lessons),
         }
@@ -408,6 +410,13 @@ class DemoController:
                 for item in common
                 if isinstance(item, Mapping)
             ][-5:]
+        principles = memory.get("abstract_principles") or []
+        if isinstance(principles, (list, tuple)):
+            self.abstract_principles = [
+                copy.deepcopy(dict(item))
+                for item in principles
+                if isinstance(item, Mapping)
+            ][-6:]
         lessons = memory.get("lessons") or []
         if isinstance(lessons, (list, tuple)):
             self.lessons = [str(item) for item in lessons][-int(self.max_lessons):]
@@ -417,6 +426,7 @@ class DemoController:
         return {
             "playbook": len(self.playbook),
             "common_skills": len(self.common_skills),
+            "abstract_principles": len(self.abstract_principles),
             "skill_refinements": len(self.skill_refinements),
             "lessons": len(self.lessons),
         }
@@ -468,6 +478,7 @@ class DemoController:
             playbook=dict(self.playbook) if self.playbook else None,
             outcome_ledger=outcome_ledger,
             common_skills=list(self.common_skills),
+            abstract_principles=list(self.abstract_principles),
         )
 
     def _motion_proposal(self, context: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1245,6 +1256,7 @@ class DemoController:
                 playbook=dict(self.playbook) if self.playbook else None,
                 outcome_ledger=self._outcome_ledger(),
                 common_skills=list(self.common_skills),
+                abstract_principles=list(self.abstract_principles),
             )
             lesson = str(reflection.get("lesson", "")).strip()
             next_time = str(reflection.get("next_time", "")).strip()
@@ -1259,6 +1271,17 @@ class DemoController:
                 self.common_skills = [
                     dict(item) for item in common_skills if isinstance(item, dict)
                 ][-5:]
+            abstract_principles = (
+                reflection.get("abstract_principles")
+                if isinstance(reflection.get("abstract_principles"), list)
+                else []
+            )
+            if abstract_principles:
+                self.abstract_principles = [
+                    dict(item)
+                    for item in abstract_principles
+                    if isinstance(item, dict)
+                ][-6:]
             if playbook:
                 self.playbook = dict(playbook)
             if isinstance(refined, dict) and any(
@@ -1282,6 +1305,7 @@ class DemoController:
                     "simulation_time_s": round_sim_time,
                     "playbook": dict(playbook) if playbook else {},
                     "common_skills": copy.deepcopy(self.common_skills),
+                    "abstract_principles": copy.deepcopy(self.abstract_principles),
                     "external_completion_check": bool(forced_failure),
                     "reflection": reflection,
                 }
@@ -1319,6 +1343,7 @@ class DemoController:
                 "refined_skill": refined if isinstance(refined, dict) else {},
                 "playbook": dict(playbook) if playbook else {},
                 "common_skills": copy.deepcopy(self.common_skills),
+                "abstract_principles": copy.deepcopy(self.abstract_principles),
             }
             self.conversation.append(
                 {
@@ -1349,6 +1374,12 @@ class DemoController:
                         + json.dumps(self.common_skills, ensure_ascii=False)
                         if self.common_skills
                         else ""
+                    )
+                    + (
+                        " Abstract principles: "
+                        + json.dumps(self.abstract_principles, ensure_ascii=False)
+                        if self.abstract_principles
+                        else ""
                     ),
                 }
             )
@@ -1375,6 +1406,17 @@ class DemoController:
                     "learn",
                     f"公共可迁移技能（{len(self.common_skills)} 条）: "
                     + " | ".join(common_parts),
+                )
+            if self.abstract_principles:
+                principle_parts = [
+                    str(item.get("principle", "") or "")[:160]
+                    for item in self.abstract_principles[-6:]
+                    if str(item.get("principle", "") or "").strip()
+                ]
+                self.runner.log(
+                    "learn",
+                    f"抽象任务原则（{len(self.abstract_principles)} 条）: "
+                    + " | ".join(principle_parts),
                 )
             if lesson or next_time or refined:
                 parts = [f"经验沉淀: {lesson}" if lesson else ""]
@@ -1912,6 +1954,7 @@ class DemoController:
                 "conversation",
                 "playbook",
                 "common_skills",
+                "abstract_principles",
                 "transfer_source",
             ):
                 saved[name] = copy.deepcopy(getattr(self, name))
@@ -1926,6 +1969,7 @@ class DemoController:
         self.skill_refinements = []
         self.playbook = {}
         self.common_skills = []
+        self.abstract_principles = []
         self.transfer_source = ""
         self.round_history = []
         self._round_active = False

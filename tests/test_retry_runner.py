@@ -304,6 +304,12 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
                         "why_general": "image- and proprioception-based, no absolute coordinates",
                     }
                 ],
+                "abstract_principles": [
+                    {
+                        "principle": "re-establish camera geometry on a new robot before forcing a source camera pair; verify two-view consistency",
+                        "why_general": "applies to any arm/camera calibration, not one pixel pair",
+                    }
+                ],
             }
         )
     )
@@ -318,6 +324,7 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     common = reflection["common_skills"]
     assert len(common) == 1 and common[0]["skill"] == "pick"
     assert "no absolute coordinates" in common[0]["why_general"]
+    assert reflection["abstract_principles"][0]["principle"].startswith("re-establish camera")
 
     malformed = parse_real_reflection_response(
         _json.dumps({"outcome": "partial", "playbook": {"decision": "force_my_recipe"}})
@@ -384,12 +391,14 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     ]
     controller.lessons = ["hover high; do not nudge repeatedly"]
     controller.common_skills = common
+    controller.abstract_principles = reflection["abstract_principles"]
     controller.transfer_source = ""
     memory = controller.export_memory()
     assert memory["playbook"]["decision"] == "speed_optimize"
     assert memory["skill_refinements"][0]["skill"] == "place"
     assert memory["lessons"]
     assert memory["common_skills"][0]["skill"] == "pick"
+    assert memory["abstract_principles"][0]["principle"].startswith("re-establish camera")
     assert not ({"targets", "conversation", "round_history", "tcp_trace"} & set(memory))
 
     target = object.__new__(DemoController)
@@ -398,15 +407,18 @@ def test_llm_authored_playbook_and_outcome_ledger_are_parsed_and_rendered() -> N
     target.skill_refinements = []
     target.lessons = []
     target.common_skills = []
+    target.abstract_principles = []
     target.transfer_source = ""
     counts = target.import_memory(memory, source="stack/franka+robotiq")
     assert counts == {
         "playbook": len(pb),
         "common_skills": 1,
+        "abstract_principles": 1,
         "skill_refinements": 1,
         "lessons": 1,
     }
     assert target.playbook["decision"] == "speed_optimize"
     assert target.skill_refinements[0]["action"] == "hover high and release promptly"
     assert target.common_skills[0]["skill"] == "pick"
+    assert target.abstract_principles[0]["principle"].startswith("re-establish camera")
     assert target.transfer_source == "stack/franka+robotiq"

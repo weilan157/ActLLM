@@ -1508,6 +1508,12 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
                     "why_general": "uses only current images and gripper state; works on any arm/gripper",
                 }
             ],
+            "abstract_principles": [
+                {
+                    "principle": "on a new arm/gripper first establish fresh grounding and a consistent camera pair, never force the source pair",
+                    "why_general": "depends only on current visibility and reprojection consistency",
+                }
+            ],
         },
     )
     controller = DemoController(
@@ -1548,12 +1554,16 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         assert controller.playbook["decision"] == "speed_optimize"
         assert "high-hover placement" in controller.playbook["recipe"]
         assert controller.common_skills and controller.common_skills[0]["skill"] == "pick"
+        assert controller.abstract_principles
+        assert "consistent camera pair" in controller.abstract_principles[0]["principle"]
         assert any(
             "YOUR LLM-AUTHORED PLAYBOOK" in _joined_text(call)
             and "speed_optimize" in _joined_text(call)
             and "YOUR OUTCOME LEDGER" in _joined_text(call)
             and "PORTABLE COMMON SKILL LIBRARY" in _joined_text(call)
             and "works on any arm/gripper" in _joined_text(call)
+            and "ABSTRACT TASK PRINCIPLES" in _joined_text(call)
+            and "consistent camera pair" in _joined_text(call)
             and "steps=" in _joined_text(call)
             for call in scripted.calls
         )
@@ -1564,6 +1574,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         saved_conversation = list(controller.conversation)
         saved_playbook = dict(controller.playbook)
         saved_common = [dict(item) for item in controller.common_skills]
+        saved_abstract = [dict(item) for item in controller.abstract_principles]
         saved_turns = controller.turn_count
         controller.reset(keep_memory=True)
         assert controller.skill_refinements == saved_refinements
@@ -1571,6 +1582,7 @@ def test_every_round_reflects_and_refines_skill_even_on_success() -> None:
         assert controller.conversation == saved_conversation
         assert controller.playbook == saved_playbook
         assert controller.common_skills == saved_common
+        assert controller.abstract_principles == saved_abstract
         assert controller.turn_count == saved_turns
         assert controller.runner.plan is None and controller.runner.verified_success is None
     finally:

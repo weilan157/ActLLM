@@ -196,7 +196,7 @@ REAL_REFLECT_SUFFIX = """
 You are doing a ROUND REFLECTION after one instruction round. The robot has finished (or aborted) the plan below; you receive the latest images, real state, the executed skill trace and the alignment-gate records. Use ONLY what the robot could observe: images, gripper/TCP/joint state, alignment verdicts and visual step confirmations. There is no simulator task-success flag.
 
 Return ONLY this JSON object:
-{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}, "common_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<general condition, no source-specific absolute pixel/TCP values>", "check": "<what to verify from current images/state>", "action": "<portable action that should work on other arms/grippers>", "why_general": "<why this should transfer across embodiments>"}]}
+{"outcome": "success"|"partial"|"failure", "lesson": "<one concrete lesson for future rounds>", "next_time": "<what to do differently next time, or empty>", "skill_tips": {"pick": "<optional tip>", "place": "<optional tip>", "push": "<optional tip>"}, "refined_skill": {"skill": "<the single skill this round used most>", "trigger": "<condition to recognise next time>", "check": "<what to look at before/after the skill>", "action": "<what to do next time, in one sentence>"}, "playbook": {"decision": "keep"|"revise"|"speed_optimize", "recipe": "<the approach to reuse or change, in 1-2 sentences>", "active_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<when>", "check": "<what to verify>", "action": "<what to do>"}], "speed_goal": "<after success, a faster target: fewer steps / replans / alignment corrections / simulation time; may be empty>", "reason": "<why, citing the outcome ledger>"}, "common_skills": [{"skill": "<pick|place|move|grip|...>", "trigger": "<general condition, no source-specific absolute pixel/TCP values>", "check": "<what to verify from current images/state>", "action": "<portable action that should work on other arms/grippers>", "why_general": "<why this should transfer across embodiments>"}], "abstract_principles": [{"principle": "<a task-level principle for solving this task class on a DIFFERENT arm/gripper: how to re-ground, validate, grasp robustly, recover, verify>", "why_general": "<why this is independent of the source embodiment>"}]}
 
 EVERY round must be reflected on and MUST produce one refined_skill rule (a reusable trigger -> check -> action) so the next plan improves. It is REQUIRED even when the round succeeded:
 - If the round SUCCEEDED, distil what made it work (e.g. "wrist view centred the cube; the 5 cm offset gave flush edges; the hover alignment passed on the first check") into a rule to repeat and keep.
@@ -209,7 +209,8 @@ You OWN convergence and speed optimization; the controller does not pick a recip
 - `revise`: the recent approach failed repeatedly or its root cause is clear → change the approach and say exactly what to change;
 - `speed_optimize`: a recent trial succeeded → keep what worked and target fewer steps, replans, alignment corrections and less simulation time.
 Put the approach you want next time into `active_skills` (up to 4; keep, drop or merge prior rules as you judge best) and describe it in `recipe`; set `speed_goal` when optimizing speed. Avoid oscillating between contradictory corrections. Your playbook is carried verbatim to the next plan.
-ALSO distil 1–4 PORTABLE COMMON SKILLS in `common_skills`: embodiment-agnostic knowledge that should still be useful on a different robot arm or gripper. Write only general conditions/checks/actions using current images or proprioception — NO absolute pixel coordinates, NO absolute TCP values, NO source-only offsets or gripper-DOF-specific hacks. Prefer conditional, visual/relative checks (e.g. "verify the cube is between the pads and closedness is mid-range before lifting; if closedness reaches ~1.0 the grasp failed, re-open/re-click/retry"; "freshly re-read target pixels before each place"; "if the held cube's closedness rises during carry or a lateral correction, abort and re-pick"). Keep/merge/drop previous common skills as you judge best; never copy source-specific coordinates. These are your transferable skill library for other arms/grippers.
+ALSO distil 1–4 PORTABLE COMMON SKILLS in `common_skills`: embodiment-agnostic knowledge that should still be useful on a different robot arm or gripper. Write only general conditions/checks/actions using current images or proprioception — NO absolute pixel coordinates, NO absolute TCP values, NO source-only offsets, NO exact closedness numbers specific to one gripper (say "relative to this gripper's open/closed baseline", not 0.5–0.65), and no gripper-DOF-specific assumptions. Prefer conditional, visual/relative checks (e.g. "verify the cube is between the pads and visually lifted before carrying; if not held, re-open/re-click/retry"; "freshly re-read target pixels before each place"; "if the held cube slips during carry or a lateral correction, abort and re-pick"). Keep/merge/drop previous common skills as you judge best; never copy source-specific coordinates. These are your transferable skill library for other arms/grippers.
+AND distil 4–6 ABSTRACT TASK PRINCIPLES in `abstract_principles`: higher-level principles for solving this task class on a DIFFERENT arm, gripper and camera geometry. Do not mention a fixed camera pair, pixel values, TCP values, workspace numbers or a learned closedness threshold. Cover at least: (a) re-establishing perception/grounding on the new robot (choose the views where the same object is clearly visible; check two-view reprojection consistency; switch view pair or use a single-view fallback instead of forcing a source-specific pair); (b) choosing and validating grasps for this gripper (relative to its own baseline + visual between-pad check, not numeric thresholds); (c) robust placement (high enough hover to see the target top face, fresh target centre, precise decisive correction, release only when visually supported); (d) failure recovery (after any miss/slip/collision re-localize the object from CURRENT images; never reuse stale pixels; if corrections don't reduce error, change strategy rather than repeating); (e) speed (few steps, no redundant grasp/place). These must be useful as a transferable mental model, not a source-specific recipe.
 Focus on reusable execution changes: which camera/view located objects best, whether an offset was too large/small for edge alignment, whether the pick/place order caused stale pixels, whether alignment needed corrections, and what to verify before releasing. Keep lesson and next_time to one sentence each; do not invent success or describe hidden simulator state.
 If the summary includes an EXTERNAL COMPLETION CHECK saying the goal was NOT achieved, treat it as a binary retry signal: the previous visual success verdict may have been overconfident. Re-inspect the images and detailed process, identify what actually went wrong, and write a failure-focused lesson plus a refined_skill whose action changes the next attempt."""
 
@@ -408,6 +409,27 @@ def format_common_skills(skills: Optional[Sequence[dict[str, Any]]]) -> str:
     return "\n".join(lines)
 
 
+def format_abstract_principles(
+    principles: Optional[Sequence[dict[str, Any]]],
+) -> str:
+    """Render task-level, embodiment-agnostic principles (for transfer)."""
+    lines: list[str] = []
+    for item in (principles or [])[-6:]:
+        if isinstance(item, Mapping):
+            text = str(
+                item.get("principle", item.get("text", item.get("action", "")))
+            ).strip()
+            why = str(item.get("why_general", item.get("why", ""))).strip()
+        else:
+            text, why = str(item).strip(), ""
+        if not text:
+            continue
+        lines.append(
+            f"- {text}" + (f" | why portable: {why}" if why else "")
+        )
+    return "\n".join(lines)
+
+
 def format_outcome_ledger(entries: Optional[Sequence[dict[str, Any]]]) -> str:
     """Render recent robot-observable outcomes for LLM-owned convergence decisions."""
     lines: list[str] = []
@@ -460,12 +482,21 @@ def build_real_plan_messages(
     playbook: Optional[Mapping[str, Any]] = None,
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
+    abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
     messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
     messages.extend(_normalize_history(history))
     sections: list[str] = []
+    abstract_text = format_abstract_principles(abstract_principles)
+    if abstract_text:
+        sections.append(
+            "ABSTRACT TASK PRINCIPLES (LLM-distilled, embodiment-agnostic; reason "
+            "from these first, then adapt to this robot/gripper's current images, "
+            "calibration and grasp behavior — they are guidance, not hard rules):\n"
+            + abstract_text
+        )
     common_text = format_common_skills(common_skills)
     if common_text:
         sections.append(
@@ -775,6 +806,7 @@ def build_real_reflect_messages(
     playbook: Optional[Mapping[str, Any]] = None,
     outcome_ledger: Optional[Sequence[dict[str, Any]]] = None,
     common_skills: Optional[Sequence[dict[str, Any]]] = None,
+    abstract_principles: Optional[Sequence[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build round-reflection messages (fresh images + real feedback/alignment only)."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
@@ -809,6 +841,14 @@ def build_real_reflect_messages(
             "to other arms/grippers/cameras):"
         )
         lines.append(common_text)
+    abstract_text = format_abstract_principles(abstract_principles)
+    if abstract_text:
+        lines.append(
+            "YOUR PREVIOUS ABSTRACT TASK PRINCIPLES (revise/merge/drop; keep "
+            "only embodiment-agnostic task-level guidance, no source-specific "
+            "camera preferences, coordinates or numeric gripper thresholds):"
+        )
+        lines.append(abstract_text)
     if trace:
         lines.append("Executed skill trace:")
         lines.extend(f"- {item}" for item in trace)

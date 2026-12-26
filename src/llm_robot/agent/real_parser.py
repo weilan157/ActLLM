@@ -534,6 +534,26 @@ def _normalize_common_skills(raw: Any) -> list[dict[str, str]]:
     return out
 
 
+def _normalize_abstract_principles(raw: Any) -> list[dict[str, str]]:
+    """Normalize task-level, embodiment-agnostic principles for transfer."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in list(raw)[:6]:
+        if isinstance(item, Mapping):
+            text = str(
+                item.get("principle", item.get("text", item.get("action", "")))
+            ).strip()[:450]
+            why = str(
+                item.get("why_general", item.get("why", ""))
+            ).strip()[:300]
+        else:
+            text, why = str(item).strip()[:450], ""
+        if text:
+            out.append({"principle": text, "why_general": why})
+    return out
+
+
 def parse_real_feedback_response(
     raw: str,
     *,
@@ -753,6 +773,9 @@ def parse_real_reflection_response(
         "refined_skill": _normalize_skill_refinement(payload.get("refined_skill")),
         "playbook": _normalize_playbook(payload.get("playbook")),
         "common_skills": _normalize_common_skills(payload.get("common_skills")),
+        "abstract_principles": _normalize_abstract_principles(
+            payload.get("abstract_principles")
+        ),
         "source": source,
         "latency_ms": latency_ms,
         "model": model,
