@@ -495,6 +495,24 @@ class TestAlignmentDecision:
         )
         assert chained.action == "abort"
         assert chained.oscillation_rejected is True
+        # A small reversed residual (10 mm) is an overshoot, not a dangerous
+        # oscillation: allow it to converge instead of aborting the placement.
+        small_overshoot = evaluate_alignment(
+            aligned=False,
+            action="correct",
+            corrections=np.zeros(3),
+            holding=True,
+            confidence=0.7,
+            evidence="slightly past centre",
+            geometry=self._geometry(0.01),
+            interlock_evaluate=interlock.evaluate,
+            budget=AlignmentBudget(),
+            perceived_hold=True,
+            last_correction=[-0.02, 0.0],
+        )
+        assert small_overshoot.action == "correct"
+        assert small_overshoot.oscillation_rejected is False
+        assert np.asarray(small_overshoot.corrections)[0] == pytest.approx(0.01, abs=0.003)
 
     def test_evaluate_alignment_budget_exhaustion(self) -> None:
         from llm_robot.runtime.alignment import AlignmentBudget, evaluate_alignment

@@ -1,4 +1,4 @@
-"""The XR-Harness "Cerebellum" half of the alignment gate.
+﻿"""The XR-Harness "Cerebellum" half of the alignment gate.
 
 ``ActionChunkRunner._run_alignment_gate`` used to do five different jobs in
 one 340-line method: parse the LLM's raw reply, apply the deterministic
@@ -130,9 +130,11 @@ def geometry_fallback_correction(
     """Compute a bounded geometry-derived delta, or None if unusable.
 
     Returns ``(delta, oscillation_rejected)``.  The geometry delta comes from
-    the model's own ``object_pixel``, which jitters; if it points back the way
-    the last applied correction came from, it is rejected instead of
-    ping-ponging.
+    the model's own ``object_pixel``, which jitters; if a large residual
+    (>=15 mm) points back the way the last applied correction came from, it is
+    rejected instead of ping-ponging.  A small reversed residual (e.g. 3–12 mm)
+    is a normal overshoot from the previous correction and is allowed to
+    converge instead of aborting the placement.
     """
     if not geometry.computed or geometry.correction_xy is None:
         return None, False
@@ -149,9 +151,11 @@ def geometry_fallback_correction(
     candidate = np.clip(raw, -0.05, 0.05)
     if last_correction is not None:
         last = np.asarray(last_correction, dtype=float).reshape(-1)[:2]
-        if float(np.linalg.norm(last)) >= 2.0e-3 and float(
-            np.dot(candidate[:2], last)
-        ) < 0.0:
+        if (
+            float(np.linalg.norm(candidate[:2])) >= 0.015
+            and float(np.linalg.norm(last)) >= 2.0e-3
+            and float(np.dot(candidate[:2], last)) < 0.0
+        ):
             return None, True
     return candidate, False
 
@@ -393,6 +397,20 @@ def evaluate_alignment(
             )
         if candidate is not None:
             model_delta = np.asarray(corrections, dtype=float).reshape(-1)[:2]
+            if last_correction is not None:
+                last = np.asarray(last_correction, dtype=float).reshape(-1)[:2]
+                if (
+                    float(last.size) >= 2
+                    and float(np.linalg.norm(candidate[:2])) < 0.015
+                    and float(np.dot(candidate[:2], last)) < 0.0
+                ):
+                    logs.append(
+                        (
+                            "align",
+                            "几何差方向与上次相反但幅值很小（≤15 mm），视为过冲，"
+                            "允许小幅收敛后再判断，不触发振荡断路器",
+                        )
+                    )
             logs.append(
                 (
                     "align",

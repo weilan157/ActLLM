@@ -113,8 +113,8 @@
 ## 5. 验证
 
 - 全量 **414 项收集；413 passed / 1 failed**：1 个失败为已知 Genesis/OpenGL 清理 flake
-  （`test_llm_abort_decision_keeps_gripper_closed_and_replans`，单独重跑 23.71s 通过），
-  覆盖率 **79.79%**（13581 statements）；日志 `artifacts/logs/pytest-spatial2-final.log`。
+  （`test_llm_abort_decision_keeps_gripper_closed_and_replans`，单独重跑 25.54s 通过），
+  覆盖率 **79.79%**（13615 statements）；日志 `artifacts/logs/pytest-spatial3-final.log`。
 - `tests/test_retry_runner.py` 新增 `test_spatial_avoid_matcher_and_retry_loop_guards`（空间避让
   匹配、402 立即停止、相同计划停滞停止）；`test_runtime_modules.py` 增加“几何 residual 覆盖视觉
   delta / 振荡断路器不放过非零 LLM 修正”断言；`test_real_robot_input.py` 的 scripted 反思带
@@ -188,3 +188,51 @@
   top-face 锚点（会在 plan 修复阶段被要求重新接地），第 10 轮类滑脱会被标成非干净成功。
 - 仍未验证：这轮修复没有重新跑用户的 33 轮 UI seed（目标/种子未知且需真实重试预算）；
   下一轮真实运行后才能给出 clean_success 的 A/B 数字。
+
+## 7. 第二次 UI 日志复盘：为什么“改了后更差”及回退（2026-12-26 晚）
+
+用户第 1–4 轮日志显示：pick 基本成功，但 place 在第 1/2 轮被“对齐修正已达上限 1 次”中止，
+第 3/4 轮对齐通过后在下降中滑脱（`held_object_slipped`），4 轮全失败——比之前更差。
+其中前两条是我们上一轮引入的**真实回归**：
+
+### 7.1 根因与本轮回退
+
+1. **`.env` 的 1/1 对齐预算太紧（我们上一轮加的）**
+   - 过去代码默认是 `MAX_ALIGN_CORRECTIONS=4`、`MAX_ALIGN_RAISES=2`；上一轮为了防 33 轮
+     ping-pong，我们把本地 `.env` 改成了 1/1。
+   - 新日志第 1、2 轮显示：9mm/19.8mm 修正后，几何还给出 **同方向 12mm** 的残差，本可再用
+     一次小修正收敛，却被“已达上限 1 次”中止。**1/1 是过紧的回归，已恢复 4/2**。
+   - 防循环应靠“振荡断路器 + 失败动作避让 + 停滞上限 + 402 停止”，而不是卡死合法的小修正。
+2. **振荡断路器把“小幅过冲”也当 ping-pong（我们上一轮加的）**
+   - 第 2 轮有 3.7mm、12mm 的反向残差（仍在 15mm 释放容差附近），旧逻辑一律 abort；
+     实际上可能只是上次修正的过冲。
+   - 现在：只有 **反向 residual ≥15mm** 才触发振荡断路器；<15mm 视为过冲，允许继续收敛/释放。
+     `geometry_fallback_correction` 阈值改为 15mm；相关测试明确“7.8mm 过冲允许、36.8mm 反向中止”。
+3. **空间记忆把正确的 `target z≈0.051` 覆盖成 hover `z=0.133`（我们上一轮没防住）**
+   - 第 3 轮结束后 memory 出现 `[target:blue cube] z=0.133 conf=0.5`，第 4 轮直接拿它当 place target；
+     之前第 2 轮的 `z≈0.051` 被同 `(kind,object)` 合并覆盖掉。
+   - 现在：
+     - 合并键包含 `surface` 与 z，**冲突 z 不再覆盖**（`.051` 与 `.133` 并存，最多 12 条）；
+     - 规划校验新增 **place z 高于最低 top/target 锚点 >6cm → 判为 hover 高度**，进入修复；
+       round 4 的 `z=0.133` 会被 `0.051` 锚点拦下并要求重接地；
+     - prompt 明确：place 只能用 `kind=place` + `surface=top`，不能用 `kind=target`/`object`，
+       z≈0.133 是 hover 不是顶面；不得用 hover 点覆盖已验证 top 锚点，冲突点击记为低置信 `view`。
+4. **第 3/4 轮“对齐通过后下降滑脱”不是预算回归**
+   - 两轮都对齐通过（`closedness≈0.57`），然后在 slow descent 中 closedness 跳到 1.0、
+     `held_object_slipped`；这属于夹持裕度/下降扰动问题，之前日志也出现过（常被滑脱后
+     碰巧落上层误判成成功）。本轮恢复 clean_success 标记，但这部分**目前仍未根治**：
+     `.env` 预算与空间锚点修复主要解决第 1/2 轮；下降滑脱仍需后续加“下降前/中夹持复核”或更稳的抓取。
+
+### 7.2 重测预期（需重启 UI）
+
+- 第 2 轮类“同方向 12mm 再修正”应能使用 4/2 预算继续，不再被 1 次卡死；
+- 小反向 residual（<15mm）不再无谓 abort；大反向（≥15mm）仍中止重规划；
+- 第 4 轮类 hover `z≈0.133` 会被保留的 top 锚点 `z≈0.051` 拒绝并要求重新点顶面；
+- 第 3/4 轮类下降滑脱仍可能发生；若发生，最终 aligned 会标为 `clean_success=False`；
+  建议下一步在 `settle` 前加夹持复核（closedness 近 1.0/接触力近 0 → 中止下降并重抓）。
+
+### 7.3 验证
+
+- 针对性：`test_retry_runner.py`、`test_runtime_modules.py`、`test_safety_and_skill_memory.py`、
+  `test_transfer_learning_metrics.py` **59 passed**；新增 hover z 冲突、15mm 阈值、过冲/振荡
+  区分断言。全量结果见 `artifacts/logs/pytest-spatial3-final.log`。

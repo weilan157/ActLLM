@@ -517,12 +517,12 @@ class TestAlignmentGateBehavior:
         assert correction[0] == pytest.approx(0.02, abs=3e-3)
 
     def test_oscillating_geometry_delta_is_rejected(self) -> None:
-        """A geometry delta that reverses the last correction is not applied.
+        """Large reversed residuals abort; small overshoots may converge.
 
-        The geometry comes from the model's object_pixel, which jitters; in
-        the stacking log its sign flipped between attempts.  When geometry is
-        the fallback (LLM gave no metric delta), a candidate pointing back the
-        way we just came from must be dropped rather than ping-ponged.
+        The geometry comes from the model's object_pixel, which jitters.
+        After a +20mm correction a 7.8mm opposite residual is just an
+        overshoot and should be corrected; a 36.8mm opposite residual is a
+        real oscillation and must abort rather than ping-pong.
         """
         def align_check(step, obs, attempt):
             return {
@@ -544,8 +544,7 @@ class TestAlignmentGateBehavior:
         first = runner.alignment_history[-1]
         assert first.get("geometry_correction") is True
         assert float(first["corrections"][0]) == pytest.approx(0.02, abs=0.002)
-        # Pretend the next geometry delta is the reverse (x = -0.02): a pixel
-        # on the *right* of the target now.
+        # Small opposite residual (7.8 mm) -> allowed to converge.
         def flipped_align_check(step, obs, attempt):
             # pixel [226.9, 120] -> XY ~0.52 > target
             return {
@@ -560,8 +559,46 @@ class TestAlignmentGateBehavior:
             }
 
         runner.on_align_check = flipped_align_check
-        assert runner._run_alignment_gate(obs) is False
-        assert runner.step_outcomes[-1].success is False
+        assert runner._run_alignment_gate(obs) is True
+        small = runner.alignment_history[-1]
+        assert small.get("action") == "correct"
+        assert small.get("geometry_correction") is True
+        assert float(small["corrections"][0]) == pytest.approx(-0.0078, abs=0.002)
+
+        # A fresh runner: +20mm then a large reversed residual (36.8mm) must
+        # be rejected by the oscillation breaker.
+        def align_check_large(step, obs, attempt):
+            return {
+                "aligned": False,
+                "action": "correct",
+                "holding": True,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "confidence": 0.7,
+                "evidence": "still offset",
+                "object_pixel": [221.05, 120.0],
+                "object_camera": "wrist",
+            }
+
+        def large_flipped_align_check(step, obs, attempt):
+            return {
+                "aligned": False,
+                "action": "correct",
+                "holding": True,
+                "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                "confidence": 0.7,
+                "evidence": "far on the other side",
+                "object_pixel": [233.0, 120.0],
+                "object_camera": "wrist",
+            }
+
+        _, runner2 = self._runner(align_check=align_check_large)
+        assert runner2._run_alignment_gate(obs) is True
+        runner2.on_align_check = large_flipped_align_check
+        assert runner2._run_alignment_gate(obs) is False
+        large = runner2.alignment_history[-1]
+        assert large.get("action") == "abort"
+        assert large.get("geometry", {}).get("xy_error_m", 0.0) > 0.03
+        assert runner2.step_outcomes[-1].success is False
 
     def test_two_view_object_pixels_triangulate_the_held_object(self) -> None:
         """With a second view the geometry check triangulates (not one plane).

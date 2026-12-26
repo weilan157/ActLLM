@@ -1,4 +1,4 @@
-# 与 XR Harness 测试标准的对照与对齐记录
+﻿# 与 XR Harness 测试标准的对照与对齐记录
 
 参考仓库：[X-Square-Robot/xr-harness](https://github.com/X-Square-Robot/xr-harness)，
 本轮对照的固定快照为 `d3c8a87997ce61d383eea0598a5e6499f31431d8`（2026-12-24）。
@@ -163,10 +163,10 @@ DeepSeek 场景为 15 ms（手工冒烟，见 `artifacts/logs/ui-session-smoke-o
 
 ### 覆盖率基线（不是 100% 达标声明）
 
-全量 `pytest --cov=llm_robot` 结果：**413 passed, 1 failed，79.79%**（13581 statements，
-2745 missing；`benchmarks/robodojo.py`、`vision/video_compression.py` 均 91%，
+全量 `pytest --cov=llm_robot` 结果：**413 passed, 1 failed，79.79%**（13615 statements，
+2752 missing；`benchmarks/robodojo.py`、`vision/video_compression.py` 均 91%，
 `vision/visual_context.py` 97%，`core/real_robot.py` 90%、`agent/real_prompts.py` 94%、
-`agent/orchestrator.py` 86%、`agent/retry_runner.py` 87%）。**本轮 1 failed 为 OpenGL 清理 flake，单独重跑通过**；耗时 7:52。
+`agent/orchestrator.py` 86%、`agent/retry_runner.py` 87%）。**本轮 1 failed 为 OpenGL 清理 flake，单独重跑通过**；耗时 8:35。
 `cli.py`、`ui/window.py` 显示偏低（48%/9%），因为真实入口 e2e 在子进程中执行而 coverage
 未追踪子进程；因此 79.79% 是保守下界。已设置 `--cov-fail-under=70` / `[tool.coverage.report]
 fail_under=70` 作为防回退基线；与 XR Harness 的 per-file 100% 仍差一档，明确列为缺口。
@@ -191,10 +191,10 @@ $env:PYTHONUTF8 = '1'
 .\.venv\Scripts\python.exe -m pytest tests\test_live_deepseek.py -q
 ```
 
-当前实测：**414 项收集；413 passed, 1 failed, 40 warnings in 472.25s**（有 key、覆盖率开启；
+当前实测：**414 项收集；413 passed, 1 failed, 40 warnings in 515.72s**（有 key、覆盖率开启；
 1 failed 为已知 OpenGL 清理 flake，单独重跑 1 passed）；
 最新完整日志
-`artifacts/logs/pytest-spatial2-final.log`；
+`artifacts/logs/pytest-spatial3-final.log`；
 覆盖率 HTML/JSON：`artifacts/coverage/`。
 
 ## 6. 尚未对齐与建议优先级

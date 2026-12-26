@@ -157,6 +157,53 @@ def _spatial_anchor_conflict(
         if target.size < 3 or not np.all(np.isfinite(target[:3])):
             continue
         label = params.get("label", "")
+        if step_type == "place":
+            top_zs: list[float] = []
+            for memory in spatial_memory or []:
+                if not isinstance(memory, dict):
+                    continue
+                try:
+                    confidence = float(memory.get("confidence", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                kind = str(memory.get("kind", "")).lower()
+                surface = str(memory.get("surface", "")).lower()
+                if (
+                    kind in {"place", "target"}
+                    and confidence >= 0.4
+                    and surface not in {"base", "side", "center", "final_stack"}
+                    and _objects_match(label, memory.get("object"))
+                ):
+                    try:
+                        mem = np.asarray(memory.get("target_xyz"), dtype=float).reshape(-1)
+                        if mem.size >= 3 and float(mem[2]) > 0.001:
+                            top_zs.append(float(mem[2]))
+                    except (TypeError, ValueError):
+                        pass
+            if top_zs and float(target[2]) > min(top_zs) + 0.06:
+                best = min(
+                    (
+                        dict(m)
+                        for m in (spatial_memory or [])
+                        if isinstance(m, dict)
+                        and str(m.get("kind", "")).lower() in {"place", "target"}
+                        and _objects_match(label, m.get("object"))
+                        and m.get("target_xyz") is not None
+                    ),
+                    key=lambda m: float(np.asarray(m["target_xyz"]).reshape(-1)[2]),
+                )
+                return {
+                    "step_index": index,
+                    "type": "place",
+                    "object": label,
+                    "target_xyz": [round(float(v), 4) for v in target[:3]],
+                    "anchor": best,
+                    "reason": (
+                        "place target z is >6 cm above the lowest verified "
+                        "top-face/target anchor; likely a hover height, not a "
+                        "top-face drop point"
+                    ),
+                }
         for memory in spatial_memory or []:
             if not isinstance(memory, dict):
                 continue
@@ -428,11 +475,12 @@ class DexSuitePlanner:
                         repair += (
                             " Your place/pick target contradicts a high-confidence spatial "
                             "memory anchor from the LLM's own earlier successful action "
-                            "(e.g. place z is far below the verified top-face anchor, or "
+                            "(e.g. place z is far below the verified top-face anchor, "
+                            "place z is a hover height >6 cm above the top-face anchor, or "
                             "pick z is far above the verified grasp anchor). Re-ground the "
                             "TOP FACE / object centre from the CURRENT images; do not use "
-                            "a base/side pixel or a hand-typed air height. Keep the verified "
-                            "top-face anchor when fresh clicks disagree."
+                            "a base/side pixel, a hover height, or a hand-typed air height. "
+                            "Keep the verified top-face anchor when fresh clicks disagree."
                         )
                     messages = messages + [
                         {"role": "assistant", "content": raw},

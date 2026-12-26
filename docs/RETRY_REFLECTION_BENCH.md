@@ -1,4 +1,4 @@
-# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
+﻿# 任务级重试 + 反思技能（Retry-with-Reflection）压力测试
 
 > 2026-12-25。目标：重试次数可配置（默认 50）、失败后让 LLM 反思出
 > `refined_skill`，下一轮带着 skill memory 重试并成功；覆盖全部环境与机械臂，
@@ -132,7 +132,7 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 - `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
   保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **414 项**；最近带覆盖率运行 **413 passed, 1 failed, 40 warnings in 472.25s**
+- 全量收集 **414 项**；最近带覆盖率运行 **413 passed, 1 failed, 40 warnings in 515.72s**
   （1 failed 为已知 OpenGL 清理 flake，单独重跑通过；全仓 79.79%，`agent/retry_runner.py`
   87%、`agent/orchestrator.py` 86%）。重试/空间记忆 7 项单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
