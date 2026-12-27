@@ -7,6 +7,7 @@ chunk through the DexSuite joint-position controller.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -55,6 +56,11 @@ HOLD_SQUEEZE_MARGIN = 0.12
 MAX_RESIDUAL_RAD = 0.005
 # A move phase only counts as complete once joint velocities settle below this.
 SETTLE_VELOCITY_RAD_S = 0.2
+
+
+def _prompt_only_default() -> bool:
+    raw = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 # Push skill geometry: start behind the object, push through its centre line,
 # and overshoot the goal slightly so the object's own deceleration still lands
 # inside the target region.  These are mechanism-level constants, not object
@@ -216,6 +222,7 @@ def _phase_plan(
     *,
     slow_place: bool = False,
     grasp_depth_offset: Optional[float] = None,
+    clip_workspace: bool = True,
 ) -> list[_Phase]:
     """Expand one plan step into concrete motion and gripper phases."""
     if step.type == "move":
@@ -228,7 +235,12 @@ def _phase_plan(
                 [float(params.get("dx", 0.0)), float(params.get("dy", 0.0)), float(params.get("dz", 0.0))],
                 dtype=float,
             )
-            xyz = np.clip(base + delta, sim.workspace_min[:3], sim.workspace_max[:3])
+            if clip_workspace:
+                xyz = np.clip(
+                    base + delta, sim.workspace_min[:3], sim.workspace_max[:3]
+                )
+            else:
+                xyz = base + delta
         else:
             xyz = np.array(
                 [float(params["x"]), float(params["y"]), float(params.get("z", 0.2))],
@@ -453,6 +465,7 @@ class ActionChunkRunner:
         motion_policy: Optional[Any] = None,
         execution_mode: Optional[str] = None,
         motion_proposer: Optional[Any] = None,
+        prompt_only: Optional[bool] = None,
     ) -> None:
         self.sim = sim
         # RAP capability discovery (Describe): the executor never assumes a
@@ -530,6 +543,12 @@ class ActionChunkRunner:
         # deeper grasp and grip-slip guards.  The legacy offline/oracle path
         # keeps its original fast place phases for compatibility.
         self.slow_place = bool(slow_place)
+        # Prompt-only mode (default): the LLM owns alignment/permit/budget
+        # decisions through the prompt; the executor executes its action
+        # directly without release-interlock/geometry/budget vetoes.
+        self.prompt_only = (
+            _prompt_only_default() if prompt_only is None else bool(prompt_only)
+        )
         # Residual clamp around the interpolation baseline.  Defaults to the
         # conservative demo value; a trained arm policy can raise it (or set
         # it large to trust the expert's chunk) once the policy is evaluated.
@@ -867,6 +886,7 @@ class ActionChunkRunner:
             grasp_depth_offset=(
                 REAL_GRASP_DEPTH_OFFSET if self.slow_place else GRASP_DEPTH_OFFSET
             ),
+            clip_workspace=not self.prompt_only,
         )
         self._phase_index = 0
         self._step_start_time = obs.time
@@ -1210,6 +1230,7 @@ class ActionChunkRunner:
             ACTION_RAISE,
             ACTION_RELEASE,
             AlignmentBudget,
+            AlignmentOutcome,
             evaluate_alignment,
             normalize_action,
             normalize_corrections,
@@ -1265,40 +1286,81 @@ class ActionChunkRunner:
         except (TypeError, ValueError):
             confidence = 0.0
 
-        corr = normalize_corrections(get("corrections", [0.0, 0.0, 0.0]))
+        if self.prompt_only:
+            # Do not clip/zero the model's corrections: the prompt owns the
+            # magnitude/direction rules.  Only coerce the JSON structure.
+            raw_corr = get("corrections", [0.0, 0.0, 0.0])
+            try:
+                if isinstance(raw_corr, dict):
+                    raw_corr = [
+                        raw_corr.get("dx", 0.0),
+                        raw_corr.get("dy", 0.0),
+                        raw_corr.get("dz", 0.0),
+                    ]
+                corr = np.asarray(raw_corr, dtype=float).reshape(-1)
+                if corr.size < 3:
+                    corr = np.pad(corr, (0, 3 - corr.size))
+                corr = corr[:3]
+                if not np.all(np.isfinite(corr)):
+                    corr = np.zeros(3, dtype=float)
+            except (TypeError, ValueError):
+                corr = np.zeros(3, dtype=float)
+        else:
+            corr = normalize_corrections(get("corrections", [0.0, 0.0, 0.0]))
         proposed_action = normalize_action(
             aligned=aligned,
             action=action,
             corrections=corr,
         )
 
-        budget = AlignmentBudget(
-            corrections_applied=int(self._align_corrections),
-            raises_applied=int(self._align_raises),
-            travel_m=float(self._align_travel_m),
-            elapsed_s=float(self._align_elapsed(obs)),
-            max_corrections=int(self.max_align_corrections),
-            max_raises=int(self.max_align_raises),
-            max_travel_m=float(self.max_align_travel_m),
-            max_elapsed_s=float(self.max_align_seconds),
-            max_correction_m=float(self.max_align_correction_m),
+        geometry = GeometryAlignmentCheck(
+            computed=False,
+            reason=(
+                "prompt-only: geometry/holding/budget checks are in the prompt; "
+                "the LLM decision is executed directly"
+                if self.prompt_only
+                else "not evaluated"
+            ),
         )
-        geometry = self._alignment_geometry(step, obs, raw, get)
-        outcome = evaluate_alignment(
-            aligned=aligned,
-            action=action,
-            corrections=corr,
-            holding=holding,
-            confidence=confidence,
-            evidence=evidence,
-            geometry=geometry,
-            interlock_evaluate=self.release_interlock.evaluate,
-            budget=budget,
-            perceived_hold=self._perceived_hold(obs),
-            last_correction=self._last_align_correction_xy(),
-            raise_dz=float(get("raise_dz", 0.04) or 0.04),
-            reason=reason,
-        )
+        if self.prompt_only:
+            # Prompt-only: the LLM's explicit action is final.  No release
+            # interlock, no geometry override, no holding veto and no hard
+            # correction/raise/time/travel budget.
+            outcome = AlignmentOutcome(
+                action=proposed_action,
+                corrections=tuple(float(v) for v in corr),
+                raise_dz=float(get("raise_dz", 0.04) or 0.04),
+                reason=reason,
+                abort_reason=reason,
+            )
+        else:
+            budget = AlignmentBudget(
+                corrections_applied=int(self._align_corrections),
+                raises_applied=int(self._align_raises),
+                travel_m=float(self._align_travel_m),
+                elapsed_s=float(self._align_elapsed(obs)),
+                max_corrections=int(self.max_align_corrections),
+                max_raises=int(self.max_align_raises),
+                max_travel_m=float(self.max_align_travel_m),
+                max_elapsed_s=float(self.max_align_seconds),
+                max_correction_m=float(self.max_align_correction_m),
+            )
+            geometry = self._alignment_geometry(step, obs, raw, get)
+            outcome = evaluate_alignment(
+                aligned=aligned,
+                action=action,
+                corrections=corr,
+                holding=holding,
+                confidence=confidence,
+                evidence=evidence,
+                geometry=geometry,
+                interlock_evaluate=self.release_interlock.evaluate,
+                budget=budget,
+                perceived_hold=self._perceived_hold(obs),
+                last_correction=self._last_align_correction_xy(),
+                raise_dz=float(get("raise_dz", 0.04) or 0.04),
+                reason=reason,
+            )
         final_action = outcome.action
         final_reason = outcome.reason or reason
         corrected = np.asarray(outcome.corrections, dtype=float).reshape(3)
@@ -1380,8 +1442,9 @@ class ActionChunkRunner:
         if final_action == ACTION_RAISE:
             raise_dz = float(outcome.raise_dz or 0.04)
             raise_target = current_tcp + np.array([0.0, 0.0, raise_dz], dtype=float)
-            ws_min, ws_max = self._workspace()
-            raise_target = np.clip(raise_target, ws_min[:3], ws_max[:3])
+            if not self.prompt_only:
+                ws_min, ws_max = self._workspace()
+                raise_target = np.clip(raise_target, ws_min[:3], ws_max[:3])
             if float(np.linalg.norm(raise_target - current_tcp)) >= 0.005:
                 self._align_raises += 1
                 self._align_travel_m += float(np.linalg.norm(raise_target - current_tcp))
@@ -1417,8 +1480,9 @@ class ActionChunkRunner:
 
         # ---- ACTION_CORRECT: move the arm (not the goal) by `corrected` ----
         target = current_tcp + corrected
-        ws_min, ws_max = self._workspace()
-        target = np.clip(target, ws_min[:3], ws_max[:3])
+        if not self.prompt_only:
+            ws_min, ws_max = self._workspace()
+            target = np.clip(target, ws_min[:3], ws_max[:3])
         self._align_corrections += 1
         self._align_travel_m += float(np.linalg.norm(target - current_tcp))
         # Deliberately do NOT shift the remaining phases / the goal by `corr`.

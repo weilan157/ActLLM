@@ -1000,7 +1000,13 @@ class AgentSession:
             max_stagnant = DEFAULT_MAX_STAGNANT_ATTEMPTS
         plan_sig = _plan_signature(getattr(run, "plan", None))
         stagnant_stop = False
-        if failed and plan_sig:
+        prompt_only = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        if failed and plan_sig and not prompt_only:
             if plan_sig == self._stagnant_plan_sig:
                 self._stagnant_count += 1
             else:

@@ -1116,7 +1116,7 @@ class TestRealPlannerMethods:
         assert attempts[0].thinking is True and attempts[1].thinking is False
         assert getattr(decision, "fallback_reason", "")
 
-    def test_plan_real_repairs_rejected_single_view_plan(self) -> None:
+    def test_plan_real_repairs_rejected_single_view_plan(self, monkeypatch) -> None:
         cals = _stereo_calibrations()
         target = np.array([0.10, 0.20, 0.75])
         single = {
@@ -1276,6 +1276,83 @@ class TestRealPlannerMethods:
         assert "workspace" in repair_text
         assert fb_decision.success is False and fb_decision.steps == []
         assert fb_decision.source == "deepseek"
+
+        # Prompt-only mode (default): no workspace rejection/clipping and no
+        # repair round for an out-of-workspace target — the LLM prompt owns the
+        # bounds.  Plan and feedback each accept the target in ONE call.
+        monkeypatch.setenv("LLM_ROBOT_PROMPT_ONLY", "1")
+
+        class PromptOnlyClient:
+            def __init__(self, payload):
+                self.payload = payload
+                self.calls: list[list[dict]] = []
+
+            def complete(self, messages, json_mode=False, **kwargs):
+                self.calls.append(messages)
+                return json.dumps(self.payload)
+
+            def close(self):
+                pass
+
+        oob_pick = {
+            "type": "pick",
+            "params": {
+                "label": "red cube",
+                "target_xyz": [0.6945, 0.1006, 0.0175],
+                "camera": "wrist",
+                "pixel": [100.0, 100.0],
+            },
+        }
+        plan_client = PromptOnlyClient(
+            {"text": "pick red cube (LLM self-checked)", "steps": [oob_pick]}
+        )
+        prompt_only_planner = DexSuitePlanner(
+            llm_settings=_settings(),
+            use_deepseek=True,
+            client_factory=lambda settings: plan_client,
+        )
+        prompt_plan = prompt_only_planner.plan_real(
+            "pick the red cube",
+            observation=_observation(),
+            calibrations=cals,
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([0.65, 1.0, 2.0]),
+        )
+        assert len(plan_client.calls) == 1
+        assert prompt_plan.steps[0].params["target_xyz"][0] == pytest.approx(0.6945)
+        plan_prompt = _joined_text(plan_client.calls[0])
+        assert "PROMPT-ONLY MODE" in plan_prompt
+        assert "DOES NOT HARD-VALIDATE" in plan_prompt
+
+        fb_oob_client = PromptOnlyClient(
+            {
+                "success": False,
+                "reason": "LLM self-checked: no reachable correction",
+                "steps": [oob_pick],
+            }
+        )
+        fb_oob_planner = DexSuitePlanner(
+            llm_settings=_settings(),
+            use_deepseek=True,
+            client_factory=lambda settings: fb_oob_client,
+        )
+        fb_oob = fb_oob_planner.decide_from_feedback_real(
+            "pick the red cube",
+            observation=_observation(),
+            calibrations=_calibrations(),
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([0.65, 1.0, 2.0]),
+            last_step=last_step,
+            last_success=False,
+            trace=["pick -> failed"],
+        )
+        assert len(fb_oob_client.calls) == 1
+        assert fb_oob.steps[0].params["target_xyz"][0] == pytest.approx(0.6945)
+        fb_prompt = _joined_text(fb_oob_client.calls[0])
+        assert "PROMPT-ONLY MODE" in fb_prompt
+        assert "does not reject, clip, repair or veto" in fb_prompt
 
     def test_plan_real_sends_images_and_returns_grounded_plan(self) -> None:
         fake = ScriptedClient()

@@ -355,6 +355,54 @@ class TestAlignmentGateBehavior:
         assert runner.step_outcomes[-1].success is False
         assert "alignment not confirmed" in runner.step_outcomes[-1].reason
 
+    def test_prompt_only_executes_llm_release_without_interlock(self) -> None:
+        """LLM_ROBOT_PROMPT_ONLY=1: no holding/confidence/geometry veto."""
+
+        def align_check(step, obs, attempt):
+            return {
+                "aligned": True,
+                "action": "release",
+                "holding": False,
+                "confidence": 0.1,
+                "evidence": "LLM says release",
+            }
+
+        _, runner = self._runner(align_check=align_check, prompt_only=True)
+        assert runner._run_alignment_gate(_FakeAlignObs([0.5, 0.0, 0.08])) is True
+        record = runner.alignment_history[-1]
+        assert record["action"] == "release"
+        assert record["interlock"] is None
+        assert record["geometry"]["computed"] is False
+        assert record["holding"] is False
+
+    def test_prompt_only_applies_unclamped_correction_without_budget(self) -> None:
+        """No ±0.05 m / dz=0 / correction-budget hard rules in prompt-only mode."""
+
+        def align_check(step, obs, attempt):
+            return {
+                "aligned": False,
+                "action": "correct",
+                "holding": True,
+                "corrections": {"dx": 0.12, "dy": -0.08, "dz": 0.01},
+                "confidence": 0.4,
+                "evidence": "LLM asks for large + slight vertical correction",
+            }
+
+        _, runner = self._runner(
+            align_check=align_check,
+            prompt_only=True,
+            max_align_corrections=0,
+            max_align_travel_m=0.01,
+        )
+        obs = _FakeAlignObs([0.5, 0.0, 0.08])
+        assert runner._run_alignment_gate(obs) is True
+        record = runner.alignment_history[-1]
+        assert record["action"] == "correct"
+        assert record["interlock"] is None
+        assert record["corrections"] == pytest.approx([0.12, -0.08, 0.01])
+        assert runner._align_corrections == 1
+        assert runner.step_outcomes == []
+
     def test_low_confidence_release_is_vetoed(self) -> None:
         def align_check(step, obs, attempt):
             return {

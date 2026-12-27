@@ -15,12 +15,48 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 from dataclasses import replace
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
 from ..core.real_robot import RobotObservation
+
+
+def _prompt_only() -> bool:
+    raw = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+PROMPT_ONLY_PLAN_ADDENDUM = """
+
+PROMPT-ONLY MODE — THE CONTROLLER DOES NOT HARD-VALIDATE YOUR PLAN
+The controller no longer rejects, clips, repairs or rewrites your plan/targets. It parses your JSON, converts camera+pixel clicks to 3-D points, and executes the steps you output. Therefore ALL of these checks are YOUR responsibility; put them in your own reasoning before replying:
+- Every target must be inside the declared workspace bounds; keep the TCP above the table except for a deliberate grasp/push/place.
+- Use only supported skills and a reasonable 1–10 step plan; do not chain a later object pair whose targets will move.
+- pick/place targets must be grounded in the CURRENT images. A visible-point move needs TWO different calibrated views of the SAME 3-D point (camera+pixel and camera2+pixel2); if you use a single view you must give a plane_z. Never guess a second pixel on the table/background.
+- A push goal must differ from the object centre and stay reachable; a pick must be on a real movable object, not a marker/table.
+- Verify the geometry yourself: world-frame coordinates, units (metres), camera names and pixel ranges. Check the plan once before returning it — there is no safety validator to catch an out-of-bounds target, missing camera, or malformed step.
+"""
+
+PROMPT_ONLY_FEEDBACK_ADDENDUM = """
+
+PROMPT-ONLY MODE — NO HARD STEP VALIDATION / NO REPLAN CAP
+The controller does not reject, clip, repair or veto your corrective steps, and there is NO hard replan-count cap. It executes the corrective steps you return as-is. Therefore:
+- Before returning `steps`, self-check every target against the workspace bounds shown in the state, camera/pixel grounding, supported skill schema and step count (at most 3 corrective skills). An out-of-workspace or ungrounded target will be executed instead of rejected, so never emit one.
+- You own stopping: if the same skill already failed twice, the object is outside the reachable workspace, or no safe/valid corrective step exists, return `success=false` with `steps=[]` and explain.
+- If you return corrective steps, they replace the remaining plan and are executed next; no controller pre-check will save a bad target.
+"""
+
+PROMPT_ONLY_VERIFY_ADDENDUM = """
+
+PROMPT-ONLY MODE — YOU ARE THE ONLY FINAL CHECK
+No deterministic watcher, monitor, geometry check, step-outcome override, simulator success flag or other hard-coded verdict participates in the final decision, and there is NO hard replan cap. The controller uses your `aligned` verdict and executes your corrective `steps` as-is. Judge solely from the CURRENT images and robot state:
+- Verify the goal visually in at least two views for stacking/support: the upper cube must actually rest on the top face of the target, not on the table behind/beside it.
+- Self-check every corrective target against workspace bounds, camera/pixel grounding and schema before returning it; out-of-workspace targets will NOT be repaired or rejected now.
+- You own stopping: if the instruction is impossible here or no valid corrective step exists, return `aligned=false` with `steps=[]` and explain.
+"""
 
 REAL_ROBOT_SYSTEM_PROMPT = """You are the System-2 high-level planner for a real single-arm robot with a parallel gripper.
 You receive RGB camera images and real robot sensors only: joint positions/velocities, measured gripper closedness, the TCP pose from forward kinematics, time, and workspace safety bounds. There is NO simulator object list, NO ground-truth object coordinates, and NO task-success flag. You must perceive objects and their locations from the images.
@@ -47,7 +83,7 @@ Allowed skills (absolute positions are metres in the robot frame):
 - move: {"type":"move","params":{"x":<m>,"y":<m>,"z":<m>}} or relative {"relative":true,"dx":<m>,"dy":<m>,"dz":<m>}
   Use absolute coordinates ONLY when the instruction explicitly gives robot-frame coordinates (e.g. "move to (0.45, 0.30, 0.35)"). For small corrections use relative moves.
 - move to a visible 3D point: {"type":"move","params":{"camera":"front","pixel":[u,v],"camera2":"wrist","pixel2":[u2,v2]}}
-  You MUST give the SAME physical point's pixel in two DIFFERENT cameras (e.g. front + wrist); the controller triangulates its 3D position. A single-camera move is rejected. Use this two-view form for raised/non-tabletop targets such as a reach marker, a lift goal above an object, or a wall target. Check that the same marker is visible in both chosen camera images before answering.
+  You MUST give the SAME physical point's pixel in two DIFFERENT cameras (e.g. front + wrist); the controller triangulates its 3D position. Never use a single-camera move without a plane_z. Use this two-view form for raised/non-tabletop targets such as a reach marker, a lift goal above an object, or a wall target. Check that the same marker is visible in both chosen camera images before answering.
 - push: {"type":"push","params":{"label":"<object>","camera":"front|overhead|wrist","pixel":[u,v],"goal_camera":"front|overhead|wrist","goal_pixel":[u2,v2]}}
   Push an object along the tabletop to the goal spot without lifting it; "pixel" is the object centre and "goal_pixel" the goal region. For push, use the FRONT camera for both pixels when it shows both the object and the goal (the wide front view is the most reliable for the push line); the wrist close-up may crop or offset them, and the arm occludes the overhead view. Optional camera2/pixel2 (same object centre in a second view) can be added. NEVER use pick/place for a pure push instruction.
 - grip: {"type":"grip","params":{"value":<0..1>}}, wait: {"type":"wait","params":{"duration_s":<0..3>}}, home: {"type":"home","params":{}}, stop: {"type":"stop","params":{}}
@@ -77,7 +113,7 @@ ROBOTICS, 3-D SPACE, CONTACT AND MANIPULATION KNOWLEDGE (reasoning priors for TH
 3-D geometry and kinematics:
 - The arm is a serial manipulator reaching a tabletop; base frame x is forward, y left, z up; the TCP is the midpoint between the finger pads. Keep the TCP inside the declared workspace and above the table unless executing a deliberate grasp/push/place.
 - A 5 cm cube resting on the table has its centre about 2.5 cm above the table; its top face is about 5 cm above the table. For a top-down pick, aim at the cube's visible centre and descend to its mid-height; for a stack, place the held cube over the TARGET cube's TOP-FACE centre, not the blue cube's side face or the table beside it. Hover above the target, align XY first, then descend slowly.
-- Pixel-to-3D: each click is a ray. Two calibrated views intersect rays and cancel much of the click error; a single view intersects the calibrated tabletop/pick/drop plane and magnifies pixel error (a few px ≈ several cm). Prefer the view pair where BOTH clicks are clearly on the SAME object; the wrist close-up is sharp but may miss objects at its edge, the front is wide but objects are small, and the overhead is often occluded by the arm. If two-view consistency is rejected, do not guess the second pixel on the table/background: switch to a different pair that sees the object clearly, or use a single view only when the object is genuinely visible in one view.
+- Pixel-to-3D: each click is a ray. Two calibrated views intersect rays and cancel much of the click error; a single view intersects the calibrated tabletop/pick/drop plane and magnifies pixel error (a few px ≈ several cm). Prefer the view pair where BOTH clicks are clearly on the SAME object; the wrist close-up is sharp but may miss objects at its edge, the front is wide but objects are small, and the overhead is often occluded by the arm. If the two views clearly disagree, do not guess the second pixel on the table/background: switch to a different pair that sees the object clearly, or use a single view only when the object is genuinely visible in one view.
 - Use relative moves for small corrections (x/y/z deltas in metres) and fresh pixel-grounded pick/place for re-grounding. Keep orientation default; top-down is stable for picking and stacking. For orientation-enabled low-level motion proposals, `rotation_rpy_rad` is a small rotation delta (roll, pitch, yaw in radians); a modest tilt (roughly 5–15°, not extreme) can help reach an occluded/blocked area or approach a target obliquely, then rotate slowly back to level before the final descent/release. For stacking, the final placement should be level. High-level `move`/`place` JSON does not have a tilt field — only use rotation through the low-level motion proposal when it is accepted by the controller; never invent unsupported fields.
 
 Force, torque and contact (let the sensor evidence drive your judgement):
@@ -155,9 +191,10 @@ Rules:
 1. ``reference_frame="tcp"`` means the translation is relative to the CURRENT
    TCP frame (+z is the approach axis, +x right, +y up for a top-down grasp);
    ``reference_frame="base"`` means target_xyz is an absolute base-frame point.
-2. Keep ONE proposal small: |translation| should normally be <= 0.02 m (the
-   controller clamps it).  Large moves are done by the deterministic IK phase
-   target, not by you.
+2. Keep ONE proposal small: |translation| should normally be <= 0.02 m.
+   PROMPT-ONLY mode: the controller applies your proposal as-is (no hard
+   clamp) — YOU must keep it small and safe.  Large moves are done by the IK
+   phase target, not by you.
 3. Set rotation_rpy_rad to [0,0,0] unless the task requires a reorientation.
    If orientation is supported here, rotation_rpy_rad is a small rotation delta
    in radians (roll, pitch, yaw; clipped by the controller to a safe small
@@ -174,8 +211,9 @@ Rules:
    if contact force drops while holding, suspect a slip and abort/re-plan
    instead of continuing to move.  Do not use one magic threshold — look at
    the trend together with the images and qd.
-5. ``gripper.command`` is a request only: the deterministic safety layer still
-   gates every gripper action (e.g. release interlock).
+5. ``gripper.command`` is YOUR decision and is applied as-is in prompt-only
+   mode: no deterministic release interlock gates it.  Only request open when
+   you are certain the object should be released; otherwise hold.
 6. If you cannot see the target or are unsure, return confidence < 0.5 and a
    near-zero translation; the controller will keep the IK target.
 """
@@ -204,12 +242,14 @@ What "aligned" means:
 Reply with ONLY this JSON object:
 {"aligned": true|false, "action": "release"|"correct"|"raise"|"abort", "holding": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "raise_dz": <m>, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>", "object_pixel": [u, v], "object_camera": "<camera name>", "object_pixel2": [u2, v2], "object_camera2": "<second camera name>"}
 
-The deterministic layer vetoes a release the geometry does not support. It
-projects the pixel(s) you report for the HELD OBJECT's centre and compares
-them with the planned drop point. Report `object_pixel` (the held object's
-centre pixel in that view) whenever you see it; a missing/unprojectable pixel
-counts as "unverifiable" and the release is refused. If you cannot see the
-held object, do not claim aligned=true.
+PROMPT-ONLY SELF-CHECK — the controller no longer runs a deterministic release
+interlock, does not project `object_pixel`/`object_pixel2` to veto or replace
+your corrections, does not enforce holding/correction/raise/time/travel
+budgets, and does not clamp your corrections. It executes your `action` and
+`corrections` directly. Therefore YOU are the only check: report
+`object_pixel` (and `object_pixel2` + `object_camera2` when visible) so your
+own reasoning is explicit, but a missing pixel will NOT be auto-refused — if
+you cannot verify the held object's position, do not claim aligned=true.
 
 CONFIRM FROM MORE THAN ONE VIEW when the held object is visible in two cameras
 (e.g. wrist + front, or wrist + overhead): give the SAME held object's centre
@@ -224,15 +264,18 @@ where the held object's centre is least occluded by the gripper/held cube
 partly occluded, so use it for the holding check rather than for a precise
 centre pixel.
 
-The controller executes your decision through a deterministic release/geometry arbitration layer: it does not compare closedness to a fixed threshold, but it does enforce correction/raise/time/travel budgets, requires a geometric XY agreement before release, and — when action="correct" — prefers the measured geometry XY residual over a speculative visual delta. YOU decide every step (release/correct/raise/abort and whether the object is still held):
-- "action": "release" means you confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies your dx/dy slowly at low speed and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
-- "holding": your visual judgement whether the object is still between the fingers right now. If the wrist/front views show an empty gripper (fingers meeting air, object on the table), answer holding=false with action="abort" — the controller will NOT release.
+The controller executes your decision DIRECTLY — there is NO release
+interlock, NO geometric XY veto, NO geometry-derived correction override, and
+NO hard budget limiter. YOU decide every step (release/correct/raise/abort and
+whether the object is still held) and YOU must enforce the rules below:
+- "action": "release" means you personally confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies exactly your dx/dy/dz slowly and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
+- "holding": your visual judgement whether the object is still between the fingers right now. If the wrist/front views show an empty gripper (fingers meeting air, object on the table), answer holding=false with action="abort" yourself — nothing will veto an unjustified release.
 - `raise_dz` is only used for action="raise"; choose the smallest lift that gives a clearer view (0.02–0.10 m).
-- Correction/raise budgets exist (the controller logs when they are exhausted). Stop with action="abort" (or raise/re-ground) if the images/geometry show no progress, the correction direction alternates, or the object slipped — never chain repeated opposite nudges.
+- Budgets are YOUR responsibility now (the controller does not stop you): use at most about 4 corrections, 2 raises, 0.20 m total alignment travel and 90 s elapsed; stop with action="abort" (or raise/re-ground) if the images/geometry show no progress, the correction direction alternates, or the object slipped. Never chain repeated opposite nudges.
 
 Rules:
-1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Clamp to ±0.05 m per axis. Use 0,0 for x/y (and dz=0) when aligned.
-2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; any vertical request is ignored because the slow descent handles height. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies it slowly and calls you again at the new hover pose). When previous attempts contain a measured `geometry_xy_error_mm`/`geometry_correction_xy`, prefer that measured correction vector (the controller will also prefer it); do not infer the sign from an ambiguous wrist 'peek' that may flip. Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
+1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Keep each axis within ±0.05 m yourself — the controller applies exactly what you send (no clamp). Use 0,0 for x/y (and dz=0) when aligned.
+2. Corrections are HORIZONTAL ONLY (dx, dy). Always return dz=0; vertical placement is handled by the slow descent. If the centre/edges are not aligned in x-y and the held object is visible, you MUST give a nonzero dx/dy that moves it toward alignment (the robot applies exactly your value slowly and calls you again at the new hover pose). When previous attempts contain a measured `geometry_xy_error_mm`/`geometry_correction_xy`, use that measured correction vector in your own reasoning (no controller override); do not infer the sign from an ambiguous wrist 'peek' that may flip. Zero corrections with aligned=false are ONLY for an unrecoverable/occluded case, and then you must say why no small move can help.
 2b. If the target top/edges are occluded by the held object, the gripper, or the arm: do NOT answer zero corrections and do NOT say "cannot measure". Use action="raise" (or a small HORIZONTAL view-change move, e.g. dx or dy of 0.02–0.04 m) so the robot moves to a pose where the target becomes visible, then re-check.
 3. Do not rubber-stamp: if the target or edge is occluded/uncertain, return aligned=false with confidence below 0.6 and explain what is missing. It is better to request a correction than to release misaligned.
 4. When aligned, return aligned=true, action="release", zero corrections. The slow descent and release run only after that. If a correction was applied and the next check shows the geometry error did not shrink or flipped sign, do NOT request another correction: raise and/or abort to re-ground from fresh pixels.
@@ -795,7 +838,10 @@ def build_real_plan_messages(
 ) -> list[dict[str, Any]]:
     """Build the multimodal first-turn planning messages from real-robot inputs."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
-    messages: list[dict[str, Any]] = [{"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT}]
+    system_prompt = REAL_ROBOT_SYSTEM_PROMPT
+    if _prompt_only():
+        system_prompt += PROMPT_ONLY_PLAN_ADDENDUM
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     messages.extend(_normalize_history(history))
     sections: list[str] = []
     profile_text = format_embodiment_profile(embodiment_profile)
@@ -909,9 +955,10 @@ def build_real_feedback_messages(
 ) -> list[dict[str, Any]]:
     """Build fresh-image feedback messages; no oracle success/targets are included."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_FEEDBACK_SUFFIX}
-    ]
+    feedback_system = REAL_ROBOT_SYSTEM_PROMPT + REAL_FEEDBACK_SUFFIX
+    if _prompt_only():
+        feedback_system += PROMPT_ONLY_FEEDBACK_ADDENDUM
+    messages: list[dict[str, Any]] = [{"role": "system", "content": feedback_system}]
     messages.extend(_normalize_history(history))
     step_payload = {
         "type": getattr(last_step, "type", ""),
@@ -977,9 +1024,10 @@ def build_real_verify_messages(
 ) -> list[dict[str, Any]]:
     """Build final verification messages from fresh images + real state only."""
     obs = _with_workspace(observation, workspace_min, workspace_max)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": REAL_ROBOT_SYSTEM_PROMPT + REAL_VERIFY_SUFFIX}
-    ]
+    verify_system = REAL_ROBOT_SYSTEM_PROMPT + REAL_VERIFY_SUFFIX
+    if _prompt_only():
+        verify_system += PROMPT_ONLY_VERIFY_ADDENDUM
+    messages: list[dict[str, Any]] = [{"role": "system", "content": verify_system}]
     messages.extend(_normalize_history(history))
     lines = ["Executed skills (context only; not proof of success):"]
     lines.extend(f"- {item}" for item in (trace or []))
@@ -1077,12 +1125,14 @@ def build_real_align_messages(
         "Inspect the CURRENT wrist/front/overhead views at this hover pose and decide the next action "
         "(release / correct / raise / abort) plus whether the object is still held. "
         "A visible vertical gap is expected at this hover; do not ask to lower it. "
-        "GEOMETRY: the release interlock / controller can compute a measured XY residual from the held "
-        "object and the target; when it is available, action=correct applies a bounded geometry-derived "
-        "delta (this is more reliable than guessing a sign from an ambiguous wrist 'peek' direction). "
-        "If previous attempts show geometry_xy_error_mm, use its sign/magnitude; do not flip direction "
-        "based only on wrist-view peek. If the same-direction veto repeats or the geometry direction "
-        "oscillates, STOP nudging: action=raise or abort and re-ground from fresh views. Return the JSON now."
+        "PROMPT-ONLY: the controller will not compute, veto or override geometry and will not enforce "
+        "holding/correction/raise/time/travel budgets — it executes your chosen action and corrections "
+        "directly. You must verify the XY relation yourself from the images (and object_pixel(s) if you "
+        "report them). If previous attempts show geometry_xy_error_mm, use its sign/magnitude; do not flip "
+        "direction based only on wrist-view peek. If corrections repeat without progress or the direction "
+        "oscillates, STOP nudging yourself: action=raise or abort and re-ground from fresh views. Never "
+        "release unless you have visually confirmed alignment; never request a correction outside your "
+        "self-enforced ±0.05 m / 4-correction / 2-raise budget. Return the JSON now."
     )
     lines.append(f"Instruction: {instruction}")
     messages.append(

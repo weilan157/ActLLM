@@ -57,13 +57,24 @@ def _clean_offset(params: Mapping[str, Any]) -> Optional[list[float]]:
 WORKSPACE_CLIP_TOLERANCE_M = 0.02
 
 
-def _check_workspace(point: np.ndarray, lo: np.ndarray, hi: np.ndarray, *, label: str) -> np.ndarray:
+def _check_workspace(
+    point: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    *,
+    label: str,
+    strict: bool = True,
+) -> np.ndarray:
     """Validate a grounded point and clip tiny pixel-rounding overshoots.
 
     Up to 2 cm beyond a safety bound is clipped onto the boundary (a VLM pixel
     click can land a few mm outside the workspace at the machine edge); larger
     violations are rejected instead of silently moving outside the cell.
     """
+    if not strict:
+        # Prompt-only mode: workspace bounds live in the prompt.  Do not reject
+        # or rewrite a model-grounded point; the executor/model own the check.
+        return np.asarray(point, dtype=float).reshape(3)
     tol = WORKSPACE_CLIP_TOLERANCE_M
     if np.any(point < lo - tol) or np.any(point > hi + tol):
         raise ValueError(
@@ -84,6 +95,7 @@ def _ground_pick_place(
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = True,
 ) -> dict[str, Any]:
     """Resolve one pick/place spec into a clean step with explicit target_xyz."""
     label = str(params.get("label") or params.get("target") or "").strip() or "target"
@@ -143,7 +155,13 @@ def _ground_pick_place(
             clean_second_pixel = None
         pixel = [float(uv[0]), float(uv[1])]
 
-    xyz = _check_workspace(xyz, workspace_min, workspace_max, label=f"step {index} {step_type} target")
+    xyz = _check_workspace(
+        xyz,
+        workspace_min,
+        workspace_max,
+        label=f"step {index} {step_type} target",
+        strict=strict,
+    )
     clean: dict[str, Any] = {"label": label, "target_xyz": [float(v) for v in xyz]}
     if camera_name is not None and pixel is not None:
         clean["camera"] = camera_name
@@ -178,6 +196,7 @@ def _resolve_push_point(
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     camera_name = params.get(camera_key)
     raw_pixel = params.get(pixel_key)
@@ -222,7 +241,13 @@ def _resolve_push_point(
             pixel_key: [float(uv[0]), float(uv[1])],
             plane_key: plane_z,
         }
-    xyz = _check_workspace(xyz, workspace_min, workspace_max, label=f"step {index} push {role}")
+    xyz = _check_workspace(
+        xyz,
+        workspace_min,
+        workspace_max,
+        label=f"step {index} push {role}",
+        strict=strict,
+    )
     return xyz, meta
 
 
@@ -235,6 +260,7 @@ def _ground_push(
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = True,
 ) -> dict[str, Any]:
     label = str(params.get("label") or "object").strip() or "object"
     cube_xyz, cube_meta = _resolve_push_point(
@@ -251,6 +277,7 @@ def _ground_push(
         workspace_min=workspace_min,
         workspace_max=workspace_max,
         depth_images=depth_images,
+        strict=strict,
     )
     goal_xyz, goal_meta = _resolve_push_point(
         params,
@@ -266,8 +293,9 @@ def _ground_push(
         workspace_min=workspace_min,
         workspace_max=workspace_max,
         depth_images=depth_images,
+        strict=strict,
     )
-    if float(np.linalg.norm(goal_xyz[:2] - cube_xyz[:2])) < 0.01:
+    if strict and float(np.linalg.norm(goal_xyz[:2] - cube_xyz[:2])) < 0.01:
         raise ValueError(f"step {index} push goal is too close to the object (less than 1 cm)")
     return {
         "label": label,
@@ -286,11 +314,20 @@ def validate_real_steps(
     workspace_min: np.ndarray,
     workspace_max: np.ndarray,
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = True,
 ) -> list[DemoPlanStep]:
-    """Validate model-emitted real-robot skills and ground pixel targets."""
-    if not isinstance(steps, list) or not steps:
+    """Ground model-emitted real-robot skills into executable steps.
+
+    ``strict=True`` keeps the legacy safety validation (workspace bounds,
+    non-empty/max steps, push-goal distance).  ``strict=False`` is prompt-only
+    mode: those rules live in the prompt and the controller does not reject or
+    clip a model-grounded target.
+    """
+    if not isinstance(steps, list):
+        raise ValueError("'steps' must be a list")
+    if strict and not steps:
         raise ValueError("plan must contain a non-empty 'steps' list")
-    if len(steps) > MAX_PLAN_STEPS:
+    if strict and len(steps) > MAX_PLAN_STEPS:
         raise ValueError(f"plan has {len(steps)} steps, maximum is {MAX_PLAN_STEPS}")
     lo = np.asarray(workspace_min, dtype=float).reshape(-1)[:3]
     hi = np.asarray(workspace_max, dtype=float).reshape(-1)[:3]
@@ -363,7 +400,9 @@ def validate_real_steps(
                             "pixel": [float(uv[0]), float(uv[1])],
                             "plane_z": plane_z,
                         }
-                xyz = _check_workspace(xyz, lo, hi, label=f"step {index} move target")
+                xyz = _check_workspace(
+                    xyz, lo, hi, label=f"step {index} move target", strict=strict
+                )
                 clean = {"x": float(xyz[0]), "y": float(xyz[1]), "z": float(xyz[2]), **point_meta}
                 validated.append(
                     DemoPlanStep(type=step_type, params=clean, description=str(item.get("description", "")))
@@ -423,6 +462,7 @@ def validate_real_steps(
                 workspace_min=lo,
                 workspace_max=hi,
                 depth_images=depth_images,
+                strict=strict,
             )
         elif step_type == "push":
             clean = _ground_push(
@@ -433,6 +473,7 @@ def validate_real_steps(
                 workspace_min=lo,
                 workspace_max=hi,
                 depth_images=depth_images,
+                strict=strict,
             )
         else:
             raise ValueError(f"step {index} has unsupported type {step_type!r}")
@@ -452,6 +493,7 @@ def parse_real_plan_response(
     latency_ms: float = 0.0,
     source: str = "deepseek",
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
+    strict: bool = True,
 ) -> DemoPlan:
     payload = _extract_json_object(raw)
     steps = validate_real_steps(
@@ -461,6 +503,7 @@ def parse_real_plan_response(
         workspace_min=workspace_min,
         workspace_max=workspace_max,
         depth_images=depth_images,
+        strict=strict,
     )
     return DemoPlan(
         text=str(payload.get("text", "")),
@@ -618,6 +661,7 @@ def parse_real_feedback_response(
     depth_images: Optional[Mapping[str, np.ndarray]] = None,
     latency_ms: float = 0.0,
     source: str = "deepseek",
+    strict: bool = True,
 ) -> FeedbackDecision:
     payload = _extract_json_object(raw)
     success = bool(payload.get("success", False))
@@ -631,6 +675,7 @@ def parse_real_feedback_response(
             workspace_min=workspace_min,
             workspace_max=workspace_max,
             depth_images=depth_images,
+            strict=strict,
         )
         if raw_steps
         else []
@@ -656,6 +701,7 @@ def parse_real_verify_response(
     latency_ms: float = 0.0,
     source: str = "deepseek",
     model: str = "",
+    strict: bool = True,
 ) -> FeedbackDecision:
     payload = _extract_json_object(raw)
     if "aligned" in payload:
@@ -672,6 +718,7 @@ def parse_real_verify_response(
             workspace_min=workspace_min,
             workspace_max=workspace_max,
             depth_images=depth_images,
+            strict=strict,
         )
         if raw_steps
         else []
@@ -693,6 +740,7 @@ def parse_real_align_response(
     latency_ms: float = 0.0,
     source: str = "deepseek",
     model: str = "",
+    strict: bool = True,
 ) -> AlignmentDecision:
     """Parse the visual pre-release alignment-gate verdict.
 
@@ -725,14 +773,15 @@ def parse_real_align_response(
         raise ValueError("alignment corrections must be a {dx,dy,dz} object or a 3-vector")
     if not all(np.isfinite(corr)):
         raise ValueError("alignment corrections must be finite")
-    if aligned:
-        # A confirmed alignment needs no motion; ignore residual numeric noise.
-        corr = [0.0, 0.0, 0.0]
-    else:
-        corr = [float(np.clip(v, -MAX_ALIGN_CORRECTION_M, MAX_ALIGN_CORRECTION_M)) for v in corr]
-    # The gate is a horizontal x-y alignment gate; vertical placement is the
-    # controller's slow-descent job. Ignore any dz the model emits.
-    corr[2] = 0.0
+    if strict:
+        if aligned:
+            # A confirmed alignment needs no motion; ignore residual numeric noise.
+            corr = [0.0, 0.0, 0.0]
+        else:
+            corr = [float(np.clip(v, -MAX_ALIGN_CORRECTION_M, MAX_ALIGN_CORRECTION_M)) for v in corr]
+        # The gate is a horizontal x-y alignment gate; vertical placement is the
+        # controller's slow-descent job. Ignore any dz the model emits.
+        corr[2] = 0.0
     raw_conf = payload.get("confidence", 0.0)
     try:
         confidence = float(np.clip(float(raw_conf), 0.0, 1.0))
@@ -752,7 +801,7 @@ def parse_real_align_response(
         holding = holding_raw.strip().lower() == "true"
     else:
         holding = None
-    if aligned:
+    if strict and aligned:
         # A confirmed alignment may only lead to release (or an explicit
         # model-requested retry); never trust aligned=True + abort mismatch.
         if action in {"abort", "raise"}:

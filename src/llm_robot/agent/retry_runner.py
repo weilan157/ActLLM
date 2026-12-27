@@ -312,7 +312,13 @@ def run_with_retries(
             outcome.stopped_reason = "api_unavailable_balance"
             break
         signature = _plan_signature(plan)
-        if signature:
+        prompt_only = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        if signature and not prompt_only:
             if signature == last_signature:
                 stagnant_count += 1
             else:

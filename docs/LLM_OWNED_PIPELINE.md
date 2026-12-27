@@ -1,4 +1,10 @@
-# LLM-owned pipeline：UI 思考模式开关、轮末统一学习、提示词-only 检查（2026-12-27）
+﻿# LLM-owned pipeline：UI 思考模式开关、轮末统一学习、提示词-only 检查（2026-12-27）
+
+> **2026-12-27 后续（以 [PROMPT_ONLY_NO_HARD_CHECKS.md](PROMPT_ONLY_NO_HARD_CHECKS.md) 为准）：**
+> 用户进一步要求“不要任何硬校验/硬编码，全部改成提示词”。默认 `LLM_ROBOT_PROMPT_ONLY=1` 现已撤掉
+> 本文 §3 里保留的 workspace 校验、release interlock、alignment 预算/几何否决、Watcher/Monitor、
+> 硬 replan/停滞上限等全部语义校验，改为 prompt 自检；旧严格层仅 `LLM_ROBOT_PROMPT_ONLY=0` 作
+> legacy 回归对照。下文保留为思考开关/轮末学习与演进记录。
 
 根据用户要求：中间监督/执行过程的思考模式在界面可选；一个任务过程中不打断去提炼经验，全部放到任务
 结束后的 reflection；规划→执行→检查都由 LLM 通过提示词处理，不再用硬编码规则替代 LLM 裁决。
@@ -91,10 +97,10 @@
 - `test_alignment_gate_runs_in_thinking_mode_by_default`：追加
   `_robot_feedback_llm_settings()` 默认 off / env 开启 thinking 且 max_tokens>=4096/timeout>=60；
 - UI：`test_window_thinking_mode_checkboxes_set_env` 验证四个复选框写 env 的映射。
-- 全量：**414 项；411 passed / 3 个 OpenGL 渲染/清理 flake**
-  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement / test_llm_raise_then_release_decision_is_executed`，单独重跑 85.97s 通过）；
-  覆盖率 **79.65%**（13704 statements）；耗时 546.85s；
-  日志 `artifacts/logs/pytest-llmowned-repair2-final.log`。
+- 全量：**416 项；414 passed / 2 个 OpenGL 渲染/清理 flake**
+  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`，单独重跑 65.19s 通过）；
+  覆盖率 **79.79%**（13763 statements）；耗时 563.79s；
+  日志 `artifacts/logs/pytest-prompt-only-final2.log`。
 
 ## 6. 真实探针：llmowned_probe1（1 轮 source，stack/franka+robotiq，seed 0）
 

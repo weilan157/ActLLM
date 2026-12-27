@@ -132,8 +132,8 @@ timeout/预算。`_robot_align_llm_settings()` 的默认值未改（测试仍断
 - `tests/test_session_retry.py`：2 项 UI 单测（失败自动重试→成功；`reset(keep_memory=True)`
   保留技能；UI“重置环境”后技能仍在；重试预算耗尽停止）。
 - `tests/test_real_robot_input.py` 既有集成测试增加 `reset(keep_memory=True)` 保留规则断言。
-- 全量收集 **414 项**；最近带覆盖率运行 **411 passed, 3 failed, 42 warnings in 546.85s**
-  （3 failed 为已知 OpenGL 清理 flake，单独重跑通过；全仓 79.65%，`agent/retry_runner.py`
+- 全量收集 **416 项**；最近带覆盖率运行 **414 passed, 2 failed, 40 warnings in 563.79s**
+  （2 failed 为已知 OpenGL 清理 flake，单独重跑通过；全仓 79.79%，`agent/retry_runner.py`
   87%、`agent/orchestrator.py` 86%）。重试/空间记忆 7 项单测全通过。
 - 拉取最新后额外修复：离线/oracle 路径未显式指定执行模式时恢复 learned expert，
   修复旧 `stack_place` 回归（真实多模态默认仍 `llm_ik`）。
@@ -219,7 +219,7 @@ UI 重置后技能仍在、重试用尽后停止（2 项均通过）。
 
 - `test_retry_runner.py`：解析 LLM playbook（decision/recipe/active_skills/speed_goal/reason、非法 decision 丢弃）、`_outcome_ledger()` 与 `format_outcome_ledger()`；不再有 PROVEN 成本/冻结测试。
 - `test_real_robot_input.py`：`test_every_round_reflects_and_refines_skill_even_on_success` 的 scripted reflection 带 playbook；断言 `controller.playbook` 保存、下一轮 plan 同时带 `YOUR LLM-AUTHORED PLAYBOOK` 与 `YOUR OUTCOME LEDGER`、`reset(keep_memory=True)` 保留 playbook；不再断言任何控制器硬选配方。
-- 全量收集 414 项；最近带覆盖率运行与耗时见 [tests/README.md](../../tests/README.md) 和 `artifacts/logs/`。
+- 全量收集 416 项；最近带覆盖率运行与耗时见 [tests/README.md](../../tests/README.md) 和 `artifacts/logs/`。
 
 ### 7.4 空间记忆与重复失败/振荡护栏（2026-12-26）
 

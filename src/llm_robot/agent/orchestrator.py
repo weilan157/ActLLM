@@ -271,8 +271,13 @@ class DemoController:
             release_interlock=self.release_interlock,
             execution_mode=self.execution_mode.value,
             motion_proposer=self._motion_proposal,
+            prompt_only=self._prompt_only(),
         )
         self.run: Optional[DemoRun] = None
+
+    def _prompt_only(self) -> bool:
+        raw = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
 
     @property
     def real_mode_active(self) -> bool:
@@ -1352,16 +1357,24 @@ class DemoController:
             "phase_history": phase_history[-40:],
             # Watcher / Monitor evidence collected this round (physical
             # verification + scene-change events), for the LLM to see.
-            "watcher": [
-                dict(item["watcher"])
-                for item in self.feedback_history
-                if isinstance(item, dict) and isinstance(item.get("watcher"), dict)
-            ][-12:],
-            "monitor": [
-                list(item["monitor"])
-                for item in self.feedback_history
-                if isinstance(item, dict) and item.get("monitor")
-            ][-12:],
+            "watcher": (
+                []
+                if self._prompt_only()
+                else [
+                    dict(item["watcher"])
+                    for item in self.feedback_history
+                    if isinstance(item, dict) and isinstance(item.get("watcher"), dict)
+                ][-12:]
+            ),
+            "monitor": (
+                []
+                if self._prompt_only()
+                else [
+                    list(item["monitor"])
+                    for item in self.feedback_history
+                    if isinstance(item, dict) and item.get("monitor")
+                ][-12:]
+            ),
         }
 
     def _reflect_after_round(
@@ -1744,7 +1757,7 @@ class DemoController:
             if int(item.get("step_index", -1))
             == int(getattr(self.runner, "_step_index", 0)) - 1
         ]
-        if recent_gates:
+        if recent_gates and not self._prompt_only():
             last_gate = recent_gates[-1]
             interlock = last_gate.get("interlock")
             if isinstance(interlock, dict):
@@ -1758,20 +1771,22 @@ class DemoController:
             state_line += "完成" if outcome.success else "未完成"
             if reason:
                 state_line += f" ({reason})"
-        # Watcher (SkillVerifier): physical evidence, independent of the
-        # controller's "command finished" receipt.  Reported to the LLM as
-        # extra context; it never replaces the model's own judgement.
-        watcher = self._watch_step(step, obs, robot_obs)
-        state_line += f" · Watcher={watcher.get('verdict', 'unknown')}"
-        # Monitor (SceneMonitor): slip/drop/move changes since the last sample.
-        # At step completion a place has already opened/released the object;
-        # expecting it to still be held here would flag every normal release
-        # as held_object_slipped.  Slip detection while holding happens at the
-        # alignment-gate samples (check_alignment_real, expected_holding=True).
-        monitor_events = self._monitor_scene(obs, expected_holding=False)
-        if monitor_events:
-            kinds = ", ".join(str(e.get("kind", "")) for e in monitor_events)
-            state_line += f" · Monitor=[{kinds}]"
+        # Prompt-only mode (default): NO deterministic Watcher/Monitor verdict
+        # is injected or acted on.  The LLM judges the current images/state.
+        # Legacy strict mode (LLM_ROBOT_PROMPT_ONLY=0) keeps the old evidence.
+        if self._prompt_only():
+            watcher: dict[str, Any] = {}
+            monitor_events: list[dict[str, Any]] = []
+        else:
+            # Watcher (SkillVerifier): physical evidence, independent of the
+            # controller's "command finished" receipt.
+            watcher = self._watch_step(step, obs, robot_obs)
+            state_line += f" · Watcher={watcher.get('verdict', 'unknown')}"
+            # Monitor (SceneMonitor): slip/drop/move changes since the last sample.
+            monitor_events = self._monitor_scene(obs, expected_holding=False)
+            if monitor_events:
+                kinds = ", ".join(str(e.get("kind", "")) for e in monitor_events)
+                state_line += f" · Monitor=[{kinds}]"
         self.feedback_history.append(
             {
                 "step": {"type": step.type, "params": dict(step.params)},
@@ -1796,7 +1811,7 @@ class DemoController:
         # that re-issues an identical place would just hit the same outage
         # again and burn the whole replan budget.  After two such aborts in a
         # row, stop and report instead of looping.
-        if step.type == "place" and not outcome.success:
+        if not self._prompt_only() and step.type == "place" and not outcome.success:
             gate_record = next(
                 (
                     item
@@ -1842,27 +1857,29 @@ class DemoController:
         final_check = bool(is_last)
         if final_check:
             metrics_now = self.runner.metrics()
-            deterministic_evidence = {
-                "last_skill": {
-                    "type": str(getattr(step, "type", "")),
-                    "outcome_success": bool(getattr(outcome, "success", False)),
-                    "outcome_reason": str(getattr(outcome, "reason", "") or "")[:240],
-                },
-                "watcher": {
-                    "verdict": str(watcher.get("verdict", "unknown")),
-                    "evidence": str(watcher.get("evidence", "") or "")[:240],
-                },
-                "monitor_events": [
-                    {
-                        "kind": str(item.get("kind", "")),
-                        "detail": str(item.get("detail", "") or "")[:160],
-                    }
-                    for item in (monitor_events or [])
-                    if isinstance(item, dict)
-                ],
-                "steps_succeeded": int(metrics_now.get("steps_succeeded", 0) or 0),
-                "steps": int(metrics_now.get("steps", 0) or 0),
-            }
+            deterministic_evidence = None
+            if not self._prompt_only():
+                deterministic_evidence = {
+                    "last_skill": {
+                        "type": str(getattr(step, "type", "")),
+                        "outcome_success": bool(getattr(outcome, "success", False)),
+                        "outcome_reason": str(getattr(outcome, "reason", "") or "")[:240],
+                    },
+                    "watcher": {
+                        "verdict": str(watcher.get("verdict", "unknown")),
+                        "evidence": str(watcher.get("evidence", "") or "")[:240],
+                    },
+                    "monitor_events": [
+                        {
+                            "kind": str(item.get("kind", "")),
+                            "detail": str(item.get("detail", "") or "")[:160],
+                        }
+                        for item in (monitor_events or [])
+                        if isinstance(item, dict)
+                    ],
+                    "steps_succeeded": int(metrics_now.get("steps_succeeded", 0) or 0),
+                    "steps": int(metrics_now.get("steps", 0) or 0),
+                }
             decision = self._final_verify_real(
                 robot_obs,
                 calibrations,
@@ -1914,7 +1931,7 @@ class DemoController:
             + (f" ({decision.reason})" if decision.reason else ""),
         )
         if decision.steps:
-            if self.replans >= self.max_replans:
+            if not self._prompt_only() and self.replans >= self.max_replans:
                 self.runner.log(
                     "feedback", state_line + f" · 已达最大重规划次数 {self.max_replans}"
                 )

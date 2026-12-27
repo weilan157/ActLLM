@@ -119,10 +119,10 @@ probe4 round2 4/4 步成功也都有），既污染 reflection 的 `clean_succes
   place 对齐失败（outcome false、Watcher fail）但 VLM 返回 `aligned=True` →
   控制器强制 `verified_success=False`、`failed_reason` 含 `DETERMINISTIC FINAL VERIFY OVERRIDE`、
   verify prompt 含确定性证据；旧场景保持通过。
-- 全量：**414 项；411 passed / 3 个 OpenGL 渲染/清理 flake**
-  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement / test_llm_raise_then_release_decision_is_executed`，单独重跑 85.97s 通过）；
-  覆盖率 **79.65%**（13704 statements）；耗时 546.85s；
-  日志 `artifacts/logs/pytest-llmowned-repair2-final.log`。
+- 全量：**416 项；414 passed / 2 个 OpenGL 渲染/清理 flake**
+  （`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement`，单独重跑 65.19s 通过）；
+  覆盖率 **79.79%**（13763 statements）；耗时 563.79s；
+  日志 `artifacts/logs/pytest-prompt-only-final2.log`。
 - 现在恒常 step 失败但 `sim.task_success=True` 的 scripted 成功测试不否决（sim flag 确认终态）；
   用户场景 `sim.task_success=False` 仍否决。
 

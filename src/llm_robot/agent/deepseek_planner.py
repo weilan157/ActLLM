@@ -92,6 +92,16 @@ class DexSuitePlanner:
     def _client(self, settings: LLMSettings) -> Any:
         return self._stage.client(settings)
 
+    def _prompt_only(self) -> bool:
+        """True (default): semantic checks live in prompts, not hard validators.
+
+        ``LLM_ROBOT_PROMPT_ONLY=0`` restores the legacy strict validation
+        (workspace reject/clip, step-count caps, ...); the default is the
+        prompt-only mode requested by the user.
+        """
+        raw = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
+
     def _ensure_fallback(self) -> "RuleBasedDexSuitePlanner":
         if self.fallback is None:
             self.fallback = RuleBasedDexSuitePlanner()
@@ -352,6 +362,7 @@ class DexSuitePlanner:
                         depth_images=getattr(observation, "depth_images", None),
                         latency_ms=latency_ms,
                         source="deepseek",
+                        strict=not self._prompt_only(),
                     )
                     plan.source = "deepseek"
                     plan.model = str(settings.model)
@@ -469,6 +480,7 @@ class DexSuitePlanner:
                     depth_images=getattr(observation, "depth_images", None),
                     latency_ms=latency_value,
                     source="deepseek",
+                    strict=not self._prompt_only(),
                 )
 
             decision = self._complete_json_with_repair(
@@ -535,6 +547,7 @@ class DexSuitePlanner:
                     latency_ms=latency_value,
                     source="deepseek",
                     model=str(settings.model),
+                    strict=not self._prompt_only(),
                 )
 
             decision = self._complete_json_with_repair(
@@ -612,7 +625,9 @@ class DexSuitePlanner:
                 latency_ms=latency_ms,
                 source="deepseek",
                 model=str(settings.model),
-                max_step_m=MAX_MOTION_PROPOSAL_STEP_M,
+                max_step_m=(
+                    0.0 if self._prompt_only() else MAX_MOTION_PROPOSAL_STEP_M
+                ),
             )
             decision.thinking = bool(settings.thinking)
             return decision
@@ -683,6 +698,7 @@ class DexSuitePlanner:
                     latency_ms=latency_ms,
                     source="deepseek",
                     model=str(attempt_settings.model),
+                    strict=not self._prompt_only(),
                 )
                 # If the model neither confirmed alignment nor said what to do
                 # (empty action / zero corrections / no holding verdict), ask it
@@ -712,6 +728,7 @@ class DexSuitePlanner:
                         latency_ms=latency_ms,
                         source="deepseek",
                         model=str(attempt_settings.model),
+                        strict=not self._prompt_only(),
                     )
                 decision.thinking = bool(attempt_settings.thinking)
                 return decision
