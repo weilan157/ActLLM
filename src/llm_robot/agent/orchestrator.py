@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import copy
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
@@ -191,6 +192,7 @@ class DemoController:
         self.round_history: list[dict[str, Any]] = []
         self.max_lessons = 6
         self._round_active = False
+        self._round_started_mono: Optional[float] = None
         self._reflection_done = True
         self._instruction = ""
         # Multi-turn conversation kept across instructions (cleared on reset).
@@ -278,6 +280,20 @@ class DemoController:
     def _prompt_only(self) -> bool:
         raw = os.environ.get("LLM_ROBOT_PROMPT_ONLY", "1").strip().lower()
         return raw not in {"0", "false", "no", "off"}
+
+    def _align_previous_attempts(self) -> list[dict[str, Any]]:
+        """Alignment decisions belonging to the CURRENT place step only.
+
+        A fresh place step must not inherit the previous place's self-enforced
+        correction-budget history (prompt-only mode has no hard budget; the LLM
+        reads these records to decide whether its current step has converged).
+        """
+        current_step_index = int(getattr(self.runner, "_step_index", 0) or 0)
+        return [
+            dict(item)
+            for item in self.runner.alignment_history
+            if int(item.get("step_index", -1)) == current_step_index
+        ][-8:]
 
     @property
     def real_mode_active(self) -> bool:
@@ -395,6 +411,7 @@ class DemoController:
         self.run = DemoRun(instruction=instruction, plan=plan)
         self.run.events = list(self.runner.events)
         self._round_active = True
+        self._round_started_mono = time.monotonic()
         self._reflection_done = False
         return self.run
 
@@ -672,24 +689,40 @@ class DemoController:
         # held while the LLM judges alignment; a slip here is surfaced to the
         # model as evidence rather than silently ignored.
         self._monitor_scene(obs, expected_holding=True)
-        decision = self.planner.check_alignment_real(
-            self._instruction,
-            observation=robot_obs,
-            calibrations=calibrations,
-            geometry=self.robot_geometry,
-            workspace_min=self.sim.workspace_min,
-            workspace_max=self.sim.workspace_max,
-            step=step,
-            trace=self._real_plan_trace(),
-            history=list(self.conversation),
-            attempt=int(attempt),
-            # The LLM may still choose its own action, but the executor's
-            # release interlock enforces bounded budgets (corrections, raises,
-            # total travel, elapsed time) so it can never correct forever.
-            max_attempts=int(self.max_align_corrections),
-            previous_attempts=[dict(item) for item in self.runner.alignment_history[-8:]],
+        # Only THIS place step's alignment decisions count for its self-enforced
+        # prompt budget.  Passing the global last-8 records made a fresh place
+        # inherit the previous place's "budget spent / oscillated" history and
+        # abort immediately on its first gate call (observed in the round-4 log).
+        previous_attempts = self._align_previous_attempts()
+        started_wall = time.perf_counter()
+        self.runner.log(
+            "align",
+            f"请求对齐 LLM（第 {int(attempt)} 次）… 开始 wall-clock 计时",
         )
+        try:
+            decision = self.planner.check_alignment_real(
+                self._instruction,
+                observation=robot_obs,
+                calibrations=calibrations,
+                geometry=self.robot_geometry,
+                workspace_min=self.sim.workspace_min,
+                workspace_max=self.sim.workspace_max,
+                step=step,
+                trace=self._real_plan_trace(),
+                history=list(self.conversation),
+                attempt=int(attempt),
+                max_attempts=int(self.max_align_corrections),
+                previous_attempts=previous_attempts,
+            )
+        finally:
+            align_latency_s = time.perf_counter() - started_wall
+            self.runner.log(
+                "align",
+                f"对齐 LLM 返回（第 {int(attempt)} 次，wall {align_latency_s:.1f}s；"
+                "仅本 place 步历史参与预算）",
+            )
         payload = decision.to_dict() if hasattr(decision, "to_dict") else dict(decision)
+        payload["llm_latency_s"] = round(align_latency_s, 2)
         self.feedback_history.append(
             {
                 "alignment_gate": {
@@ -2215,6 +2248,31 @@ class DemoController:
 
     def tick(self, control_steps: int = 1) -> bool:
         was_active = bool(self._round_active)
+        # Operational wall-clock watchdog (NOT a semantic check / success
+        # verdict): prevent one round from looping forever on LLM retries or
+        # long alignment calls.  Configurable; 0 disables.
+        if self._round_active and self.real_mode_active and self._round_started_mono is not None:
+            try:
+                round_budget_s = float(
+                    os.environ.get("LLM_ROBOT_ROUND_WALL_BUDGET_S", "300") or 0
+                )
+            except ValueError:
+                round_budget_s = 300.0
+            elapsed_round = time.monotonic() - self._round_started_mono
+            if (
+                round_budget_s > 0
+                and elapsed_round > round_budget_s
+                and not getattr(self.runner, "aborted", False)
+            ):
+                self.runner.log(
+                    "warn",
+                    f"本轮墙钟 {elapsed_round:.0f}s 超过 LLM_ROBOT_ROUND_WALL_BUDGET_S="
+                    f"{round_budget_s:.0f}s：停止本轮（防卡死看门狗，不是成功判定），进入反思/重试",
+                )
+                self._abort(
+                    f"round wall-clock budget exceeded: "
+                    f"{elapsed_round:.0f}s > {round_budget_s:.0f}s"
+                )
         running = self.runner.tick(control_steps=control_steps)
         if self.run is not None:
             self.run.events = list(self.runner.events)

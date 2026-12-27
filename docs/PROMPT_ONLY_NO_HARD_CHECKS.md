@@ -44,6 +44,12 @@ LLM 的规划、纠正步骤、对齐动作和最终裁决。
 - **不裁剪 corrections**：不再 ±0.05 m clip、不把 dz 强制清零；`raise/correct` 目标不再 clip 到
   workspace；LLM 给出什么就按什么走；
 - **不再因连续 gate unavailable 硬中止**（原 `>=2` 次）；由反馈 LLM 根据状态决定。
+- **几何残差只做 prompt 信息**（2026-12-27 补充，见 [ROUND4_STALL_AND_FULL_LOG.md](ROUND4_STALL_AND_FULL_LOG.md)）：
+  prompt-only 仍计算 `object_pixel(s)` 的 XY residual 并写入下一次 `previous_attempts` / 日志，
+  但**不调用 interlock/evaluate_alignment**、不 veto、不替换 LLM corrections；prompt 要求 LLM
+  以测量 residual 为主要方向依据（腕部相机随夹爪移动，方向可能反）。
+- **操作型墙钟看门狗**：`LLM_ROBOT_ROUND_WALL_BUDGET_S`（默认 300s，0 关闭）超时停止本轮进入
+  reflection/retry；这是防卡死的基础设施超时，不是语义校验/成功判定。
 - prompt：`REAL_ALIGN_SUFFIX` / `build_real_align_messages` 改写为 prompt-only 自检：
   “controller 不再 interlock / geometry / budget；你是唯一检查者”，并要求自己验证 XY、
   holding=false→abort、自限 ±0.05 m/约 4 次 correction/2 次 raise/0.20 m/90 s，无进展就自行
@@ -82,6 +88,7 @@ prompt-only 下：
 - 底层执行器机械约束：IK 求解、关节限位 clip（`_check_joint_command`，超限时截断到硬件限位并
   warn）、速度/加速度限幅、控制周期、超时/看门狗（防止卡死）；
 - 任务级 `LLM_ROBOT_MAX_RETRIES` 重试次数（用户设置）与 HTTP 402 停止；
+- `LLM_ROBOT_ROUND_WALL_BUDGET_S` 墙钟看门狗（防单轮无限循环；可设 0 关闭）；
 - 夹爪目标值本身是 0..1 的执行器范围（`np.clip` 到执行器范围，物理语义，不是策略判定）。
 
 > 这些是“动作能不能被机械执行”的物理边界，不是“LLM 决策对不对”的校验。若连关节/速度/IK 硬件
@@ -109,8 +116,8 @@ prompt-only 下：
     - prompt-only 下 `holding=false`/低 confidence/`aligned=true+release` → 直接 release，无 interlock；
     - prompt-only 下大 correction (0.12,-0.08,0.01) 不被 clip/dz 清零、`max_align_corrections=0`
       也不拦截预算，直接执行；
-  - 原有 414 项 legacy 测试保持通过 + 2 项 prompt-only 专项测试（验证旧严格层未被破坏，作为可回退路径）。
-- 全量：见 `tests/README.md` / `artifacts/logs/pytest-prompt-only-final2.log`。
+  - 原有 414 项 legacy 测试保持通过 + 3 项 prompt-only 专项测试（验证旧严格层未被破坏，作为可回退路径）。
+- 全量：见 `tests/README.md` / `artifacts/logs/pytest-round4-stall-final.log`。
 
 ## 5. 风险与边界
 

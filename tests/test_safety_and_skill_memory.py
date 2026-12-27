@@ -386,6 +386,8 @@ class TestAlignmentGateBehavior:
                 "corrections": {"dx": 0.12, "dy": -0.08, "dz": 0.01},
                 "confidence": 0.4,
                 "evidence": "LLM asks for large + slight vertical correction",
+                "object_pixel": [221.05, 120.0],
+                "object_camera": "wrist",
             }
 
         _, runner = self._runner(
@@ -399,9 +401,31 @@ class TestAlignmentGateBehavior:
         record = runner.alignment_history[-1]
         assert record["action"] == "correct"
         assert record["interlock"] is None
+        # Geometry is measured as prompt information only; it does not veto or
+        # replace the LLM's (unclamped) correction.
+        assert record["geometry"]["computed"] is True
+        assert record["geometry"]["correction_xy"] is not None
         assert record["corrections"] == pytest.approx([0.12, -0.08, 0.01])
         assert runner._align_corrections == 1
         assert runner.step_outcomes == []
+
+    def test_align_previous_attempts_are_scoped_to_current_place_step(self) -> None:
+        """A fresh place must not see the previous place's 'budget spent' history."""
+        from types import SimpleNamespace
+
+        from llm_robot.agent.orchestrator import DemoController
+
+        history = [
+            {"step_index": 3, "action": "abort", "reason": "old place budget spent"},
+            {"step_index": 7, "action": "correct", "reason": "fresh place #1"},
+            {"step_index": 7, "action": "correct", "reason": "fresh place #2"},
+        ]
+        fake = SimpleNamespace(
+            runner=SimpleNamespace(_step_index=7, alignment_history=history)
+        )
+        attempts = DemoController._align_previous_attempts(fake)
+        assert [item["step_index"] for item in attempts] == [7, 7]
+        assert all("old place" not in item["reason"] for item in attempts)
 
     def test_low_confidence_release_is_vetoed(self) -> None:
         def align_check(step, obs, attempt):

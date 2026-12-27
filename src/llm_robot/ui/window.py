@@ -266,6 +266,13 @@ class DemoWindow(QtWidgets.QMainWindow):
         self.status_label.setStyleSheet("font-size:12px; color:#0f766e;")
         self.status_label.setWordWrap(True)
         side.addWidget(self.status_label)
+        self.clock_label = QtWidgets.QLabel("")
+        self.clock_label.setStyleSheet("font-size:11px; color:#64748b;")
+        self.clock_label.setToolTip(
+            "墙钟在每个界面刷新周期更新；仿真 t 只在后台 worker 返回时更新，"
+            "长对齐/LLM 等待期间会暂时不动。"
+        )
+        side.addWidget(self.clock_label)
 
         self.plan_view = QtWidgets.QPlainTextEdit()
         self.plan_view.setReadOnly(True)
@@ -429,12 +436,14 @@ class DemoWindow(QtWidgets.QMainWindow):
             self.log_view.setPlainText(snap.log_text)
             scrollbar = self.log_view.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
+        if getattr(snap, "log_path", ""):
+            self.log_view.setToolTip(f"完整日志文件：{snap.log_path}")
 
         if snap.tcp is not None:
             self.view_label.setText(
                 f"环境画面 · {snap.env_name} · TCP=({snap.tcp[0]:.3f}, {snap.tcp[1]:.3f}, {snap.tcp[2]:.3f}) "
                 f"· gripper={snap.gripper_value if snap.gripper_value is not None else 0.0:.2f} "
-                f"· t={snap.sim_time:.2f}s"
+                f"· t={snap.sim_time:.2f}s(仿真) · 任务={snap.turn_wall_s:.0f}s / 会话={snap.wall_elapsed_s:.0f}s(墙钟)"
             )
         elif snap.env_name:
             self.view_label.setText(f"环境画面 · {snap.env_name}")
@@ -516,6 +525,12 @@ class DemoWindow(QtWidgets.QMainWindow):
     # ---- UI loop --------------------------------------------------------
     def _on_tick(self) -> None:
         """Lightweight 30 Hz snapshot poll; all heavy work is on the worker."""
+        # Live wall clock: proves the UI is alive even while a synchronous LLM
+        # call blocks the worker (sim t stays frozen; wall time keeps moving).
+        self.clock_label.setText(
+            "墙钟 " + QtCore.QTime.currentTime().toString("HH:mm:ss")
+            + " · 仿真 t 在 worker 返回后更新"
+        )
         snap = self.session.snapshot()
         if snap.revision != self._last_revision:
             self._snapshot = snap

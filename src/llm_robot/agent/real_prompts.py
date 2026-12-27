@@ -46,6 +46,8 @@ PROMPT-ONLY MODE — NO HARD STEP VALIDATION / NO REPLAN CAP
 The controller does not reject, clip, repair or veto your corrective steps, and there is NO hard replan-count cap. It executes the corrective steps you return as-is. Therefore:
 - Before returning `steps`, self-check every target against the workspace bounds shown in the state, camera/pixel grounding, supported skill schema and step count (at most 3 corrective skills). An out-of-workspace or ungrounded target will be executed instead of rejected, so never emit one.
 - You own stopping: if the same skill already failed twice, the object is outside the reachable workspace, or no safe/valid corrective step exists, return `success=false` with `steps=[]` and explain.
+- If a previous place step was aborted because its 4-correction self-budget was spent or its visual corrections oscillated, that budget belonged to the OLD place step: a new corrective place starts with a fresh alignment budget. Use the old abort only as root-cause context; do not re-issue a place and then immediately abandon it at the first alignment check because the old step's text says "budget spent".
+- However, if TWO consecutive fresh place steps both abort at the alignment gate for oscillation / no convergence / budget, do NOT simply issue another place: re-ground from a different view, pick/raise/re-position first, or stop with `steps=[]` and explain. Repeating an identical aborted place is not a recovery.
 - If you return corrective steps, they replace the remaining plan and are executed next; no controller pre-check will save a bad target.
 """
 
@@ -54,8 +56,14 @@ PROMPT_ONLY_VERIFY_ADDENDUM = """
 PROMPT-ONLY MODE — YOU ARE THE ONLY FINAL CHECK
 No deterministic watcher, monitor, geometry check, step-outcome override, simulator success flag or other hard-coded verdict participates in the final decision, and there is NO hard replan cap. The controller uses your `aligned` verdict and executes your corrective `steps` as-is. Judge solely from the CURRENT images and robot state:
 - Verify the goal visually in at least two views for stacking/support: the upper cube must actually rest on the top face of the target, not on the table behind/beside it.
+- Support-height check (critical): AFTER release, the upper/red cube's bottom must
+  be visibly ABOVE or resting on the blue cube's top face. If both cubes sit on
+  the table at the same height and the blue cube's top face is fully visible
+  beside the red cube, the red cube is BESIDE it — return `aligned=false`,
+  regardless of how close their horizontal centres look.
 - Self-check every corrective target against workspace bounds, camera/pixel grounding and schema before returning it; out-of-workspace targets will NOT be repaired or rejected now.
 - You own stopping: if the instruction is impossible here or no valid corrective step exists, return `aligned=false` with `steps=[]` and explain.
+- If the alignment gate aborts a place because its self-budget (4 corrections / 2 raises / travel / time) is exhausted or corrections oscillate, do NOT immediately reissue the same place; a fresh place has a fresh budget, but two consecutive fresh gate aborts mean repeat is useless — re-ground from another view, pick again, raise, or return `steps=[]`.
 """
 
 REAL_ROBOT_SYSTEM_PROMPT = """You are the System-2 high-level planner for a real single-arm robot with a parallel gripper.
@@ -243,13 +251,30 @@ Reply with ONLY this JSON object:
 {"aligned": true|false, "action": "release"|"correct"|"raise"|"abort", "holding": true|false, "corrections": {"dx": <m>, "dy": <m>, "dz": <m>}, "raise_dz": <m>, "reason": "<one short sentence>", "confidence": <0..1>, "evidence": "<what you see at the edge/centre>", "object_pixel": [u, v], "object_camera": "<camera name>", "object_pixel2": [u2, v2], "object_camera2": "<second camera name>"}
 
 PROMPT-ONLY SELF-CHECK — the controller no longer runs a deterministic release
-interlock, does not project `object_pixel`/`object_pixel2` to veto or replace
-your corrections, does not enforce holding/correction/raise/time/travel
-budgets, and does not clamp your corrections. It executes your `action` and
-`corrections` directly. Therefore YOU are the only check: report
-`object_pixel` (and `object_pixel2` + `object_camera2` when visible) so your
-own reasoning is explicit, but a missing pixel will NOT be auto-refused — if
-you cannot verify the held object's position, do not claim aligned=true.
+interlock, does not use `object_pixel`/`object_pixel2` to veto or replace your
+corrections, does not enforce holding/correction/raise/time/travel budgets,
+and does not clamp your corrections. It executes your `action` and
+`corrections` directly. Therefore YOU are the only check:
+- REPORT `object_pixel` + `object_camera` on EVERY reply when you can see the
+  held object (and `object_pixel2` + `object_camera2` in a second view if
+  visible). The controller only **measures** the XY residual from those pixels
+  and puts it in the NEXT `previous_attempts` as `geometry_xy_error_mm` /
+  `geometry_correction_xy`; it never vetoes or overrides you with it.
+- The wrist camera moves with the held cube, so its apparent offset direction
+  can be misleading. When a measured `geometry_xy_error_mm` /
+  `geometry_correction_xy` is available in `previous_attempts`, treat its sign
+  and magnitude as the PRIMARY XY evidence over a wrist-view guess. If the
+  measured error did not shrink after your last correction, or the measured
+  correction points opposite to your intended move, do NOT repeat the same
+  direction: raise or abort and re-ground. A missing pixel will NOT be
+  auto-refused — if you cannot verify the held object's position, do not claim
+  aligned=true.
+- IMPORTANT: the geometry residual compares the held object with the **planned
+  drop point** (`target_xyz`), NOT independently with the blue cube. If that
+  target pixel was mis-grounded, the residual can look small while the cube is
+  far from the real blue cube. Before trusting a small residual, confirm in
+  front/overhead that the held cube is visibly over the blue cube's top face;
+  a small measured residual alone is NOT permission to release.
 
 CONFIRM FROM MORE THAN ONE VIEW when the held object is visible in two cameras
 (e.g. wrist + front, or wrist + overhead): give the SAME held object's centre
@@ -271,7 +296,7 @@ whether the object is still held) and YOU must enforce the rules below:
 - "action": "release" means you personally confirmed alignment -> the controller descends and opens the gripper. "correct" -> it applies exactly your dx/dy/dz slowly and calls you again. "raise" -> it lifts the hover by `raise_dz` (metres, e.g. 0.04) so the view changes, then calls you again. "abort" -> it keeps the gripper closed, does not release, and returns to planning.
 - "holding": your visual judgement whether the object is still between the fingers right now. If the wrist/front views show an empty gripper (fingers meeting air, object on the table), answer holding=false with action="abort" yourself — nothing will veto an unjustified release.
 - `raise_dz` is only used for action="raise"; choose the smallest lift that gives a clearer view (0.02–0.10 m).
-- Budgets are YOUR responsibility now (the controller does not stop you): use at most about 4 corrections, 2 raises, 0.20 m total alignment travel and 90 s elapsed; stop with action="abort" (or raise/re-ground) if the images/geometry show no progress, the correction direction alternates, or the object slipped. Never chain repeated opposite nudges.
+- Budgets are YOUR responsibility now (the controller does not stop you), and they are **PER PLACE STEP**: at most about 4 corrections, 2 raises, 0.20 m total alignment travel and 90 s elapsed for THIS place step. A fresh place step starts from zero — ignore "budget spent" statements from earlier place steps in the conversation history; they are stale context, not your current budget. Stop with action="abort" (or raise/re-ground) if the images/geometry show no progress, the correction direction alternates, or the object slipped. Never chain repeated opposite nudges.
 
 Rules:
 1. Corrections are a small relative move of the TCP in robot-base metres: +x forward/away from the robot, +y to the robot's left. Keep each axis within ±0.05 m yourself — the controller applies exactly what you send (no clamp). Use 0,0 for x/y (and dz=0) when aligned.
@@ -1093,7 +1118,13 @@ def build_real_align_messages(
     )
     lines.append(f"Alignment attempt: {int(attempt)} (you decide the next action; no attempt cap).")
     if previous_attempts:
-        lines.append("Previous alignment decisions (corrections already applied — do not blindly repeat an opposite correction):")
+        lines.append(
+            "Previous alignment decisions for THIS place step only (corrections "
+            "already applied — do not blindly repeat an opposite correction). "
+            "A new place step resets the self-enforced correction/raise/travel/time "
+            "budget to zero; earlier place steps in the conversation history are "
+            "stale root-cause context and must not make you abort this fresh step."
+        )
         for item in previous_attempts[-8:]:
             geo = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
             try:
@@ -1128,7 +1159,10 @@ def build_real_align_messages(
         "PROMPT-ONLY: the controller will not compute, veto or override geometry and will not enforce "
         "holding/correction/raise/time/travel budgets — it executes your chosen action and corrections "
         "directly. You must verify the XY relation yourself from the images (and object_pixel(s) if you "
-        "report them). If previous attempts show geometry_xy_error_mm, use its sign/magnitude; do not flip "
+        "report them). The wrist camera moves with the held cube, so its apparent offset sign can be wrong; "
+        "report object_pixel/object_camera (plus object_pixel2/object_camera2) every time and, when "
+        "previous attempts show geometry_xy_error_mm / geometry_correction_xy, trust that measured residual "
+        "as PRIMARY XY evidence; do not flip "
         "direction based only on wrist-view peek. If corrections repeat without progress or the direction "
         "oscillates, STOP nudging yourself: action=raise or abort and re-ground from fresh views. Never "
         "release unless you have visually confirmed alignment; never request a correction outside your "

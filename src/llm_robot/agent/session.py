@@ -21,6 +21,7 @@ import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..config import Settings
@@ -34,7 +35,17 @@ from .retry_runner import (
 DEFAULT_TICK_INTERVAL_S = 0.033
 DEFAULT_CAMERA_INTERVAL_S = 0.4
 DEFAULT_LOAD_STATUS = "正在准备 DexSuite…"
-MAX_LOG_LINES = 1200
+# Full logs are retained (no rolling truncation); they are also mirrored to a
+# per-session file.  Kept as a module name for backwards compatibility.
+MAX_LOG_LINES = 0
+
+
+def _wall_stamp(wall: Optional[float] = None) -> str:
+    """Human-readable local wall-clock timestamp with milliseconds."""
+    value = time.time() if wall is None else float(wall)
+    return time.strftime("%m-%d %H:%M:%S", time.localtime(value)) + (
+        f".{int((value % 1.0) * 1000):03d}"
+    )
 
 
 @dataclass(frozen=True)
@@ -54,12 +65,15 @@ class SessionSnapshot:
     arm_dof: int = 0
     plan_text: str = ""
     log_text: str = ""
+    log_path: str = ""
     plan_source: str = ""
     plan_model: str = ""
     plan_thinking: bool = False
     tcp: tuple[float, float, float] | None = None
     gripper_value: float | None = None
     sim_time: float = 0.0
+    wall_elapsed_s: float = 0.0
+    turn_wall_s: float = 0.0
     task_success: bool = False
     metrics: dict[str, Any] = field(default_factory=dict)
     images: dict[str, Any] = field(default_factory=dict)
@@ -208,6 +222,10 @@ class AgentSession:
         )
         self._revision = 0
         self._image_revision = 0
+        self._session_started_mono = time.monotonic()
+        self._turn_started_mono: Optional[float] = None
+        self._log_path = self._resolve_log_path()
+        self._log_file: Any = None
 
         # Worker-thread-owned state (never read directly from UI code).
         self._controller: Any = None
@@ -215,6 +233,8 @@ class AgentSession:
         self._llm_settings: Any = None
         self._log_lines: list[str] = []
         self._seen_events = 0
+        if self._log_path:
+            self._append_plain(f"───── 完整日志文件：{self._log_path} ─────")
         self._plan_text = ""
         self._plan_source = ""
         self._plan_model = ""
@@ -406,13 +426,23 @@ class AgentSession:
             "paused": self._paused,
             "busy": state in {"loading", "planning", "running", "paused"},
             "plan_text": self._plan_text,
-            "log_text": "\n".join(self._log_lines[-MAX_LOG_LINES:]),
+            # Complete, untruncated log (wall-clock timestamps included).
+            "log_text": "\n".join(self._log_lines),
+            "log_path": str(self._log_path) if self._log_path is not None else "",
             "plan_source": self._plan_source,
             "plan_model": self._plan_model,
             "plan_thinking": self._plan_thinking,
             "metrics": dict(self._plan_metrics),
             "retry_attempts": int(self._retry_attempts),
             "retry_max": int(self._retry_max),
+            "wall_elapsed_s": round(
+                max(0.0, time.monotonic() - self._session_started_mono), 1
+            ),
+            "turn_wall_s": (
+                round(max(0.0, time.monotonic() - self._turn_started_mono), 1)
+                if self._turn_started_mono is not None
+                else 0.0
+            ),
         }
         if state not in {"error", "failed"}:
             values["error"] = ""
@@ -468,8 +498,59 @@ class AgentSession:
             # last good frames and surface the traceback in the run log.
             self._append_log("warn", "相机渲染失败: " + traceback.format_exc(limit=2).strip().splitlines()[-1])
 
+    def _resolve_log_path(self) -> Optional[Path]:
+        """Where to mirror the complete session log (never truncated)."""
+        raw = os.environ.get("LLM_ROBOT_SESSION_LOG")
+        if raw is not None:
+            value = raw.strip()
+            if value.lower() in {"", "0", "off", "none", "false", "disabled"}:
+                return None
+            candidate = Path(value).expanduser()
+        else:
+            candidate = Path("artifacts/logs") / (
+                f"ui_session_{time.strftime('%Y%m%d-%H%M%S')}.log"
+            )
+        try:
+            if candidate.exists() and candidate.is_dir():
+                candidate = candidate / (
+                    f"ui_session_{time.strftime('%Y%m%d-%H%M%S')}.log"
+                )
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return candidate
+
+    def _ensure_log_file(self) -> Any:
+        if self._log_file is None and self._log_path is not None:
+            try:
+                self._log_file = open(self._log_path, "a", encoding="utf-8")
+                self._log_file.write(
+                    f"===== llm_robot UI session log · started {_wall_stamp()} "
+                    f"· pid={os.getpid()} =====\n"
+                )
+                self._log_file.flush()
+            except OSError:
+                self._log_file = None
+        return self._log_file
+
+    def _write_log(self, line: str) -> None:
+        handle = self._ensure_log_file()
+        if handle is None:
+            return
+        try:
+            handle.write(line + "\n")
+            handle.flush()
+        except OSError:
+            pass
+
+    def _append_plain(self, line: str) -> None:
+        elapsed = max(0.0, time.monotonic() - self._session_started_mono)
+        stamped = f"[{_wall_stamp()} +{elapsed:7.1f}s] {line}"
+        self._log_lines.append(stamped)
+        self._write_log(stamped)
+
     def _append_log(self, kind: str, message: str) -> None:
-        self._log_lines.append(f"[{kind}] {message}")
+        self._append_plain(f"[{kind}] {message}")
 
     def _append_events(self) -> None:
         controller = self._controller
@@ -480,10 +561,28 @@ class AgentSession:
             # New turn/reset replaced the event list.
             self._seen_events = 0
         for event in events[self._seen_events:]:
-            self._log_lines.append(
-                f"t={float(event.get('t', 0.0)):5.2f}s  [{event.get('kind', '')}] {event.get('message', '')}"
+            wall = event.get("wall")
+            try:
+                wall_value = float(wall) if wall is not None else None
+            except (TypeError, ValueError):
+                wall_value = None
+            elapsed = max(0.0, time.monotonic() - self._session_started_mono)
+            self._append_plain(
+                f"[{_wall_stamp(wall_value)} +{elapsed:7.1f}s] "
+                f"t={float(event.get('t', 0.0)):6.2f}s  "
+                f"[{event.get('kind', '')}] {event.get('message', '')}"
             )
         self._seen_events = max(self._seen_events, len(events))
+
+    def _close_log_file(self) -> None:
+        handle = self._log_file
+        self._log_file = None
+        if handle is not None:
+            try:
+                handle.flush()
+                handle.close()
+            except OSError:
+                pass
 
     def _catalog(self) -> dict[str, Any]:
         """Refresh DexSuite catalogs; heavy import happens on this worker thread."""
@@ -535,7 +634,10 @@ class AgentSession:
         self._plan_thinking = False
         self._plan_metrics = {}
         self._turn_header = ""
-        self._log_lines = []
+        self._turn_started_mono = None
+        # Keep the complete log across env loads/switches (no truncation).
+        if self._log_lines:
+            self._append_log("env", "加载/切换环境（完整历史日志保留，继续追加）")
         self._seen_events = 0
         self._last_obs = None
 
@@ -699,7 +801,8 @@ class AgentSession:
             manipulator=req.manipulator,
             gripper=req.gripper,
             plan_text="",
-            log_text="",
+            log_text="\n".join(self._log_lines),
+            log_path=str(self._log_path) if self._log_path is not None else "",
             plan_source="",
             plan_model="",
             plan_thinking=False,
@@ -789,6 +892,20 @@ class AgentSession:
         self._paused = False
         self._run = None
         self._seen_events = 0
+        # Wall-clock task timer (starts before planning; survives retries).
+        self._turn_started_mono = time.monotonic()
+        # Append the turn header BEFORE the synchronous planning call so the
+        # wall-clock gap from request -> plan includes the LLM planning wait.
+        self._turn_header = (
+            f"───── 第 {int(getattr(controller, 'turn_count', 0) or 0) + 1} 轮 · "
+            f"指令：{req.instruction} ─────"
+        )
+        self._append_plain(self._turn_header)
+        if self._retry_max:
+            self._append_log(
+                "retry",
+                f"任务级重试上限 {self._retry_max} 次：失败后反思、保留记忆并同 seed 重置环境再试",
+            )
         planner_tag = "DeepSeek" if bool(getattr(controller, "use_deepseek", False)) else "规则"
         self._publish_current(
             state="planning",
@@ -811,14 +928,6 @@ class AgentSession:
             )
             return
         self._run = run
-        # New turn header is shown even if the plan has zero executable steps.
-        self._turn_header = f"───── 第 {int(getattr(controller, 'turn_count', 0))} 轮 · 指令：{req.instruction} ─────"
-        self._log_lines.append(self._turn_header)
-        if self._retry_max:
-            self._append_log(
-                "retry",
-                f"任务级重试上限 {self._retry_max} 次：失败后反思、保留记忆并同 seed 重置环境再试",
-            )
         self._append_events()
         (
             self._plan_text,
@@ -865,7 +974,12 @@ class AgentSession:
             self._plan_thinking = False
             self._plan_metrics = {}
             self._turn_header = ""
-            self._log_lines = []
+            self._turn_started_mono = None
+            # User requirement: env reset must NOT truncate the log history.
+            self._append_log(
+                "env",
+                "环境已重置（完整历史日志保留，不截断；后续轮次继续追加）",
+            )
             self._seen_events = 0
             self._paused = False
             self._capture_images()
@@ -1067,6 +1181,8 @@ class AgentSession:
             return False
         attempt = int(self._retry_attempts) + 1
         limit = int(self._retry_max)
+        if self._turn_started_mono is None:
+            self._turn_started_mono = time.monotonic()
         kept = len(getattr(controller, "skill_refinements", []) or [])
         self._append_log(
             "retry",
@@ -1096,7 +1212,7 @@ class AgentSession:
         self._turn_header = (
             f"───── 第 {turn} 轮 · 重试 {attempt}/{limit} · 指令：{self._retry_instruction} ─────"
         )
-        self._log_lines.append(self._turn_header)
+        self._append_plain(self._turn_header)
         self._append_events()
         (
             self._plan_text,
@@ -1162,6 +1278,11 @@ class AgentSession:
                 busy=False,
             )
         finally:
+            try:
+                self._append_plain("───── 会话结束（完整日志已保存） ─────")
+            except Exception:
+                pass
+            self._close_log_file()
             controllers = [self._controller, *self._controller_cache.values()]
             for controller in controllers:
                 self._close_controller(controller)

@@ -177,7 +177,9 @@ def fake_controller(monkeypatch):
     return FakeController
 
 
-def test_session_loads_runs_resets_and_reuses_scene(fake_controller, tmp_path) -> None:
+def test_session_loads_runs_resets_and_reuses_scene(fake_controller, tmp_path, monkeypatch) -> None:
+    log_file = tmp_path / "session_full.log"
+    monkeypatch.setenv("LLM_ROBOT_SESSION_LOG", str(log_file))
     session = AgentSession(
         env_name="reach",
         manipulator="franka",
@@ -231,19 +233,27 @@ def test_session_loads_runs_resets_and_reuses_scene(fake_controller, tmp_path) -
         assert final.metrics["steps_succeeded"] == 1
         assert final.images
 
-        # Reset clears plan/log but keeps the same controller and returns ready.
+        # Reset clears the plan but MUST retain the complete log history (and
+        # append a reset marker); the same controller returns to ready.
         revision = session.snapshot().revision
         session.reset()
         reset = session.wait_for(
             lambda s: s.state == "ready" and s.revision > revision and s.plan_text == "",
             timeout=15,
         )
-        assert reset.log_text == ""
+        assert "fake done" in reset.log_text
+        assert "环境已重置" in reset.log_text and "不截断" in reset.log_text
+        assert "完整日志文件" in reset.log_text
+        assert log_file.exists()
+        persisted = log_file.read_text(encoding="utf-8")
+        assert "fake done" in persisted
+        assert "环境已重置" in persisted
         assert reset.env_name == "reach"
         assert reset.state == "ready"
 
         # Cached scenes are all released on close.
         session.close(timeout=5)
+        assert "会话结束" in log_file.read_text(encoding="utf-8")
         assert session.snapshot().state == "closed"
         assert first.closed
         assert fake_controller.created[1].closed

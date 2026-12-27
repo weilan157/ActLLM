@@ -8,6 +8,7 @@ chunk through the DexSuite joint-position controller.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -715,7 +716,12 @@ class ActionChunkRunner:
 
     # ---- events and lifecycle -----------------------------------------
     def _log(self, kind: str, message: str) -> None:
-        event = {"t": round(self.sim_time, 3), "kind": kind, "message": message}
+        event = {
+            "t": round(self.sim_time, 3),
+            "wall": round(time.time(), 3),
+            "kind": kind,
+            "message": message,
+        }
         if self.record_events:
             self.events.append(event)
         if self.on_event is not None:
@@ -1325,7 +1331,15 @@ class ActionChunkRunner:
         if self.prompt_only:
             # Prompt-only: the LLM's explicit action is final.  No release
             # interlock, no geometry override, no holding veto and no hard
-            # correction/raise/time/travel budget.
+            # correction/raise/time/travel budget.  Geometry is still measured
+            # ONLY as information for the next prompt (it never vetoes or
+            # rewrites the decision).
+            try:
+                geometry = self._alignment_geometry(step, obs, raw, get)
+            except Exception as exc:
+                geometry = GeometryAlignmentCheck(
+                    computed=False, reason=f"geometry measurement error: {exc}"
+                )
             outcome = AlignmentOutcome(
                 action=proposed_action,
                 corrections=tuple(float(v) for v in corr),
@@ -1398,6 +1412,26 @@ class ActionChunkRunner:
         if gate_unavailable:
             record["gate_unavailable"] = True
         self.alignment_history.append(record)
+
+        if self.prompt_only:
+            if geometry.computed:
+                try:
+                    geo_mm = float(geometry.xy_error_m or 0.0) * 1000.0
+                except (TypeError, ValueError):
+                    geo_mm = 0.0
+                self._log(
+                    "align",
+                    f"几何测量（仅信息，不 veto/不替代 LLM 修正）: "
+                    f"xy_error={geo_mm:.1f}mm geometry_correction_xy="
+                    f"{getattr(geometry, 'correction_xy', None)}",
+                )
+            else:
+                self._log(
+                    "align",
+                    "几何测量（仅信息）: 未计算（"
+                    + str(getattr(geometry, "reason", "") or "缺 object_pixel/不可投影")
+                    + "）",
+                )
 
         for kind, message in outcome.log_lines:
             self._log(kind, message)
