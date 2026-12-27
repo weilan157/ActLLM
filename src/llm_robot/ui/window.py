@@ -194,18 +194,24 @@ class DemoWindow(QtWidgets.QMainWindow):
         )
         self.plan_thinking_check.setChecked(_env_flag("LLM_ROBOT_THINKING", False))
         thinking_row.addWidget(self.plan_thinking_check)
-        self.process_thinking_check = QtWidgets.QCheckBox("过程监督/对齐")
+        self.process_thinking_check = QtWidgets.QCheckBox("过程监督")
         self.process_thinking_check.setToolTip(
-            "逐技能状态反馈/重规划、motion proposal 与对齐门使用思考模式"
-            "（LLM_ROBOT_FEEDBACK_THINKING / LLM_ROBOT_ALIGN_THINKING）"
+            "逐技能状态反馈/重规划、motion proposal 使用思考模式"
+            "（LLM_ROBOT_FEEDBACK_THINKING）"
         )
         self.process_thinking_check.setChecked(
-            _env_flag(
-                "LLM_ROBOT_FEEDBACK_THINKING",
-                _env_flag("LLM_ROBOT_ALIGN_THINKING", False),
-            )
+            _env_flag("LLM_ROBOT_FEEDBACK_THINKING", False)
         )
         thinking_row.addWidget(self.process_thinking_check)
+        self.align_thinking_check = QtWidgets.QCheckBox("对齐门")
+        self.align_thinking_check.setToolTip(
+            "预放置悬停对齐门使用思考模式（LLM_ROBOT_ALIGN_THINKING）；"
+            "思考失败时会自动用非思考重试一次"
+        )
+        self.align_thinking_check.setChecked(
+            _env_flag("LLM_ROBOT_ALIGN_THINKING", False)
+        )
+        thinking_row.addWidget(self.align_thinking_check)
         self.verify_thinking_check = QtWidgets.QCheckBox("最终校验")
         self.verify_thinking_check.setToolTip(
             "最终成功校验使用思考模式（LLM_ROBOT_VERIFY_THINKING）"
@@ -219,6 +225,7 @@ class DemoWindow(QtWidgets.QMainWindow):
         for check in (
             self.plan_thinking_check,
             self.process_thinking_check,
+            self.align_thinking_check,
             self.verify_thinking_check,
         ):
             check.toggled.connect(self._on_thinking_changed)
@@ -303,11 +310,10 @@ class DemoWindow(QtWidgets.QMainWindow):
 
     def _apply_thinking_options(self) -> None:
         """Apply UI thinking checkboxes to the env vars read at each LLM call."""
-        process_on = bool(self.process_thinking_check.isChecked())
         flags = {
             "LLM_ROBOT_THINKING": bool(self.plan_thinking_check.isChecked()),
-            "LLM_ROBOT_FEEDBACK_THINKING": process_on,
-            "LLM_ROBOT_ALIGN_THINKING": process_on,
+            "LLM_ROBOT_FEEDBACK_THINKING": bool(self.process_thinking_check.isChecked()),
+            "LLM_ROBOT_ALIGN_THINKING": bool(self.align_thinking_check.isChecked()),
             "LLM_ROBOT_VERIFY_THINKING": bool(self.verify_thinking_check.isChecked()),
         }
         for name, enabled in flags.items():
@@ -382,6 +388,7 @@ class DemoWindow(QtWidgets.QMainWindow):
         for check in (
             self.plan_thinking_check,
             self.process_thinking_check,
+            self.align_thinking_check,
             self.verify_thinking_check,
         ):
             check.setEnabled(editable)

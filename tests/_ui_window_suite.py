@@ -202,7 +202,7 @@ def test_window_switch_and_reset_commands(window) -> None:
 
 
 def test_window_thinking_mode_checkboxes_set_env(window, monkeypatch) -> None:
-    """The three UI checkboxes control thinking per LLM call (no restart)."""
+    """The four UI checkboxes control thinking per LLM call (no restart)."""
     for name in (
         "LLM_ROBOT_THINKING",
         "LLM_ROBOT_FEEDBACK_THINKING",
@@ -212,16 +212,20 @@ def test_window_thinking_mode_checkboxes_set_env(window, monkeypatch) -> None:
         monkeypatch.setenv(name, "0")
     window.plan_thinking_check.setChecked(False)
     window.process_thinking_check.setChecked(False)
+    window.align_thinking_check.setChecked(False)
     window.verify_thinking_check.setChecked(False)
 
     window.process_thinking_check.setChecked(True)
     assert os.environ["LLM_ROBOT_FEEDBACK_THINKING"] == "1"
-    assert os.environ["LLM_ROBOT_ALIGN_THINKING"] == "1"
+    assert os.environ["LLM_ROBOT_ALIGN_THINKING"] == "0"
     assert os.environ["LLM_ROBOT_THINKING"] == "0"
     assert os.environ["LLM_ROBOT_VERIFY_THINKING"] == "0"
 
     window.process_thinking_check.setChecked(False)
     assert os.environ["LLM_ROBOT_FEEDBACK_THINKING"] == "0"
+    window.align_thinking_check.setChecked(True)
+    assert os.environ["LLM_ROBOT_ALIGN_THINKING"] == "1"
+    window.align_thinking_check.setChecked(False)
     assert os.environ["LLM_ROBOT_ALIGN_THINKING"] == "0"
 
     window.plan_thinking_check.setChecked(True)

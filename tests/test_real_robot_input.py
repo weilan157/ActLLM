@@ -1030,13 +1030,25 @@ class TestRealPlannerMethods:
         assert feedback.thinking is True
         assert feedback.max_tokens >= 4096
         assert feedback.timeout_s >= 60.0
+        # Thinking plan/reflection and alignment gate also get >=60s (previous
+        # 30s timers caused transport timeouts in thinking mode).
+        monkeypatch.setenv("LLM_ROBOT_THINKING", "1")
+        monkeypatch.delenv("LLM_ROBOT_THINKING_TIMEOUT_S", raising=False)
+        assert planner._robot_llm_settings().timeout_s >= 60.0
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_THINKING", "1")
+        monkeypatch.delenv("LLM_ROBOT_ALIGN_TIMEOUT_S", raising=False)
+        assert planner._robot_align_llm_settings().timeout_s >= 60.0
 
     def test_alignment_gate_has_a_bounded_timeout(self, monkeypatch) -> None:
         """The gate runs synchronously inside the control loop: a hung
-        endpoint must not freeze the UI for the generic 30s x 3 budget."""
+        endpoint must not freeze the UI for the generic 30s x 3 budget.
+        Non-thinking keeps the old tight cap (20s default); thinking mode gets
+        a >=60s timeout so a reasoning reply is not cut off (the UI process
+        thinking toggle enables it)."""
         planner = DexSuitePlanner(
             llm_settings=_settings(thinking=True, timeout_s=30.0), use_deepseek=True
         )
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_THINKING", "0")
         monkeypatch.delenv("LLM_ROBOT_ALIGN_TIMEOUT_S", raising=False)
         monkeypatch.delenv("LLM_ROBOT_ALIGN_MAX_RETRIES", raising=False)
         align = planner._robot_align_llm_settings()
@@ -1047,6 +1059,62 @@ class TestRealPlannerMethods:
         tuned = planner._robot_align_llm_settings()
         assert tuned.timeout_s == pytest.approx(8.0)
         assert tuned.max_retries == 1
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_THINKING", "1")
+        monkeypatch.delenv("LLM_ROBOT_ALIGN_TIMEOUT_S", raising=False)
+        thinking_align = planner._robot_align_llm_settings()
+        assert thinking_align.timeout_s >= 60.0
+        # If thinking alignment returns empty content / times out, retry once
+        # non-thinking so the gate gets a verdict instead of becoming
+        # unavailable twice and aborting the place.
+        monkeypatch.setenv("LLM_ROBOT_ALIGN_MAX_RETRIES", "0")
+        attempts: list[LLMSettings] = []
+
+        class AlignClient:
+            def complete(self, messages, json_mode=False, **kwargs):
+                return json.dumps(
+                    {
+                        "aligned": True,
+                        "action": "release",
+                        "holding": True,
+                        "corrections": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                        "confidence": 0.9,
+                        "evidence": "centred",
+                        "reason": "aligned",
+                    }
+                )
+
+            def close(self):
+                pass
+
+        def align_factory(settings):
+            attempts.append(settings)
+            if len(attempts) == 1:
+                raise RuntimeError("empty LLM content (thinking budget)")
+            return AlignClient()
+
+        align_planner = DexSuitePlanner(
+            llm_settings=_settings(thinking=False),
+            use_deepseek=True,
+            client_factory=align_factory,
+        )
+        align_step = type(
+            "S", (), {"type": "place", "params": {"label": "blue cube", "target_xyz": [0.62, 0.10, 0.05]}}
+        )()
+        decision = align_planner.check_alignment_real(
+            "stack",
+            observation=_observation(),
+            calibrations=_calibrations(),
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([1.0, 1.0, 2.0]),
+            step=align_step,
+            trace=["place -> hover"],
+            attempt=1,
+        )
+        assert decision.aligned is True
+        assert len(attempts) == 2
+        assert attempts[0].thinking is True and attempts[1].thinking is False
+        assert getattr(decision, "fallback_reason", "")
 
     def test_plan_real_repairs_rejected_single_view_plan(self) -> None:
         cals = _stereo_calibrations()
@@ -1144,6 +1212,70 @@ class TestRealPlannerMethods:
         assert "FAILED ACTIONS TO AVOID" in prompt_text
         assert "guidance only, not a hard filter" in prompt_text
         assert fallback_plan.steps[0].params["z"] == pytest.approx(0.75)
+
+        # Feedback/verify corrective steps that violate the workspace are
+        # repaired with the LLM (prompt-only), not turned into a rules-fallback
+        # task termination.  First reply has an out-of-workspace move; the
+        # repair message contains the validation error; second reply is valid.
+        class RepairFeedbackClient:
+            def __init__(self):
+                self.calls: list[list[dict]] = []
+
+            def complete(self, messages, json_mode=False, **kwargs):
+                self.calls.append(messages)
+                if len(self.calls) == 1:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "reason": "object slipped outside workspace",
+                            "steps": [
+                                {
+                                    "type": "pick",
+                                    "params": {
+                                        "label": "red cube",
+                                        "target_xyz": [0.6945, 0.1006, 0.0175],
+                                        "camera": "wrist",
+                                        "pixel": [100.0, 100.0],
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "reason": "object is outside the reachable workspace; no valid correction",
+                        "steps": [],
+                    }
+                )
+
+            def close(self):
+                pass
+
+        fb_client = RepairFeedbackClient()
+        fb_planner = DexSuitePlanner(
+            llm_settings=_settings(),
+            use_deepseek=True,
+            client_factory=lambda settings: fb_client,
+        )
+        last_step = type("Step", (), {"type": "place", "params": {}})()
+        fb_decision = fb_planner.decide_from_feedback_real(
+            "pick the cube and place it at the goal",
+            observation=_observation(),
+            calibrations=_calibrations(),
+            geometry=_geometry(),
+            workspace_min=np.array([-1.0, -1.0, 0.0]),
+            workspace_max=np.array([0.65, 1.0, 2.0]),
+            last_step=last_step,
+            last_success=False,
+            trace=["place -> executed"],
+        )
+        assert len(fb_client.calls) == 2
+        repair_text = _joined_text(fb_client.calls[1])
+        assert "failed validation" in repair_text
+        assert "workspace" in repair_text
+        assert fb_decision.success is False and fb_decision.steps == []
+        assert fb_decision.source == "deepseek"
 
     def test_plan_real_sends_images_and_returns_grounded_plan(self) -> None:
         fake = ScriptedClient()

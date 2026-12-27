@@ -111,9 +111,9 @@ plan repeats an action that already failed in the previous round ...
 - `test_every_round_reflects_and_refines_skill_even_on_success`：真实 controller 两轮集成路径：
   第 2 轮 plan 带的图像数 = 第 1 轮 ×3（当前 + 上一轮 start + 上一轮 end），含 round 1 的
   start/end 标签；`reset(keep_memory=True)` 同 seed 保留上一轮帧，`seed=123` 清空。
-- 全量：**414 项；413 passed / 1 个已知 OpenGL 清理 flake**（`test_llm_raise_then_release_decision_is_executed`，
-  单独重跑 27.97s 通过）；覆盖率 **79.70%**（13658 statements）；耗时 451.56s；
-  日志 `artifacts/logs/pytest-llm-owned-final3.log`。
+- 全量：**414 项；411 passed / 3 个已知 OpenGL 清理 flake**（`test_real_mode_controller_with_scripted_vision_client / test_failed_step_reports_detailed_process_and_skill_refinement / test_llm_raise_then_release_decision_is_executed`，
+  单独重跑 85.97s 通过）；覆盖率 **79.65%**（13704 statements）；耗时 546.85s；
+  日志 `artifacts/logs/pytest-llmowned-repair2-final.log`。
 
 ## 5. 真实实验建议（A/B）
 

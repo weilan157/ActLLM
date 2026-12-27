@@ -97,6 +97,57 @@ class DexSuitePlanner:
             self.fallback = RuleBasedDexSuitePlanner()
         return self.fallback
 
+    def _complete_json_with_repair(
+        self,
+        client: Any,
+        messages: list[dict[str, Any]],
+        *,
+        started: float,
+        parse: Callable[[str, float], Any],
+        max_attempts: int = 3,
+    ) -> Any:
+        """Ask the LLM to correct a reply that fails deterministic validation.
+
+        Feedback / final-verification replies can include immediate corrective
+        steps.  If those steps violate the workspace or step schema, do not
+        collapse to a rules-fallback failure: show the validator error back to
+        the LLM (prompt-only repair) and let it re-ground or return an explicit
+        failure with steps=[].
+        """
+        current = list(messages)
+        last_exc: Optional[Exception] = None
+        for attempt in range(max(1, int(max_attempts))):
+            raw, latency_ms = self._stage.complete_json(
+                client, current, started=started
+            )
+            try:
+                return parse(raw, latency_ms)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= max_attempts - 1:
+                    raise
+                current = current + [
+                    {"role": "assistant", "content": raw},
+                    {
+                        "role": "user",
+                        "content": (
+                            "The previous JSON reply failed validation: "
+                            f"{type(exc).__name__}: {exc}. Return ONLY the corrected "
+                            "JSON object. Every corrective step must use a "
+                            "camera+pixel that grounds inside the declared workspace "
+                            "bounds; re-read the CURRENT images and choose a reachable "
+                            "point/view, or use a small relative move. If no valid "
+                            "corrective step exists (e.g. the object is outside the "
+                            "reachable workspace), return the failure verdict "
+                            "(success=false / aligned=false) with steps=[] and a "
+                            "concise reason instead of an out-of-workspace target."
+                        ),
+                    },
+                ]
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("JSON validation repair produced no result")
+
     @property
     def _deepseek_ready(self) -> bool:
         return bool(
@@ -122,10 +173,20 @@ class DexSuitePlanner:
             raise RuntimeError("no LLM settings configured")
         raw = os.environ.get("LLM_ROBOT_THINKING", "0").strip().lower()
         thinking = raw in {"1", "true", "yes", "on"}
+        try:
+            thinking_timeout = float(
+                os.environ.get("LLM_ROBOT_THINKING_TIMEOUT_S", "60")
+            )
+        except ValueError:
+            thinking_timeout = 60.0
         return replace(
             base,
             thinking=thinking,
-            max_tokens=max(int(base.max_tokens), 4096),
+            reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
+            max_tokens=max(int(base.max_tokens), 8192 if thinking else 4096),
+            timeout_s=max(float(base.timeout_s), max(10.0, thinking_timeout))
+            if thinking
+            else float(base.timeout_s),
         )
 
     def _robot_align_llm_settings(self) -> LLMSettings:
@@ -156,8 +217,12 @@ class DexSuitePlanner:
             base,
             thinking=thinking,
             reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
-            max_tokens=max(int(base.max_tokens), 4096),
-            timeout_s=min(float(base.timeout_s), max(5.0, align_timeout)),
+            max_tokens=max(int(base.max_tokens), 8192),
+            timeout_s=(
+                max(60.0, align_timeout)
+                if thinking
+                else min(float(base.timeout_s), max(5.0, align_timeout))
+            ),
             max_retries=max(0, align_retries),
         )
 
@@ -183,7 +248,7 @@ class DexSuitePlanner:
             base,
             thinking=thinking,
             reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
-            max_tokens=max(int(base.max_tokens), 4096),
+            max_tokens=max(int(base.max_tokens), 8192),
             timeout_s=timeout_s,
         )
 
@@ -216,7 +281,7 @@ class DexSuitePlanner:
             base,
             thinking=thinking,
             reasoning_effort=(base.reasoning_effort or "high") if thinking else "",
-            max_tokens=max(int(base.max_tokens), 4096 if thinking else 2048),
+            max_tokens=max(int(base.max_tokens), 8192 if thinking else 2048),
             timeout_s=timeout_s,
         )
 
@@ -394,16 +459,20 @@ class DexSuitePlanner:
                 history=history,
                 failure_process=failure_process,
             )
-            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
-            decision = parse_real_feedback_response(
-                raw,
-                calibrations=calibrations,
-                geometry=geometry,
-                workspace_min=workspace_min,
-                workspace_max=workspace_max,
-                        depth_images=getattr(observation, "depth_images", None),
-                latency_ms=latency_ms,
-                source="deepseek",
+            def _parse_feedback(raw_text: str, latency_value: float) -> FeedbackDecision:
+                return parse_real_feedback_response(
+                    raw_text,
+                    calibrations=calibrations,
+                    geometry=geometry,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    depth_images=getattr(observation, "depth_images", None),
+                    latency_ms=latency_value,
+                    source="deepseek",
+                )
+
+            decision = self._complete_json_with_repair(
+                client, messages, started=started, parse=_parse_feedback
             )
             decision.model = str(settings.model)
             decision.thinking = bool(settings.thinking)
@@ -455,17 +524,21 @@ class DexSuitePlanner:
                 failure_process=failure_process,
                 deterministic_evidence=deterministic_evidence,
             )
-            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
-            decision = parse_real_verify_response(
-                raw,
-                calibrations=calibrations,
-                geometry=geometry,
-                workspace_min=workspace_min,
-                workspace_max=workspace_max,
-                        depth_images=getattr(observation, "depth_images", None),
-                latency_ms=latency_ms,
-                source="deepseek",
-                model=str(settings.model),
+            def _parse_verify(raw_text: str, latency_value: float) -> FeedbackDecision:
+                return parse_real_verify_response(
+                    raw_text,
+                    calibrations=calibrations,
+                    geometry=geometry,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    depth_images=getattr(observation, "depth_images", None),
+                    latency_ms=latency_value,
+                    source="deepseek",
+                    model=str(settings.model),
+                )
+
+            decision = self._complete_json_with_repair(
+                client, messages, started=started, parse=_parse_verify
             )
             decision.thinking = bool(settings.thinking)
             return decision
@@ -586,60 +659,86 @@ class DexSuitePlanner:
         # Alignment correction needs spatial reasoning: run the gate in
         # thinking mode (configurable via LLM_ROBOT_ALIGN_THINKING).
         settings = self._robot_align_llm_settings()
-        client = self._stage.client(settings)
-        started = time.perf_counter()
-        try:
-            messages = build_real_align_messages(
-                instruction,
-                observation=observation,
-                workspace_min=workspace_min,
-                workspace_max=workspace_max,
-                step=step,
-                trace=trace,
-                history=history,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                previous_attempts=previous_attempts,
-            )
-            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
-            decision = parse_real_align_response(
-                raw,
-                latency_ms=latency_ms,
-                source="deepseek",
-                model=str(settings.model),
-            )
-            # If the model neither confirmed alignment nor said what to do
-            # (empty action / zero corrections / no holding verdict), ask it
-            # once to make its decision explicit.  We never invent an action.
-            if (
-                not decision.aligned
-                and not decision.action
-                and float(np.linalg.norm(decision.corrections)) < 1e-4
-            ):
-                repair = (
-                    "You returned aligned=false with no action and zero corrections. "
-                    "Choose one explicit next action for the controller: "
-                    "\"release\" (only if aligned), \"correct\" (with nonzero dx/dy), "
-                    "\"raise\" (with raise_dz) or \"abort\" (do not release). Also state "
-                    "\"holding\": true|false from the images. Return the JSON now."
+        def _attempt(attempt_settings: LLMSettings) -> AlignmentDecision:
+            client = self._stage.client(attempt_settings)
+            started = time.perf_counter()
+            try:
+                messages = build_real_align_messages(
+                    instruction,
+                    observation=observation,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    step=step,
+                    trace=trace,
+                    history=history,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    previous_attempts=previous_attempts,
                 )
-                repair_messages = messages + [
-                    {"role": "assistant", "content": raw},
-                    {"role": "user", "content": repair},
-                ]
-                raw, repair_latency = self._stage.complete_json(
-                    client, repair_messages, started=started
+                raw, latency_ms = self._stage.complete_json(
+                    client, messages, started=started
                 )
-                latency_ms = float(latency_ms) + float(repair_latency)
                 decision = parse_real_align_response(
                     raw,
                     latency_ms=latency_ms,
                     source="deepseek",
-                    model=str(settings.model),
+                    model=str(attempt_settings.model),
                 )
-            decision.thinking = bool(settings.thinking)
-            return decision
+                # If the model neither confirmed alignment nor said what to do
+                # (empty action / zero corrections / no holding verdict), ask it
+                # once to make its decision explicit.  We never invent an action.
+                if (
+                    not decision.aligned
+                    and not decision.action
+                    and float(np.linalg.norm(decision.corrections)) < 1e-4
+                ):
+                    repair = (
+                        "You returned aligned=false with no action and zero corrections. "
+                        "Choose one explicit next action for the controller: "
+                        "\"release\" (only if aligned), \"correct\" (with nonzero dx/dy), "
+                        "\"raise\" (with raise_dz) or \"abort\" (do not release). Also state "
+                        "\"holding\": true|false from the images. Return the JSON now."
+                    )
+                    repair_messages = messages + [
+                        {"role": "assistant", "content": raw},
+                        {"role": "user", "content": repair},
+                    ]
+                    raw, repair_latency = self._stage.complete_json(
+                        client, repair_messages, started=started
+                    )
+                    latency_ms = float(latency_ms) + float(repair_latency)
+                    decision = parse_real_align_response(
+                        raw,
+                        latency_ms=latency_ms,
+                        source="deepseek",
+                        model=str(attempt_settings.model),
+                    )
+                decision.thinking = bool(attempt_settings.thinking)
+                return decision
+            finally:
+                client.close()
+
+        try:
+            return _attempt(settings)
         except Exception as exc:
+            # Thinking alignment can hit transport timeouts or return empty
+            # content (reasoning token budget).  Retry once non-thinking so the
+            # gate still gets an LLM verdict instead of becoming unavailable
+            # for two consecutive checks and aborting the whole place.
+            if bool(settings.thinking):
+                try:
+                    fallback = replace(
+                        settings,
+                        thinking=False,
+                        reasoning_effort="",
+                        max_tokens=min(int(settings.max_tokens), 4096),
+                        timeout_s=max(float(settings.timeout_s), 30.0),
+                    )
+                    decision = _attempt(fallback)
+                    setattr(decision, "fallback_reason", f"{type(exc).__name__}: {exc}")
+                    return decision
+                except Exception:
+                    pass
             return AlignmentDecision(
                 aligned=False,
                 corrections=[0.0, 0.0, 0.0],
@@ -648,8 +747,6 @@ class DexSuitePlanner:
                 source="rules(fallback)",
                 error=f"{type(exc).__name__}: {exc}",
             )
-        finally:
-            client.close()
 
     def reflect_real(
         self,
@@ -674,38 +771,73 @@ class DexSuitePlanner:
         """Post-round reflection for cross-round lesson memory; never raises."""
         if not self._deepseek_ready:
             return {"outcome": "partial", "lesson": "", "next_time": "", "skill_tips": {}, "source": "rules(fallback)"}
+        def _attempt(attempt_settings: LLMSettings) -> dict[str, Any]:
+            client = self._stage.client(attempt_settings)
+            started = time.perf_counter()
+            try:
+                messages = build_real_reflect_messages(
+                    instruction,
+                    observation=observation,
+                    workspace_min=workspace_min,
+                    workspace_max=workspace_max,
+                    trace=trace,
+                    history=history,
+                    summary=summary,
+                    alignment_history=alignment_history,
+                    failure_process=failure_process,
+                    external_note=external_note,
+                    playbook=playbook,
+                    outcome_ledger=outcome_ledger,
+                    common_skills=common_skills,
+                    abstract_principles=abstract_principles,
+                    embodiment_profile=embodiment_profile,
+                    spatial_memory=spatial_memory,
+                )
+                raw, latency_ms = self._stage.complete_json(
+                    client, messages, started=started
+                )
+                reflection = parse_real_reflection_response(
+                    raw,
+                    latency_ms=latency_ms,
+                    source="deepseek",
+                    model=str(attempt_settings.model),
+                )
+                reflection["thinking"] = bool(attempt_settings.thinking)
+                return reflection
+            finally:
+                client.close()
+
         settings = self._robot_llm_settings()
-        client = self._stage.client(settings)
-        started = time.perf_counter()
         try:
-            messages = build_real_reflect_messages(
-                instruction,
-                observation=observation,
-                workspace_min=workspace_min,
-                workspace_max=workspace_max,
-                trace=trace,
-                history=history,
-                summary=summary,
-                alignment_history=alignment_history,
-                failure_process=failure_process,
-                external_note=external_note,
-                playbook=playbook,
-                outcome_ledger=outcome_ledger,
-                common_skills=common_skills,
-                abstract_principles=abstract_principles,
-                embodiment_profile=embodiment_profile,
-                spatial_memory=spatial_memory,
-            )
-            raw, latency_ms = self._stage.complete_json(client, messages, started=started)
-            reflection = parse_real_reflection_response(
-                raw,
-                latency_ms=latency_ms,
-                source="deepseek",
-                model=str(settings.model),
-            )
-            reflection["thinking"] = bool(settings.thinking)
-            return reflection
+            return _attempt(settings)
         except Exception as exc:
+            # End-of-round reflection is the ONLY learning step now.  If a
+            # thinking-mode reflection times out or fails, retry once without
+            # thinking so a transient timeout does not erase the whole round's
+            # lesson/playbook/spatial memory.
+            if bool(settings.thinking):
+                try:
+                    fallback = replace(
+                        settings,
+                        thinking=False,
+                        reasoning_effort="",
+                        timeout_s=max(float(settings.timeout_s), 30.0),
+                    )
+                    reflection = _attempt(fallback)
+                    reflection["fallback_reason"] = f"{type(exc).__name__}: {exc}"
+                    return reflection
+                except Exception as exc2:
+                    return {
+                        "outcome": "partial",
+                        "lesson": "",
+                        "next_time": "",
+                        "skill_tips": {},
+                        "source": "rules(fallback)",
+                        "error": (
+                            f"thinking reflection failed: {type(exc).__name__}: {exc}; "
+                            f"non-thinking retry failed: {type(exc2).__name__}: {exc2}"
+                        ),
+                    }
             return {
                 "outcome": "partial",
                 "lesson": "",
@@ -714,8 +846,6 @@ class DexSuitePlanner:
                 "source": "rules(fallback)",
                 "error": f"{type(exc).__name__}: {exc}",
             }
-        finally:
-            client.close()
 
     def plan(
         self,
